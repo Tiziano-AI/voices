@@ -72,7 +72,7 @@ def _dry_run_table(title: str, voices: list[_PlannedVoice]) -> Table:
 def design(
     ctx: typer.Context,
     id: Annotated[str, typer.Option("--id", help="Voice identifier.")],
-    instruct: Annotated[str, typer.Option("--instruct", help="Voice design description.")],
+    instruct: Annotated[str, typer.Option("--instruct", help="Voice design description, written in English.")],
     text: Annotated[str, typer.Option("--text", help="Reference line: a typical line, saved with the voice.")],
     name: Annotated[str | None, typer.Option("--name", help="Display name.")] = None,
     language: Annotated[

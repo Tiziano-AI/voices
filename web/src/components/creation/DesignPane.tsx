@@ -100,7 +100,7 @@ export function DesignPane({ config, onBatchCreated, onCreated, onError }: Desig
         <textarea
           value={designInstruct}
           onChange={(event) => setDesignInstruct(event.target.value)}
-          placeholder="Who is speaking, to whom, on what occasion. Then how they speak there."
+          placeholder="Who is speaking, to whom, on what occasion. Then how they speak there. Write it in English, whatever language the voice speaks."
           rows={4}
         />
       </label>

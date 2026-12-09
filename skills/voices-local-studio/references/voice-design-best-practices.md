@@ -50,9 +50,9 @@ Describe an original voice. A role, a trade or a character is fine. A real
 person's name or style is not, even when asked: offer an original voice with
 the qualities they are after.
 
-Write the description in English. The hosted guidance documents English and
-Chinese descriptions only, and other languages have not been compared on the
-local model. Everything else comes from the voice's own language and world.
+Write the description in English: the hosted guidance documents English and
+Chinese descriptions only. Everything else comes from the voice's own language
+and world.
 
 ## The reference line
 

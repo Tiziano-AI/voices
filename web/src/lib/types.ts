@@ -130,6 +130,8 @@ export interface BatchDesignRow {
   name: string;
   status: 'dry_run' | 'ok' | 'error';
   detail: string;
+  reference_text: string | null;
+  language: string | null;
 }
 
 export interface BatchDesignResult {

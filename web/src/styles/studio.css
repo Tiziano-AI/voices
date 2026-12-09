@@ -191,26 +191,62 @@
   padding: 14px;
 }
 
-.studio-modal-shell {
-  position: fixed;
-  inset: 0;
-  z-index: 40;
+.power-panel-body {
   display: grid;
-  place-items: center;
-  padding: 18px;
-  background: rgba(0, 0, 0, 0.68);
-  backdrop-filter: blur(14px);
+  gap: 12px;
 }
 
-.studio-modal {
-  width: min(1180px, 100%);
-  max-height: min(92vh, 920px);
+.batch-pack-field {
   display: grid;
-  grid-template-columns: 240px minmax(0, 1fr);
-  overflow: hidden;
+  gap: 6px;
+}
+
+.field-hint {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.82rem;
+}
+
+.batch-run {
+  display: grid;
+  gap: 10px;
+}
+
+.batch-run > button {
+  justify-self: start;
+}
+
+.batch-outcome {
+  display: grid;
+  gap: 4px;
+}
+
+/*
+ * The dialog's single row is clamped to its max-height, so the main column scrolls
+ * inside it instead of the dialog growing past the viewport and clipping its content.
+ */
+.studio-modal {
+  width: min(1180px, calc(100% - 36px));
+  max-width: none;
+  max-height: min(92dvh, 920px);
+  margin: auto;
+  padding: 0;
+  overflow: clip;
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
   background: var(--panel);
+  color: var(--text);
+}
+
+.studio-modal[open] {
+  display: grid;
+  grid-template-columns: 240px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.studio-modal::backdrop {
+  background: rgba(0, 0, 0, 0.68);
+  backdrop-filter: blur(14px);
 }
 
 .creation-rail,
@@ -240,6 +276,7 @@
 
 .creation-main {
   overflow: auto;
+  overscroll-behavior: contain;
 }
 
 .modal-header {
@@ -308,107 +345,66 @@
 }
 
 .batch-row {
-  grid-template-columns: auto auto;
+  grid-template-columns: minmax(0, 1fr);
 }
 
-.inspector-shell {
-  position: fixed;
-  inset: 0;
-  z-index: 30;
-  pointer-events: none;
-}
-
-.inspector-shell.is-open {
-  pointer-events: auto;
-}
-
-.inspector-scrim {
-  position: absolute;
-  inset: 0;
-  border: none;
-  background: rgba(0, 0, 0, 0.56);
-  opacity: 0;
-  transition: opacity 160ms ease;
-}
-
-.inspector-shell.is-open .inspector-scrim {
-  opacity: 1;
-}
-
-.inspector-panel {
-  position: absolute;
-  top: 18px;
-  right: 18px;
-  bottom: 18px;
-  width: min(430px, calc(100vw - 24px));
-  overflow: auto;
-  padding: 20px;
-  transform: translateX(18px);
-  opacity: 0;
-  transition:
-    transform 160ms ease,
-    opacity 160ms ease;
-}
-
-.inspector-shell.is-open .inspector-panel {
-  transform: translateX(0);
-  opacity: 1;
-}
-
-.inspector-metadata-row {
+.batch-row-title {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 12px;
-}
-
-.inspector-section {
-  display: grid;
-  gap: 10px;
-  margin-top: 16px;
-}
-
-.inspector-danger-zone {
-  padding-top: 12px;
-  border-top: 1px solid var(--line);
-}
-
-.inspector-details {
-  margin-top: 16px;
-}
-
-.inspector-details summary,
-.power-panel summary {
-  cursor: pointer;
-  color: var(--text-muted);
-}
-
-.inspector-details dl {
-  display: grid;
-  gap: 10px;
-}
-
-.inspector-details dl > div {
-  min-width: 0;
-  display: grid;
-  grid-template-columns: 110px minmax(0, 1fr);
-  gap: 10px;
+  gap: 2px 10px;
   align-items: baseline;
 }
 
-.inspector-details dt {
-  color: var(--text-faint);
-}
-
-.inspector-details dd {
+.batch-row-title > * {
   min-width: 0;
-  margin: 0;
   overflow-wrap: anywhere;
 }
 
-.prose-copy,
-.mono-copy {
+.batch-outcome p,
+.batch-row > p {
+  margin: 0;
+}
+
+.batch-result-list {
+  container-type: inline-size;
+}
+
+.batch-row dl {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 18px;
+  margin: 0;
+}
+
+@container (max-width: 34rem) {
+  .batch-row dl {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.batch-row .batch-row-language {
+  display: flex;
+  grid-column: 1 / -1;
+  gap: 8px;
+  align-items: baseline;
+}
+
+.batch-row dt {
+  color: var(--text-muted);
+  font-size: 0.82rem;
+}
+
+.batch-row dd {
+  margin: 4px 0 0;
   overflow-wrap: anywhere;
+}
+
+.batch-row .batch-row-language dd {
+  margin: 0;
+}
+
+.batch-row dd.is-missing {
+  color: var(--warn);
 }
 
 @media (max-width: 760px) {
@@ -431,14 +427,17 @@
     min-height: 64px;
   }
 
-  .board-controls,
-  .studio-modal {
+  .board-controls {
     grid-template-columns: 1fr;
   }
 
-  .studio-modal {
+  .studio-modal[open] {
+    grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);
-    max-height: calc(100vh - 36px);
+  }
+
+  .studio-modal {
+    max-height: calc(100dvh - 36px);
   }
 
   .audition-canvas {

@@ -430,10 +430,10 @@ class DesignPromptInput(BaseModel):
     @field_validator("text")
     @classmethod
     def validate_text(cls, value: str | None) -> str | None:
-        """Normalize optional seed text."""
+        """Normalize the optional reference line."""
         if value is None:
             return None
-        return _validate_non_empty("seed text", value)
+        return _validate_non_empty("reference line", value)
 
     @field_validator("language")
     @classmethod

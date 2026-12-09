@@ -68,12 +68,11 @@ For direct spoken-output tasks:
 - if the library is empty or no voice is suitable, explain that creation is needed or offer the closest available voice; a speech-only request does not itself cover saving a new library voice
 - use `render` for persisted output with provenance or when you need a file artifact to hand back
 
-For voice-creation tasks, including requests for a new persona or recurring narrator:
+For voice-creation tasks, including requests for a new persona or recurring narrator, choose the path as [Workflow recipes](workflow-recipes.md#choose-an-existing-voice-design-clone-or-record) describes:
 
-- use `design` when the target is persona-driven or synthetic
-- use `clone review` then `clone save` when a real audio file already exists
-- use `record` when the operator wants the product to capture the reference clip directly
-- treat `record` as an ingress into clone save, not as a separate persisted voice type
+- `design` saves one recording of its reference line as the voice, as [Voice design](voice-design-best-practices.md) explains
+- `clone review` then `clone save` import existing audio
+- `record` captures the reference clip directly; it is an ingress into clone save, not a separate persisted voice type
 - use `record plan` before interactive capture when an agent harness is driving the flow
 
 ## Current language contract
@@ -133,12 +132,12 @@ Output sidecars remain schema v2. New renders add `base_model_revision` and `run
 
 `design-batch` accepts:
 
-- `.jsonl` rows with `id`, `instruct`, and optional `name`, `language`, `text`
-- `.txt` prompt lines, with shared seed text supplied separately
+- `.jsonl` rows with `id`, `instruct`, and optional `name`, `language`, `text`; any other field is rejected
+- `.txt` prompt lines, with one shared reference line supplied through `--text`
 
-If a `.jsonl` row omits `text`, the operator must still provide shared seed text through `--text` before the pack is runnable.
+If a `.jsonl` row omits `text` or sets it to null, the operator must still provide a shared reference line through `--text` before the pack is runnable; every row that uses it gets the same way of speaking. A blank `text` fails the whole pack, even with `--text`.
 
-The repository's `examples/prompts` contains optional seeds, not an installed prerequisite or canonical policy. Author a pack with the bundled prompt workbench when no checkout is available.
+The repository's `examples/prompts` holds optional samples, not an installed prerequisite, canonical policy or a style to copy. Write rows as [Several voices](voice-design-best-practices.md#several-voices) describes.
 
 ## UI contract
 

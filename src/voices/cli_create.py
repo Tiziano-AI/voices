@@ -1,11 +1,13 @@
 """Design creation commands for the voices CLI."""
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
 
 import typer
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.table import Table
+from rich.text import Text
 
 from voices.cli_json import collection_payload, context_from_typer, emit_json, model_object, run_cli_action
 from voices.cli_support import (
@@ -22,13 +24,42 @@ from voices.workflow.design_voice import create_designed_voice, create_voice_bat
 
 create_app = typer.Typer()
 
+MISSING_REFERENCE_LINE = 'missing: give this row a "text" or pass --text'
+
+
+@dataclass(frozen=True, slots=True)
+class _PlannedVoice:
+    """One voice a dry run would create, with the line its reference recording will speak."""
+
+    id: str
+    name: str
+    language: str
+    description: str
+    reference_line: str | None
+
+
+def _dry_run_table(title: str, voices: list[_PlannedVoice]) -> Table:
+    """Show each planned voice's description beside its reference line, wrapped rather than cut."""
+    table = Table(title=title, show_lines=True)
+    table.add_column("Voice", overflow="fold")
+    table.add_column("Description", max_width=50, overflow="fold")
+    table.add_column("Reference line", max_width=50, overflow="fold")
+    for voice in voices:
+        identity = Text("\n").join([Text(voice.id, style="bold"), Text(voice.name), Text(voice.language, style="dim")])
+        if voice.reference_line is None:
+            reference_line = Text(MISSING_REFERENCE_LINE, style="red")
+        else:
+            reference_line = Text(voice.reference_line)
+        table.add_row(identity, Text(voice.description), reference_line)
+    return table
+
 
 @create_app.command()
 def design(
     ctx: typer.Context,
     id: Annotated[str, typer.Option("--id", help="Voice identifier.")],
     instruct: Annotated[str, typer.Option("--instruct", help="Voice design description.")],
-    text: Annotated[str, typer.Option("--text", help="Seed text for reference audio.")],
+    text: Annotated[str, typer.Option("--text", help="Reference line: a typical line, saved with the voice.")],
     name: Annotated[str | None, typer.Option("--name", help="Display name.")] = None,
     language: Annotated[
         str,
@@ -47,16 +78,23 @@ def design(
         resolved_language = require_supported_language(language)
         resolved_name = resolve_optional_name(name)
         resolved_instruct = require_non_empty_text("voice design prompt", instruct)
-        resolved_text = require_non_empty_text("seed text", text)
+        resolved_text = require_non_empty_text("reference line", text)
         if dry_run:
+            planned = _PlannedVoice(
+                id=resolved_id,
+                name=resolved_name or default_display_name(resolved_id),
+                language=resolved_language,
+                description=resolved_instruct,
+                reference_line=resolved_text,
+            )
             payload: dict[str, object] = {
                 "voice": {
-                    "id": resolved_id,
-                    "name": resolved_name or default_display_name(resolved_id),
-                    "language": resolved_language,
+                    "id": planned.id,
+                    "name": planned.name,
+                    "language": planned.language,
                     "source_kind": "design",
-                    "description": resolved_instruct,
-                    "reference_text": resolved_text,
+                    "description": planned.description,
+                    "reference_text": planned.reference_line,
                 },
                 "dry_run": True,
                 "paths": {
@@ -68,18 +106,7 @@ def design(
             if context.json_output:
                 emit_json(payload)
                 return
-            table = Table(title="Dry Run — voice to create")
-            table.add_column("ID")
-            table.add_column("Name")
-            table.add_column("Language")
-            table.add_column("Instruct", max_width=50)
-            table.add_row(
-                resolved_id,
-                resolved_name or default_display_name(resolved_id),
-                resolved_language,
-                resolved_instruct,
-            )
-            console.print(table)
+            console.print(_dry_run_table("Dry Run — voice to create", [planned]))
             return
         record = create_designed_voice(
             voice_id=resolved_id,
@@ -112,7 +139,7 @@ def design(
 def design_batch(
     ctx: typer.Context,
     file: Annotated[Path, typer.Argument(help="JSONL or TXT prompt file.")],
-    text: Annotated[str | None, typer.Option("--text", help="Global seed text.")] = None,
+    text: Annotated[str | None, typer.Option("--text", help="Reference line for rows without their own text.")] = None,
     language: Annotated[
         str,
         typer.Option("--language", help="Language for VoiceDesign generation."),
@@ -127,34 +154,34 @@ def design_batch(
     def run() -> None:
         lib = get_library_path(library)
         resolved_language = require_supported_language(language)
-        prompts = load_prompts(file, default_text=text, default_language=resolved_language)
+        # One checked shared line, as the Studio form checks it, for loading, the dry run and the real run.
+        shared_text = None if text is None else require_non_empty_text("--text", text)
+        prompts = load_prompts(file, default_text=shared_text, default_language=resolved_language)
         if dry_run:
-            items: list[dict[str, object]] = [
-                {
-                    "id": prompt.id,
-                    "name": prompt.name or default_display_name(prompt.id),
-                    "language": prompt.language or resolved_language,
-                    "instruct": prompt.instruct,
-                    "text": prompt.text or text,
-                }
+            planned = [
+                _PlannedVoice(
+                    id=prompt.id,
+                    name=prompt.name or default_display_name(prompt.id),
+                    language=prompt.language or resolved_language,
+                    description=prompt.instruct,
+                    reference_line=prompt.text or shared_text,
+                )
                 for prompt in prompts
             ]
             if context.json_output:
+                items: list[dict[str, object]] = [
+                    {
+                        "id": voice.id,
+                        "name": voice.name,
+                        "language": voice.language,
+                        "instruct": voice.description,
+                        "text": voice.reference_line,
+                    }
+                    for voice in planned
+                ]
                 emit_json(collection_payload(items, len(items)))
                 return
-            table = Table(title="Dry Run — voices to create")
-            table.add_column("ID")
-            table.add_column("Name")
-            table.add_column("Language")
-            table.add_column("Instruct", max_width=50)
-            for prompt in prompts:
-                table.add_row(
-                    prompt.id,
-                    prompt.name or default_display_name(prompt.id),
-                    prompt.language or resolved_language,
-                    prompt.instruct,
-                )
-            console.print(table)
+            console.print(_dry_run_table("Dry Run — voices to create", planned))
             return
         with Progress(
             SpinnerColumn(),
@@ -164,7 +191,7 @@ def design_batch(
             progress.add_task("Generating voices…", total=len(prompts))
             successes, failures = create_voice_batch(
                 prompts=prompts,
-                default_text=text,
+                default_text=shared_text,
                 default_language=resolved_language,
                 library=lib,
                 overwrite=overwrite,

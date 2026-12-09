@@ -44,6 +44,9 @@ from voices.workflow.design_voice import (
 )
 from voices.workflow.synthesize_voice import prepare_speech, render_speech
 
+MISSING_BATCH_REFERENCE_TEXT = 'No reference text: add "text" to this row or fill Shared text.'
+MISSING_TXT_SHARED_TEXT = "A .txt prompt pack needs Shared text: every row uses it as its reference text."
+
 
 class OperationCancellationRegistry:
     """Thread-safe cancellation tokens for browser-owned mutating operations."""
@@ -254,11 +257,23 @@ def load_batch_design(context: StudioContext, upload: UploadFile, form: BatchDes
     suffix = Path(upload.filename or "prompts").suffix
     if suffix not in {".jsonl", ".txt"}:
         raise InvalidPromptFileError("Unsupported prompt file format. Use .jsonl or .txt.")
+    if suffix == ".txt" and form.text is None:
+        raise InvalidPromptFileError(MISSING_TXT_SHARED_TEXT)
     with tempfile.TemporaryDirectory(prefix="voices-batch-") as temp_dir_name:
         prompt_path = Path(temp_dir_name) / f"upload{suffix}"
         _write_upload_to_temp(upload, prompt_path)
         prompts = load_prompts(prompt_path, default_text=form.text, default_language=form.language)
     return LoadedBatchDesign(prompts=prompts, form=form)
+
+
+def _batch_reference_text(loaded: LoadedBatchDesign, prompt: DesignPromptInput) -> str | None:
+    """Return the reference line one pack row designs with: its own text, else the shared text."""
+    return prompt.text or loaded.form.text
+
+
+def _batch_language(loaded: LoadedBatchDesign, prompt: DesignPromptInput) -> str:
+    """Return the language one pack row designs in: its own, else the batch language."""
+    return prompt.language or loaded.form.language
 
 
 def dry_run_batch_design(loaded: LoadedBatchDesign) -> BatchDesignResult:
@@ -269,6 +284,8 @@ def dry_run_batch_design(loaded: LoadedBatchDesign) -> BatchDesignResult:
             name=prompt.name or default_display_name(prompt.id),
             status="dry_run",
             detail=prompt.instruct,
+            reference_text=_batch_reference_text(loaded, prompt),
+            language=_batch_language(loaded, prompt),
         )
         for prompt in loaded.prompts
     ]
@@ -281,15 +298,15 @@ def prepare_batch_prompt_voice(
     prompt: DesignPromptInput,
 ) -> PreparedDesignedVoice:
     """Generate one prompt-pack row without persisting it."""
-    text = prompt.text or loaded.form.text
+    text = _batch_reference_text(loaded, prompt)
     if text is None:
-        raise InvalidInputError("No seed text provided.")
+        raise InvalidInputError(MISSING_BATCH_REFERENCE_TEXT)
     return prepare_designed_voice(
         voice_id=prompt.id,
         name=prompt.name or None,
         instruct=prompt.instruct,
         text=text,
-        language=prompt.language or loaded.form.language,
+        language=_batch_language(loaded, prompt),
         library=context.library,
         overwrite=loaded.form.overwrite,
         compute=context.compute,

@@ -53,7 +53,7 @@ export function VoiceRack({
         <input
           value={searchQuery}
           onChange={(event) => onSearchQueryChange(event.target.value)}
-          placeholder="Name, id, tone"
+          placeholder="Name, id or description"
           aria-label="Search voices"
         />
       </label>

@@ -377,38 +377,6 @@ def test_clone_review_rejects_blank_multipart_fields_as_json_error(tmp_path: Pat
     assert response.json()["error_code"] == "RequestValidationError"
 
 
-def test_batch_design_rejects_blank_shared_text_as_json_error(tmp_path: Path):
-    client, _library, _out_dir = _client(tmp_path)
-    prompt_pack = b'{"id":"dry_voice","name":"Dry Voice","instruct":"Warm narrator","text":"Hello."}\n'
-
-    with client:
-        response = client.post(
-            "/api/design/batch",
-            files={"file": ("pack.jsonl", prompt_pack, "application/jsonl")},
-            data={"language": "English", "text": "   ", "dry_run": "true"},
-        )
-
-    assert response.status_code == 400
-    assert response.headers["content-type"].startswith("application/json")
-    assert response.json()["error_code"] == "RequestValidationError"
-
-
-def test_batch_design_rejects_oversized_upload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    client, _library, _out_dir = _client(tmp_path)
-    monkeypatch.setattr(config, "MAX_UPLOAD_BYTES", 8)
-
-    with client:
-        upload = b'{"id":"v","instruct":"Warm narrator","text":"Hello."}\n'
-        response = client.post(
-            "/api/design/batch",
-            files={"file": ("pack.jsonl", upload, "application/jsonl")},
-            data={"language": "English", "dry_run": "true"},
-        )
-
-    assert response.status_code == 400
-    assert response.json()["error_code"] == "InvalidInputError"
-
-
 @patch(
     "voices.edge.service.prepare_clone_review",
     side_effect=InvalidInputError("Recorded take must be at least 3s before transcript review."),

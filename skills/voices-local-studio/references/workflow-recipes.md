@@ -8,25 +8,38 @@ Sequence: run `voices --json doctor`, inspect saved voices with `voices --json l
 
 ## Design one voice
 
-Use when the user wants a new fictional, stylized, or persona-driven voice. `design` generates a reference and saves it in the library; it is not an ephemeral speaking style. A request to create a persona or recurring narrator can authorize this naturally, without a separate confirmation ritual.
+Use when a new reusable voice is part of the requested outcome and it should be described rather than captured from a recording. `design` generates a reference and saves it in the library; it is not an ephemeral speaking style. A request to create a persona or recurring narrator can authorize this naturally, without a separate confirmation ritual.
 
-Sequence: author a structured spec, compile with the workbench, run `voices design`, review with `say`, `render`, or UI, then iterate one variable at a time.
+Sequence: settle who speaks, to whom, where it will be heard and in which language, and get a typical line of the real text; write the description and reference line as [Voice design](voice-design-best-practices.md) describes; read `voices --json design ... --dry-run`; run `voices design`; then play lines from the real text where they will be heard and change one thing per attempt.
 
-## Build a themed prompt pack
+## Design several voices
 
-Use when the requested outcome includes creating multiple distinct voices around one concept, not merely comparing existing voices.
+Use when the requested outcome includes creating several distinct new voices, not merely comparing existing ones.
 
-Sequence: scaffold, vary at least two dimensions per entry, compile JSONL, audit, then run `voices design-batch`.
+Sequence: write one JSONL row per voice, each with its own speaker, listener or situation and its own reference line, as [Several voices](voice-design-best-practices.md#several-voices) describes; audit the rows; read `voices --json design-batch <pack> --dry-run`; run `voices design-batch`; then listen to the set side by side.
 
-## Choose design vs clone
+## Choose an existing voice, design, clone or record
 
-These are creation-path choices once a new reusable voice is in scope, not fallbacks from an ordinary speaking request.
+Start from the saved library. Prefer an existing saved voice when:
+
+- a line of the real text, played in it, already suits the listener and the place where it will be heard
+- the user did not ask for a new voice
+- the task needs speech rather than another library asset
+
+When creation is part of the requested outcome, a new voice is warranted when:
+
+- no saved voice fits the listener, the place or the text
+- the use needs a voice of its own, such as a recurring reader, a character or a service heard again and again
+- the closest saved voice is the wrong person for this listener or place
+
+Those fit problems can justify proposing creation; they do not by themselves authorize saving a voice. If creation is not already covered, explain the available-voice versus new-voice choice before running `design`.
+
+Once a new reusable voice is in scope, the paths below are creation-path choices, not fallbacks from an ordinary speaking request.
 
 Use `design` when:
 
-- the target is a persona
+- no real speaker's identity should be kept: the description and the reference line are the voice's whole source
 - there is no clean source speaker
-- style flexibility matters more than identity capture
 
 Use `clone` when:
 
@@ -42,41 +55,17 @@ Use `record` when:
 
 For `record` and transcript-assisted clone work, capture or upload audio, play the take, inspect the STT draft, accept/retry/edit/replay, and save only after the operator approves audio and transcript. Use `clone review` plus `clone save` for imported audio and `record plan` before interactive microphone capture.
 
-## Choose an existing voice vs design a new one
-
-Prefer an existing saved voice when:
-
-- it already matches the task’s purpose, pace, and authority or warmth
-- the user did not ask for a new persona
-- the task needs speech rather than another library asset
-
-When creation is part of the requested outcome, design a new voice when:
-
-- no saved voice fits the task cleanly
-- the task needs a distinct persona, brand tone, or recurring narrator
-- the existing library is close in style but wrong in emotional temperature or purpose
-
-Those fit problems can justify proposing creation; they do not by themselves authorize saving a voice. If creation is not already covered, explain the available-voice versus new-voice choice before running `design`.
-
-## Task-fit voice heuristics
-
-Useful starting points: calm authority and measured pace for product summaries;
-crisp articulation and medium energy for technical demos; restraint and precision
-for operational reads; brighter delivery without caricature for promotional work.
-Let the actual text and intended listener decide. For fiction, choose a close
-saved voice or design a new one when character creation is part of the request.
-
 ## Use `say` vs `render`
 
 Use `say` when:
 
-- you need fast ephemeral audition
-- you are tuning a prompt live
+- you need fast ephemeral audition on this Mac
 - the user wants immediate local playback and does not need a file
 
 Use `render` when:
 
 - you need a WAV file to keep or hand back
+- the voice will be heard somewhere other than the Mac's speakers, so the WAV can be played there
 - generation-time provenance in the JSON sidecar matters
 
 ## Use the UI

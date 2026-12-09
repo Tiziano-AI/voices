@@ -17,7 +17,7 @@ This skill is local-product-first. Use this matrix to avoid conflation.
 | `--instruct` | VoiceDesign description used by the local `design` command | Not the same thing as hosted synthesis `instructions`. |
 | `instruction` / `instructions` | Not a local public surface | Hosted Qwen synthesis docs use this for expressive control on supported instruct models. |
 | `voice_prompt` | Not a local CLI flag | Hosted Alibaba Voice Design uses this for the design description field. |
-| `preview_text` | Not a local CLI flag | Hosted Voice Design uses a preview line to audition the designed voice. Local `voices design --text` plays the same practical role. |
+| `preview_text` | Not a local CLI flag | Hosted Voice Design uses a preview line only to audition the designed voice. Local `voices design --text` differs: it is the reference line, spoken into the saved recording and kept as its transcript, so every later render continues from it. |
 | `ref_audio` | Clone conditioning audio | Local product stores this as `reference.wav`. |
 | `ref_text` | Transcript for the reference audio | Local product stores this as `reference.txt`. |
 

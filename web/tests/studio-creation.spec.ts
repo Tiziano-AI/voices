@@ -46,26 +46,103 @@ test('design flow creates a voice', async ({ page }) => {
   await page.screenshot({ path: path.join(screenshotDir, 'story-design.png'), fullPage: true });
 });
 
-test('prompt-pack batch design creates a voice from the browser surface', async ({ page }) => {
+function packFile(name: string, lines: string[]) {
+  return { name, mimeType: 'application/octet-stream', buffer: Buffer.from(`${lines.join('\n')}\n`, 'utf-8') };
+}
+
+test('prompt-pack dry run previews each row beside the controls, then the real run creates', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto(baseUrl);
   await page.getByRole('main').getByRole('button', { name: 'Design', exact: true }).click();
   const dialog = page.getByRole('dialog');
   await dialog.getByText('Prompt-pack batch design').click();
-  await dialog.getByLabel('Prompt pack').setInputFiles({
-    name: 'pack.jsonl',
-    mimeType: 'application/jsonl',
-    buffer: Buffer.from(
-      '{"id":"batch_voice","name":"Batch Voice","instruct":"Warm narrator with crisp diction and measured documentary pace.","text":"Hello from batch."}\n',
-      'utf-8',
-    ),
-  });
+  const batch = dialog.locator('details');
+  const status = batch.getByRole('status');
+  await dialog
+    .getByLabel('Prompt pack')
+    .setInputFiles(
+      packFile('preview.jsonl', [
+        '{"id":"harbour_pilot","instruct":"A harbour pilot talking a captain through the channel at dawn.","text":"Keep her on the red buoys until the bend.","language":"Italian"}',
+        '{"id":"night_porter","instruct":"A night porter telling a late guest where the lift is."}',
+      ]),
+    );
+  await expect(dialog.getByLabel('Dry run')).toBeChecked();
+  await dialog.getByRole('button', { name: 'Run prompt pack', exact: true }).click();
+
+  await expect(status).toHaveText(
+    'Dry run: nothing was saved. 1 of 2 voices would be designed; 1 has no reference text.',
+  );
+  const pilot = batch.getByRole('article').filter({ hasText: 'harbour_pilot' });
+  await expect(pilot.getByText('A harbour pilot talking a captain through the channel at dawn.')).toBeVisible();
+  await expect(pilot.getByText('Keep her on the red buoys until the bend.')).toBeVisible();
+  await expect(pilot.getByText('Italian', { exact: true })).toBeVisible();
+  const porter = batch.getByRole('article').filter({ hasText: 'night_porter' });
+  await expect(porter.getByText('A night porter telling a late guest where the lift is.')).toBeVisible();
+  await expect(porter.getByText('English', { exact: true })).toBeVisible();
+  const missing = porter.getByText('Missing: add "text" to this row or fill Shared text.');
+  await expect(missing).toBeVisible();
+
+  await dialog.locator('.creation-main').hover();
+  await page.mouse.wheel(0, -5000);
+  await expect(dialog.getByRole('button', { name: 'Close', exact: true })).toBeInViewport();
+  await expect(missing).not.toBeInViewport();
+  await page.mouse.wheel(0, 5000);
+  await expect(missing).toBeInViewport();
+
+  await dialog
+    .getByLabel('Prompt pack')
+    .setInputFiles(
+      packFile('pack.jsonl', [
+        '{"id":"batch_voice","name":"Batch Voice","instruct":"Warm narrator with crisp diction and measured documentary pace.","text":"Hello from batch."}',
+      ]),
+    );
+  await expect(batch.getByRole('article')).toHaveCount(0);
+  await expect(status).toBeEmpty();
+
   await dialog.getByLabel('Dry run').uncheck();
   await dialog.getByRole('button', { name: 'Run prompt pack', exact: true }).click();
-  await expect(dialog.getByText('batch_voice')).toBeVisible();
+  await expect(status).toHaveText('Saved 1 voice to the library.');
+  await expect(batch.getByRole('article').filter({ hasText: 'batch_voice' })).toBeVisible();
   await dialog.getByRole('button', { name: 'Close', exact: true }).click();
   await expect(
     page.getByRole('list', { name: 'Saved voices' }).getByRole('button', { name: 'Select Batch Voice (batch_voice)' }),
   ).toBeVisible();
+});
+
+test('a prompt-pack error is shown beside the batch controls, not at the top of the dialog', async ({ page }) => {
+  await page.goto(baseUrl);
+  await page.getByRole('main').getByRole('button', { name: 'Design', exact: true }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByText('Prompt-pack batch design').click();
+  await dialog.getByLabel('Prompt pack').setInputFiles(packFile('pack.txt', ['A ferry deckhand calling boarding.']));
+  await dialog.getByRole('button', { name: 'Run prompt pack', exact: true }).click();
+  const status = dialog.locator('details').getByRole('status');
+  await expect(status).toContainText('A .txt prompt pack needs Shared text');
+  await expect(status).toBeInViewport();
+  await expect(dialog.getByRole('alert')).toBeEmpty();
+});
+
+test('the creation dialog takes focus, keeps it, closes on Escape and returns focus', async ({ page }) => {
+  await page.goto(baseUrl);
+  const opener = page.getByRole('main').getByRole('button', { name: 'Design', exact: true });
+  await opener.focus();
+  await page.keyboard.press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Build a new voice' });
+  await expect(dialog).toBeVisible();
+  const focusPlace = () =>
+    page.evaluate(() => {
+      const active = document.activeElement;
+      if (active === null || active === document.body) return 'none';
+      return active.closest('dialog') ? 'dialog' : 'outside';
+    });
+  expect(await focusPlace()).toBe('dialog');
+  for (let step = 0; step < 30; step += 1) {
+    await page.keyboard.press('Tab');
+    expect(await focusPlace()).not.toBe('outside');
+  }
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await expect(opener).toBeFocused();
 });
 
 test('closing design flow abandons a late create response', async ({ page }) => {

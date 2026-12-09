@@ -290,7 +290,12 @@ class CloneSaveRequest(BaseModel):
 
 
 class BatchDesignRow(BaseModel):
-    """One row in the batch-design browser result."""
+    """One row in the batch-design browser result.
+
+    Dry-run rows carry the description in ``detail``, the reference line the row would design with in
+    ``reference_text`` (``None`` when neither the row nor the shared text supplies one) and the language it
+    would be designed in, which the real run uses too: the row's own, else the batch language.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -298,6 +303,8 @@ class BatchDesignRow(BaseModel):
     name: str
     status: str
     detail: str
+    reference_text: str | None = None
+    language: str | None = None
 
 
 class BatchDesignResult(BaseModel):
@@ -329,7 +336,7 @@ class BatchDesignForm(BaseModel):
     @field_validator("text")
     @classmethod
     def validate_text(cls, value: str | None) -> str | None:
-        """Normalize optional shared batch seed text."""
+        """Normalize the optional shared batch reference line."""
         if value is None:
             return None
         return _require_non_empty("text", value)

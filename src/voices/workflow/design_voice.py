@@ -136,7 +136,7 @@ def create_voice_batch(
     for prompt in prompts:
         text = prompt.text or default_text
         if text is None:
-            failures.append((prompt.id, "No seed text provided."))
+            failures.append((prompt.id, "No reference line provided."))
             continue
         try:
             successes.append(

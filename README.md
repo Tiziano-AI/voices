@@ -73,25 +73,24 @@ uv run voices ui
 
 Doctor checks readiness without loading a model. In the studio:
 
-1. Choose **Design** and describe an original voice.
+1. Choose **Design**, say who speaks and to whom, and give a typical line.
 2. Save the voice, enter a line you actually want to use, and preview it.
 3. Listen, then choose **Save preview** to keep that exact WAV and its JSON sidecar.
 
 Stop the studio with Ctrl-C in its terminal. Unsaved previews are temporary;
 saved voices live under `~/.voices` and exports under `./outputs` by default.
 
-For the same path in the terminal, preview the proposed voice with `--dry-run`,
-then create it and render a line. These generation commands may download models:
+For the same path in the terminal, preview with `--dry-run`, then create the
+voice and render a line. Generation may download models:
 
 ```bash
-uv run voices design --id studio_narrator --name "Studio Narrator" --language English \
-  --instruct "A calm adult narrator, clear diction, natural pacing, no theatrical emphasis." \
-  --text "A small idea becomes useful when someone can put it to work." --dry-run
-uv run voices design --id studio_narrator --name "Studio Narrator" --language English \
-  --instruct "A calm adult narrator, clear diction, natural pacing, no theatrical emphasis." \
-  --text "A small idea becomes useful when someone can put it to work."
-uv run voices --json render studio_narrator "This is a line worth keeping."
-uv run voices --json outputs list --voice studio_narrator
+voice=(--id bike_mechanic --name "Bike Mechanic" --language English
+  --instruct "A bike mechanic in his thirties talking a beginner through a repair. Mid-low, easy and practical; he says each step, then waits."
+  --text "Spin the back wheel. If it rubs once each turn, the rim is bent, not the brake.")
+uv run voices design "${voice[@]}" --dry-run
+uv run voices design "${voice[@]}" &&
+  uv run voices --json render bike_mechanic "Loosen the bolt half a turn, then try again." &&
+  uv run voices --json outputs list --voice bike_mechanic
 ```
 
 CLI `render` generates a new performance; it does not recover a studio preview.
@@ -126,11 +125,11 @@ Add global `--json` before the command when Codex or another tool needs stable o
 
 ```bash
 uv run voices --json doctor
-uv run voices --json list --language English --source design --query noir --limit 20
-uv run voices --json resolve noir
-uv run voices --json show noir_narrator
-uv run voices --json outputs list --voice noir_narrator --limit 20
-uv run voices --json outputs show noir_narrator 20260408T120000Z__line.wav
+uv run voices --json list --language English --source design --query bingo --limit 20
+uv run voices --json resolve bingo
+uv run voices --json show bingo_caller
+uv run voices --json outputs list --voice bingo_caller --limit 20
+uv run voices --json outputs show bingo_caller 20260408T120000Z__line.wav
 ```
 
 - JSON success payloads write one JSON document to stdout
@@ -167,16 +166,17 @@ Create one reference voice from a VoiceDesign description.
 
 ```bash
 uv run voices design \
-  --id noir_narrator \
-  --instruct "Low, smoky, restrained authority, measured pacing." \
-  --text "Control is not the absence of feeling. It is the discipline to place it exactly where it belongs." \
+  --id bingo_caller \
+  --instruct "A woman in her sixties calling the numbers at a bingo night. Bright and carrying, brisk and a little cheeky; each number lands clean." \
+  --text "Eyes down, everyone. First tonight, on its own, number seven. And next, all the fours, forty-four." \
   --language English \
-  --name "Noir Narrator"
+  --name "Bingo Caller"
 ```
 
-- `--id` must be a strict slug such as `noir_narrator` or `matteo-01`
+- `--id` must be a strict slug such as `bingo_caller` or `matteo-01`
 - `--overwrite` replaces an existing saved voice at the same id
-- `--instruct` is the VoiceDesign description for the target voice
+- `--instruct` says who speaks, to whom and how; it is used once
+- `--text` is a typical line; its recording is saved and later lines continue from it
 - `--dry-run` validates and reports the voice that would be created without loading the model or writing the library
 
 ### `design-batch`
@@ -184,13 +184,12 @@ uv run voices design \
 Create multiple design voices from a prompt pack.
 
 ```bash
-uv run voices design-batch examples/prompts/basic.jsonl \
-  --text "Control is not the absence of feeling. It is the discipline to place it exactly where it belongs." \
-  --language English
+uv run voices design-batch examples/prompts/basic.jsonl --dry-run
+uv run voices design-batch examples/prompts/basic.jsonl
 ```
 
 - Supported prompt files: `.jsonl` and `.txt`
-- `.txt` prompt files require `--text` to supply the shared seed text
+- `.txt` prompt files require `--text` as the reference line every row shares
 - Comment lines starting with `#` are ignored in `.txt` prompt files
 - `--dry-run` previews the voices that would be created without generating them
 - `--overwrite` replaces existing saved voices with matching ids
@@ -247,7 +246,7 @@ uv run voices --json record plan --mode guided --language English
 Speak immediately through macOS speakers.
 
 ```bash
-uv run voices say "We proceed at dawn." --voice noir_narrator
+uv run voices say "Top of the shop, ninety." --voice bingo_caller
 ```
 
 - `--voice` is optional; when omitted, `say` uses the most recently created saved voice
@@ -260,8 +259,8 @@ uv run voices say "We proceed at dawn." --voice noir_narrator
 Render a WAV plus JSON sidecar.
 
 ```bash
-uv run voices render noir_narrator "We proceed at dawn."
-uv run voices render noir_narrator --text-file ./line.txt --play
+uv run voices render bingo_caller "Top of the shop, ninety."
+uv run voices render bingo_caller --text-file ./line.txt --play
 ```
 
 - `--text-file` reads render text from a file instead of a positional argument
@@ -282,18 +281,18 @@ Inspect the library, resolve human input to stable ids, inspect rendered outputs
 
 ```bash
 uv run voices list
-uv run voices list --language English --source design --query noir --limit 20
-uv run voices resolve noir
-uv run voices show noir_narrator
-uv run voices outputs list --voice noir_narrator
-uv run voices outputs show noir_narrator 20260408T120000Z__line.json
+uv run voices list --language English --source design --query bingo --limit 20
+uv run voices resolve bingo
+uv run voices show bingo_caller
+uv run voices outputs list --voice bingo_caller
+uv run voices outputs show bingo_caller 20260408T120000Z__line.json
 ```
 
 Preview a deletion before confirming it:
 
 ```bash
-uv run voices delete noir_narrator --dry-run
-uv run voices delete noir_narrator --yes
+uv run voices delete bingo_caller --dry-run
+uv run voices delete bingo_caller --yes
 ```
 
 - `list` shows `id`, `lang`, `source`, and wrapped `desc`
@@ -354,7 +353,7 @@ Supported languages: `Chinese`, `English`, `French`, `German`, `Italian`, `Japan
 
 Use `--language` explicitly whenever the target spoken language is not the default `English`.
 
-For `voices design`, `--instruct` is the VoiceDesign description. Official hosted Voice Design guidance recommends English or Chinese descriptions. The local MLX/Qwen runtime does not enforce that restriction, so `voices` treats it as guidance, not as a validation rule.
+For `voices design`, `--instruct` is the VoiceDesign description. Write it in English, as the [design guide](skills/voices-local-studio/references/voice-design-best-practices.md) explains; the CLI does not validate its language.
 
 `Auto` remains an upstream Qwen capability, but it is not a supported product input in this repo.
 
@@ -362,8 +361,8 @@ The local STT runtime can support a broader set of languages, but the product in
 
 ## Prompt packs
 
-`examples/prompts/basic.jsonl` is a neutral two-voice starter pack. Preview the
-proposed voices with `design-batch --dry-run` before generating audio.
+`examples/prompts/basic.jsonl` holds two unlike voices, each with its own
+reference line. Preview a pack with `design-batch --dry-run` before generating.
 
 ## Development
 

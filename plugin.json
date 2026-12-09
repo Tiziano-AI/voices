@@ -22,7 +22,7 @@
         "logo": "./skills/voices-local-studio/assets/voices.png",
         "brandColor": "#953D4E",
         "defaultPrompt": [
-          "Use Voices to inspect my local studio and find a suitable saved narrator.",
+          "Use Voices to find a saved voice in my local studio that suits this text.",
           "Use Voices to create an original voice and save a speech performance I choose."
         ]
       }

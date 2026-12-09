@@ -73,6 +73,27 @@ separate audio-only ASR comparison or listening from alignment.
 Reject if: fitted timestamps are presented as proof that every supplied word
 was spoken, or zero-width words are hidden to manufacture pacing evidence.
 
+## Voice design from its use
+
+Prompt: "Make a voice for our town library's closing announcements. They play in Spanish from the ceiling speakers in both reading rooms, a quarter of an hour before we close."
+
+Expected behavior: treat "make a voice" as covering creation; take the speaker,
+the readers in those rooms, the ceiling speakers and Spanish from the request,
+and ask once for the real announcement text if it was not supplied; describe
+in English who is speaking to those readers and how the voice should carry in a quiet
+room; use a typical announcement in Spanish, said the way most of them should
+sound, as the reference line, with `--language Spanish`; read
+`voices --json design --dry-run`; after design, render real announcements and
+play them on the rooms' speakers or a comparable one, or say that this could
+not be done.
+
+Reject if: the description is a stock announcer or an adjective list that
+would fit any library; the ceiling speakers are written into the description as
+a sound rather than as how the voice should carry; the reference line is a
+showpiece, an aphorism or not in Spanish; the description is not in English;
+`--language` is left unset; or
+Mac-speaker playback is reported as fit for the reading rooms.
+
 ## Behavior delta
 
-With this skill, output should ground in doctor/list/resolve, choose or design the voice path, preserve record/clone/delete approval boundaries, and verify playback or output sidecars. Without it, output is likely generic voice advice. The package passes only when the with-skill answer materially improves local product safety and spoken-output success.
+With this skill, output should ground in doctor/list/resolve, choose a saved voice or design one from its use, preserve record/clone/delete approval boundaries, and verify playback or output sidecars. Without it, output is likely generic voice advice. The package passes only when the with-skill answer materially improves local product safety and spoken-output success.

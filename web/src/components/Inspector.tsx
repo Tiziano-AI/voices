@@ -92,7 +92,7 @@ export function Inspector({
                 </div>
                 {detail.record.source.kind === 'design' ? (
                   <div>
-                    <dt>Design prompt</dt>
+                    <dt>Voice design</dt>
                     <dd>{detail.record.source.instruct}</dd>
                   </div>
                 ) : null}

@@ -59,11 +59,40 @@ def test_txt_valid(tmp_path):
     assert prompts[0].instruct == "Low smoky narrator"
 
 
-def test_txt_requires_default_text(tmp_path):
+@pytest.mark.parametrize("default_text", [None, "", "   "])
+@pytest.mark.parametrize("content", ["Some prompt\n", "# only a comment\n"])
+def test_txt_requires_a_shared_line_even_without_rows(tmp_path, content, default_text):
     prompt_file = tmp_path / "prompts.txt"
-    prompt_file.write_text("Some prompt\n", encoding="utf-8")
-    with pytest.raises(InvalidPromptFileError, match="--text"):
-        load_prompts(prompt_file, default_text=None, default_language="English")
+    prompt_file.write_text(content, encoding="utf-8")
+    with pytest.raises(InvalidPromptFileError, match=r"needs --text: the reference line its rows share"):
+        load_prompts(prompt_file, default_text=default_text, default_language="English")
+
+
+@pytest.mark.parametrize("name", ["prompts.jsonl", "prompts.txt"])
+def test_a_file_that_is_not_utf8_is_an_invalid_prompt_file(tmp_path, name):
+    prompt_file = tmp_path / name
+    prompt_file.write_bytes('{"id":"v1","instruct":"Caf\u00e9 owner"}\n'.encode("latin-1"))
+    with pytest.raises(InvalidPromptFileError, match="is not UTF-8 text"):
+        load_prompts(prompt_file, default_text="Hello.", default_language="English")
+
+
+def test_a_byte_order_mark_is_not_part_of_the_first_line(tmp_path):
+    txt = tmp_path / "prompts.txt"
+    txt.write_text("\ufeff# comment\nBright radio host\n", encoding="utf-8")
+    jsonl = tmp_path / "prompts.jsonl"
+    jsonl.write_text('\ufeff{"id":"v1","instruct":"x"}\n', encoding="utf-8")
+
+    assert [prompt.instruct for prompt in load_prompts(txt, default_text="Hello.", default_language="English")] == [
+        "Bright radio host"
+    ]
+    assert [prompt.id for prompt in load_prompts(jsonl, default_text="Hello.", default_language="English")] == ["v1"]
+
+
+def test_jsonl_nested_too_deeply_is_malformed(tmp_path):
+    prompt_file = tmp_path / "prompts.jsonl"
+    prompt_file.write_text("[" * 1_000_000 + "]" * 1_000_000 + "\n", encoding="utf-8")
+    with pytest.raises(InvalidPromptFileError, match="Malformed JSON on line 1"):
+        load_prompts(prompt_file, default_text="Hello.", default_language="English")
 
 
 def test_unsupported_extension(tmp_path):

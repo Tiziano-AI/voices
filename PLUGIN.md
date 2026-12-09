@@ -32,8 +32,8 @@ playback and saving stay on Mac; see the CLI's optional-compute contract.
 
 ## Try it
 
-- “Find a saved voice that would suit this narration.”
-- “Create an original, calm narrator and let me compare a few lines.”
+- “Find a saved voice that suits this text and the people who will hear it.”
+- “Create a voice for my cooking videos and let me compare a few lines.”
 - “Render this text with my selected voice and keep the WAV.”
 
 Creating a voice saves a reusable reference. An ordinary speech request uses
@@ -42,7 +42,7 @@ an existing voice; cloning and microphone recording require that specific intent
 ## Use and removal
 
 The skill resolves the CLI from `PATH` and checks the selected installation.
-Its bundled prompt workbench uses only Python's standard library and runs no models.
+Its bundled pack audit uses only Python's standard library and runs no models.
 
 Disabling the plugin removes its guidance from new work; an open chat may still
 retain it. Uninstalling removes the host-owned plugin while preserving the CLI,

@@ -1,3 +1,5 @@
+import { useId, useLayoutEffect, useRef } from 'react';
+
 import type { AudioSource, CreationMode, UiConfig, VoiceDetail } from '../lib/types';
 import { ClonePane } from './creation/ClonePane';
 import { DesignPane } from './creation/DesignPane';
@@ -28,7 +30,7 @@ function modeHeading(mode: CreationMode): string {
 
 function modeCopy(mode: CreationMode): string {
   if (mode === 'design') {
-    return 'Describe the voice, give it a line, and save the result directly into the library.';
+    return 'Say who speaks and to whom, add a typical line of the real text, and save the voice to the library.';
   }
   if (mode === 'clone') {
     return 'Upload a recording, review the transcript, then save the approved reference voice.';
@@ -48,63 +50,90 @@ export function CreationStudio({
   onError,
   onPlayReviewAudio,
 }: CreationStudioProps) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
+
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!open || !dialog) {
+      return;
+    }
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    dialog.showModal();
+    return () => {
+      if (dialog.open) {
+        dialog.close();
+      }
+      if (opener?.isConnected) {
+        opener.focus();
+      }
+    };
+  }, [open]);
+
   if (!open) {
     return null;
   }
 
   return (
-    <div className="studio-modal-shell" role="dialog" aria-modal="true">
-      <div className="studio-modal">
-        <aside className="creation-rail">
-          <div className="creation-rail-copy">
-            <h2>Build a new voice</h2>
-          </div>
-          <div className="creation-tabs">
-            {(['design', 'clone', 'record'] as const).map((tab) => (
-              <button
-                key={tab}
-                type="button"
-                className={`creation-tab ${mode === tab ? 'is-active' : ''}`}
-                onClick={() => onModeChange(tab)}
-              >
-                <strong>{tab === 'design' ? 'Design' : tab === 'clone' ? 'Clone file' : 'Record live'}</strong>
-              </button>
-            ))}
-          </div>
-        </aside>
-
-        <div className="creation-main">
-          <div className="modal-header">
-            <div>
-              <h3>{modeHeading(mode)}</h3>
-              <p className="muted-copy">{modeCopy(mode)}</p>
-            </div>
-            <button type="button" className="text-button" onClick={onClose}>
-              Close
-            </button>
-          </div>
-
-          <p className={errorMessage ? 'edge-message' : 'edge-message sr-only'} role="alert">
-            {errorMessage}
-          </p>
-
-          {mode === 'design' ? (
-            <DesignPane
-              config={config}
-              onBatchCreated={onBatchCreated}
-              onCreated={onCreated}
-              onError={onError}
-              onPlayReviewAudio={onPlayReviewAudio}
-            />
-          ) : null}
-          {mode === 'clone' ? (
-            <ClonePane config={config} onCreated={onCreated} onError={onError} onPlayReviewAudio={onPlayReviewAudio} />
-          ) : null}
-          {mode === 'record' ? (
-            <RecordPane config={config} onCreated={onCreated} onError={onError} onPlayReviewAudio={onPlayReviewAudio} />
-          ) : null}
+    <dialog
+      ref={dialogRef}
+      className="studio-modal"
+      aria-labelledby={titleId}
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
+    >
+      <aside className="creation-rail">
+        <div className="creation-rail-copy">
+          <h2 id={titleId}>Build a new voice</h2>
         </div>
+        <div className="creation-tabs">
+          {(['design', 'clone', 'record'] as const).map((tab) => (
+            <button
+              key={tab}
+              type="button"
+              className={`creation-tab ${mode === tab ? 'is-active' : ''}`}
+              onClick={() => onModeChange(tab)}
+            >
+              <strong>{tab === 'design' ? 'Design' : tab === 'clone' ? 'Clone file' : 'Record live'}</strong>
+            </button>
+          ))}
+        </div>
+      </aside>
+
+      {/* Focusable so that clicking its text lets PageDown and the arrow keys scroll it. */}
+      <div className="creation-main" tabIndex={-1}>
+        <div className="modal-header">
+          <div>
+            <h3>{modeHeading(mode)}</h3>
+            <p className="muted-copy">{modeCopy(mode)}</p>
+          </div>
+          <button type="button" className="text-button" onClick={onClose}>
+            Close
+          </button>
+        </div>
+
+        <p className={errorMessage ? 'edge-message' : 'edge-message sr-only'} role="alert">
+          {errorMessage}
+        </p>
+
+        {mode === 'design' ? (
+          <DesignPane
+            config={config}
+            onBatchCreated={onBatchCreated}
+            onCreated={onCreated}
+            onError={onError}
+            onPlayReviewAudio={onPlayReviewAudio}
+          />
+        ) : null}
+        {mode === 'clone' ? (
+          <ClonePane config={config} onCreated={onCreated} onError={onError} onPlayReviewAudio={onPlayReviewAudio} />
+        ) : null}
+        {mode === 'record' ? (
+          <RecordPane config={config} onCreated={onCreated} onError={onError} onPlayReviewAudio={onPlayReviewAudio} />
+        ) : null}
       </div>
-    </div>
+    </dialog>
   );
 }

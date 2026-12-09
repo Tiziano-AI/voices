@@ -1,12 +1,52 @@
 import json
 from unittest.mock import patch
 
+import pytest
 from helpers import MOCK_AUDIO
+from rich.text import Text
 from typer.testing import CliRunner
 
 from voices.cli import app
+from voices.cli_create import MISSING_REFERENCE_LINE
 
 runner = CliRunner()
+TERMINAL_80 = {"COLUMNS": "80"}
+FLOOR_BRIEF = (
+    "A shift supervisor in her forties reading the day's safety notes to the forklift drivers "
+    "before they start. Mid-low and level, plain words in short phrases with a breath between them."
+)
+FLOOR_LINE = (
+    "Aisle four [north side] stays closed until the racking is checked. Keep your speed down past the dock doors."
+)
+REFUGE_BRIEF = (
+    "The keeper of a mountain refuge, a man in his sixties, telling callers the morning's conditions "
+    "the way he would across the counter."
+)
+SHARED_LINE = "Il sentiero del passo è aperto. Più in alto la neve è dura fino a mezzogiorno: partite presto."
+
+
+def table_rows(output: str) -> list[list[list[str]]]:
+    """Split a rendered table into rows of columns, each column holding its wrapped line fragments."""
+    rows: list[list[list[str]]] = []
+    current: list[list[str]] | None = None
+    for line in Text.from_ansi(output).plain.splitlines():
+        if not line.startswith(("┃", "│")):
+            current = None
+            continue
+        cells = [cell.strip() for cell in line[1:-1].split(line[0])]
+        if current is None:
+            current = [[] for _ in cells]
+            rows.append(current)
+        for fragments, cell in zip(current, cells, strict=True):
+            if cell:
+                fragments.append(cell)
+    return rows
+
+
+def assert_fits_80_columns_without_cutting(output: str) -> None:
+    """A long dry run fills an 80-column terminal exactly and hides no text behind an ellipsis."""
+    assert max(len(line) for line in Text.from_ansi(output).plain.splitlines()) == 80
+    assert "…" not in output
 
 
 @patch("voices.workflow.design_voice.design_reference_audio", return_value=(MOCK_AUDIO, 24000))
@@ -164,9 +204,49 @@ def test_design_json_dry_run_does_not_generate(mock_design_audio, tmp_path):
 
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
+    assert set(payload) == {"voice", "dry_run", "paths"}
     assert payload["dry_run"] is True
-    assert payload["voice"]["id"] == "v1"
+    assert payload["voice"] == {
+        "id": "v1",
+        "name": "V1",
+        "language": "English",
+        "source_kind": "design",
+        "description": "Low narrator",
+        "reference_text": "Hello world.",
+    }
     assert not (lib / "v1").exists()
+    mock_design_audio.assert_not_called()
+
+
+@patch("voices.workflow.design_voice.design_reference_audio")
+def test_design_dry_run_table_shows_reference_line_beside_description(mock_design_audio, tmp_path):
+    lib = tmp_path / "voices"
+    result = runner.invoke(
+        app,
+        [
+            "design",
+            "--id",
+            "floor_supervisor",
+            "--instruct",
+            FLOOR_BRIEF,
+            "--text",
+            FLOOR_LINE,
+            "--library",
+            str(lib),
+            "--dry-run",
+        ],
+        env=TERMINAL_80,
+    )
+
+    assert result.exit_code == 0, result.output
+    header, row = table_rows(result.stdout)
+    assert header == [["Voice"], ["Description"], ["Reference line"]]
+    voice, description, reference_line = row
+    assert voice == ["floor_supervisor", "Floor Supervisor", "English"]
+    assert " ".join(description) == FLOOR_BRIEF
+    assert " ".join(reference_line) == FLOOR_LINE
+    assert_fits_80_columns_without_cutting(result.stdout)
+    assert not lib.exists()
     mock_design_audio.assert_not_called()
 
 
@@ -223,11 +303,116 @@ def test_design_batch_invalid_prompt_exits_2(tmp_path):
 
 def test_design_batch_json_dry_run(tmp_path):
     prompts = tmp_path / "prompts.jsonl"
-    prompts.write_text('{"id":"a","instruct":"x"}\n{"id":"b","instruct":"y"}\n', encoding="utf-8")
+    prompts.write_text('{"id":"a","instruct":"x","text":"Own line."}\n{"id":"b","instruct":"y"}\n', encoding="utf-8")
+    lib = tmp_path / "voices"
 
-    result = runner.invoke(app, ["--json", "design-batch", str(prompts), "--text", "Hello.", "--dry-run"])
+    result = runner.invoke(
+        app,
+        ["--json", "design-batch", str(prompts), "--text", "Hello.", "--library", str(lib), "--dry-run"],
+    )
 
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
     assert payload["count"] == 2
-    assert payload["items"][0]["id"] == "a"
+    assert payload["items"] == [
+        {"id": "a", "name": "A", "language": "English", "instruct": "x", "text": "Own line."},
+        {"id": "b", "name": "B", "language": "English", "instruct": "y", "text": "Hello."},
+    ]
+    assert not lib.exists()
+
+
+@patch("voices.workflow.design_voice.design_reference_audio")
+def test_design_batch_dry_run_table_shows_the_line_each_row_will_use(mock_design_audio, tmp_path):
+    lib = tmp_path / "voices"
+    prompts = tmp_path / "prompts.jsonl"
+    rows = [
+        {"id": "warehouse_floor_safety_supervisor", "instruct": FLOOR_BRIEF, "text": FLOOR_LINE},
+        {"id": "refuge_keeper", "name": "Keeper", "language": "Italian", "instruct": REFUGE_BRIEF},
+        {"id": "refuge_night_keeper", "language": "Italian", "instruct": REFUGE_BRIEF, "text": None},
+    ]
+    prompts.write_text("".join(f"{json.dumps(row)}\n" for row in rows), encoding="utf-8")
+
+    result = runner.invoke(
+        app,
+        ["design-batch", str(prompts), "--text", SHARED_LINE, "--library", str(lib), "--dry-run"],
+        env=TERMINAL_80,
+    )
+
+    assert result.exit_code == 0, result.output
+    header, floor, refuge, night = table_rows(result.stdout)
+    assert header == [["Voice"], ["Description"], ["Reference line"]]
+    assert "warehouse_floor_safety_supervisor" in "".join(floor[0])
+    assert " ".join(floor[1]) == FLOOR_BRIEF
+    assert " ".join(floor[2]) == FLOOR_LINE
+    assert refuge[0] == ["refuge_keeper", "Keeper", "Italian"]
+    assert " ".join(refuge[1]) == REFUGE_BRIEF
+    assert " ".join(refuge[2]) == SHARED_LINE
+    assert "refuge_night_keeper" in "".join(night[0])
+    assert " ".join(night[2]) == SHARED_LINE
+    assert_fits_80_columns_without_cutting(result.stdout)
+    assert not lib.exists()
+    mock_design_audio.assert_not_called()
+
+
+def test_design_batch_dry_run_table_marks_a_row_without_a_reference_line(tmp_path):
+    prompts = tmp_path / "prompts.jsonl"
+    prompts.write_text('{"id":"a","instruct":"x"}\n', encoding="utf-8")
+
+    result = runner.invoke(
+        app,
+        ["design-batch", str(prompts), "--library", str(tmp_path / "voices"), "--dry-run"],
+        env=TERMINAL_80,
+    )
+
+    assert result.exit_code == 0, result.output
+    _header, row = table_rows(result.stdout)
+    assert " ".join(row[2]) == MISSING_REFERENCE_LINE
+
+
+@pytest.mark.parametrize("shared", ["", "   "])
+@pytest.mark.parametrize("mode", [[], ["--dry-run"], ["--json"], ["--json", "--dry-run"]], ids=str)
+@patch("voices.workflow.design_voice.design_reference_audio")
+def test_design_batch_rejects_a_blank_shared_line_up_front(mock_design_audio, tmp_path, mode, shared):
+    prompts = tmp_path / "prompts.jsonl"
+    prompts.write_text('{"id":"a","instruct":"x","text":"Own line."}\n{"id":"b","instruct":"y","text":null}\n')
+    lib = tmp_path / "voices"
+    json_mode = ["--json"] if "--json" in mode else []
+    dry_run = ["--dry-run"] if "--dry-run" in mode else []
+
+    result = runner.invoke(
+        app, [*json_mode, "design-batch", str(prompts), "--text", shared, "--library", str(lib), *dry_run]
+    )
+
+    assert result.exit_code == 2
+    assert "--text must not be empty" in result.output
+    if json_mode:
+        assert json.loads(result.stdout)["error"]["code"] == "invalid_input"
+    assert not lib.exists()
+    mock_design_audio.assert_not_called()
+
+
+@patch("voices.workflow.design_voice.design_reference_audio", return_value=(MOCK_AUDIO, 24000))
+def test_design_batch_previews_and_designs_with_the_same_trimmed_shared_line(mock_design_audio, tmp_path):
+    prompts = tmp_path / "prompts.jsonl"
+    prompts.write_text('{"id":"absent","instruct":"x"}\n{"id":"null","instruct":"y","text":null}\n')
+    lib = tmp_path / "voices"
+    arguments = ["design-batch", str(prompts), "--text", "  Doors close at nine.  ", "--library", str(lib)]
+
+    preview = runner.invoke(app, ["--json", *arguments, "--dry-run"])
+    table = runner.invoke(app, [*arguments, "--dry-run"], env=TERMINAL_80)
+    designed = runner.invoke(app, ["--json", *arguments])
+
+    assert [item["text"] for item in json.loads(preview.stdout)["items"]] == ["Doors close at nine."] * 2
+    assert [" ".join(row[2]) for row in table_rows(table.stdout)[1:]] == ["Doors close at nine."] * 2
+    assert designed.exit_code == 0, designed.output
+    assert [call.kwargs["text"] for call in mock_design_audio.call_args_list] == ["Doors close at nine."] * 2
+
+
+def test_design_batch_json_reports_a_pack_that_is_not_utf8(tmp_path):
+    prompts = tmp_path / "prompts.jsonl"
+    prompts.write_bytes('{"id":"a","instruct":"Café owner","text":"Hello."}\n'.encode("latin-1"))
+
+    result = runner.invoke(app, ["--json", "design-batch", str(prompts), "--library", str(tmp_path / "v"), "--dry-run"])
+
+    assert result.exit_code == 2
+    assert json.loads(result.stdout)["error"]["code"] == "invalid_prompt_file"

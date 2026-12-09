@@ -4,9 +4,10 @@ from unittest.mock import patch
 import pytest
 from helpers import MOCK_AUDIO, seed_clone_voice
 
+from voices.domain.contracts import DesignPromptInput
 from voices.domain.errors import VoiceAlreadyExistsError, VoiceNotFoundError
-from voices.edge.contracts import CloneSaveRequest
-from voices.edge.service import StudioContext, save_clone_from_review
+from voices.edge.contracts import BatchDesignForm, CloneSaveRequest
+from voices.edge.service import LoadedBatchDesign, StudioContext, dry_run_batch_design, save_clone_from_review
 from voices.edge.storage import StudioAssetStore
 
 
@@ -130,3 +131,33 @@ def test_failed_clone_save_releases_review_claim(tmp_path):
 
     assert detail.record.id == "recovered_voice"
     assert (library / "recovered_voice" / "voice.json").exists()
+
+
+def test_batch_dry_run_shows_the_reference_line_each_row_would_design_with():
+    prompts = [
+        DesignPromptInput(id="own_line", instruct="A ferry deckhand calling boarding.", text="Cars board first."),
+        DesignPromptInput(id="shared_line", instruct="A bookseller recommending one novel."),
+    ]
+
+    shared = dry_run_batch_design(LoadedBatchDesign(prompts=prompts, form=BatchDesignForm(text="Shared line.")))
+    unset = dry_run_batch_design(LoadedBatchDesign(prompts=prompts, form=BatchDesignForm()))
+
+    assert [(row.detail, row.reference_text) for row in shared.rows] == [
+        ("A ferry deckhand calling boarding.", "Cars board first."),
+        ("A bookseller recommending one novel.", "Shared line."),
+    ]
+    assert [row.reference_text for row in unset.rows] == ["Cars board first.", None]
+
+
+def test_batch_dry_run_shows_the_language_each_row_would_design_in():
+    prompts = [
+        DesignPromptInput(id="own_language", instruct="A ferry deckhand calling boarding.", language="Italian"),
+        DesignPromptInput(id="batch_language", instruct="A bookseller recommending one novel."),
+    ]
+
+    result = dry_run_batch_design(LoadedBatchDesign(prompts=prompts, form=BatchDesignForm(language="German")))
+
+    assert [(row.voice_id, row.language) for row in result.rows] == [
+        ("own_language", "Italian"),
+        ("batch_language", "German"),
+    ]

@@ -52,20 +52,8 @@ In the local product:
 Check the draft against the normalized WAV and correct its `transcript` field
 before `clone save`. Saving does not add a second transcript-approval prompt.
 
-## Design vs clone decision rule
+## Design or clone
 
 Choose between these paths when creating a new reusable voice is in scope. For ordinary speech, select a suitable saved voice; source-audio or style fit alone does not authorize library creation.
 
-Prefer `design` when:
-
-- the target is fictional or persona-driven
-- there is no clean source speaker
-- you need many stylized variants quickly
-
-Prefer `clone` when:
-
-- there is a real reference speaker
-- the source audio is clean
-- speaker identity matters more than invented style
-
-`design` saves the synthetic reference directly; it needs no second clone step.
+[Workflow recipes](workflow-recipes.md#choose-an-existing-voice-design-clone-or-record) owns the choice between an existing voice, design, clone and record. `design` saves the synthetic reference directly; it needs no second clone step.

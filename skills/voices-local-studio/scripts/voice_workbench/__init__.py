@@ -1,1 +1,1 @@
-"""Voices prompt workbench package."""
+"""Offline audit of Voices design packs and descriptions; standard library only."""

@@ -115,10 +115,11 @@ uv run voices ui
 uv run voices ui --library ~/.voices --port 9901 --no-open
 ```
 
-The studio shares CLI workflows and storage and accepts only loopback hosts
-(`127.0.0.1`, `localhost` or `::1`). Stop it in the terminal that launched it.
-If bundle assets are missing, rebuild the UI or reinstall the wheel; launch
-does not build them. Request admission is described in [architecture](ARCH.md#local-http-contracts).
+The studio shares CLI workflows and storage and listens only on `127.0.0.1`
+(also as `localhost`). Stop it in the terminal that launched it.
+Missing bundle assets need a UI rebuild or wheel reinstall; launch does not
+build them. `--public-origin https://HOST` admits one proxied hostname
+([admission](ARCH.md#local-http-contracts)).
 
 ### JSON mode
 

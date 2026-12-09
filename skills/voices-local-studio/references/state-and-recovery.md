@@ -32,8 +32,8 @@ saved library voice or published render.
 
 ## Studio lifecycle
 
-- The bundled browser UI is launched by `voices ui` for one selected library and loopback host/port.
-- `--host` accepts only `127.0.0.1`, `localhost`, or `::1`.
+- The bundled browser UI is launched by `voices ui` for one selected library and port.
+- It listens only on `127.0.0.1` (also addressed as `localhost`, not `[::1]`); there is no `--host`.
 - `--port` selects the listening port for the current process.
 - The product has no `voices ui status`, `voices ui stop`, runtime lock file, or `/api/health` contract.
 
@@ -51,7 +51,7 @@ saved library voice or published render.
 
 ## Recover the work
 
-- If `voices ui` reports a port conflict, choose a free loopback port or stop the terminal process that owns the port.
+- If `voices ui` reports a port conflict, choose a free port or stop the terminal process that owns the port.
 - If the browser bundle is missing, report the selected installation and route repair to repository materialization guidance; do not start a second implementation.
 - If the library blocker appears, inspect the saved library before retrying UI launch.
 - When cleanup is necessary, stop the terminal process that launched `voices ui`.

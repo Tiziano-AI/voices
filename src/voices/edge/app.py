@@ -1,6 +1,6 @@
 import threading
 import webbrowser
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
+from starlette.types import ASGIApp
 
 from voices import config
 from voices.compute import LOCAL_COMPUTE, ComputeSelection
@@ -36,7 +37,8 @@ from voices.edge.errors import (
     edge_status_for_error,
     studio_error_message,
 )
-from voices.edge.local_admission import LOOPBACK_HOSTS, MUTATING_METHODS, local_request_error
+from voices.edge.listener_gate import GatePolicy, ListenerGate, UploadRoute
+from voices.edge.local_admission import LISTEN_HOST, PublicOrigin
 from voices.edge.service import (
     OperationCancellationRegistry,
     StudioContext,
@@ -50,43 +52,39 @@ from voices.edge.service import (
     load_batch_design,
     load_voice_detail,
     prepare_batch_prompt_voice,
+    prepare_clone_upload,
     prepare_design_voice,
+    record_clone_review,
     reference_audio_bytes,
     render_artifact,
-    review_clone_upload,
     save_clone_from_review,
     save_design_voice,
 )
-from voices.edge.storage import StudioAssetStore
+from voices.edge.storage import StudioAssetStore, StudioSpool
 from voices.store.output_store import resolve_output_path
 from voices.studio_bundle import resolve_web_dist
+from voices.workflow.clone_voice import upload_decoded_max_bytes
 
 
 @dataclass(frozen=True, slots=True)
 class LaunchOptions:
-    """Resolved options for the local studio launcher."""
+    """Resolved options for the studio launcher; the listener always binds 127.0.0.1."""
 
-    host: str
     port: int
     open_browser: bool
+    public_origin: PublicOrigin | None = None
 
 
-MAX_MULTIPART_OVERHEAD_BYTES = 64 * 1024
+CLONE_REVIEW_PATH = "/api/clone/review"
+BATCH_DESIGN_PATH = "/api/design/batch"
+JSON_BODY_MAX_BYTES = 1024 * 1024
+UPLOAD_FORM_ALLOWANCE_BYTES = 1024 * 1024
+UPLOAD_FIELD_MAX_BYTES = 64 * 1024
 
 
-def require_loopback_host(host: str) -> str:
-    """Validate that the bundled studio binds only to a loopback host."""
-    normalized = host.strip().lower()
-    if normalized not in LOOPBACK_HOSTS:
-        raise InvalidInputError("The bundled studio only binds to loopback hosts: 127.0.0.1, localhost, or ::1.")
-    return normalized
-
-
-def loopback_url(host: str, port: int) -> str:
-    """Build the browser URL for one validated loopback listener."""
-    resolved_host = require_loopback_host(host)
-    display_host = f"[{resolved_host}]" if ":" in resolved_host else resolved_host
-    return f"http://{display_host}:{port}"
+def studio_url(port: int) -> str:
+    """Build the local browser URL of the listener on one port."""
+    return f"http://{LISTEN_HOST}:{port}"
 
 
 @asynccontextmanager
@@ -98,6 +96,43 @@ async def _edge_lifespan(app: FastAPI) -> AsyncIterator[None]:
         context = app.state.context
         if isinstance(context, StudioContext):
             context.asset_store.cleanup()
+        spool = app.state.spool
+        if isinstance(spool, StudioSpool):
+            spool.close()
+
+
+class StudioApp(FastAPI):
+    """The studio's app: no interactive API pages, and the listener gate wrapped around every other layer.
+
+    Middleware added with ``add_middleware`` sits inside FastAPI's error handler, whose 500 would then leave
+    without the gate's headers; wrapping the built stack keeps the gate first and last on every connection.
+    """
+
+    def __init__(self, gate: GatePolicy) -> None:
+        self._gate_policy = gate
+        super().__init__(
+            title="voices studio", lifespan=_edge_lifespan, docs_url=None, redoc_url=None, openapi_url=None
+        )
+
+    def build_middleware_stack(self) -> ASGIApp:
+        """Put the listener gate outside FastAPI's own middleware."""
+        return ListenerGate(super().build_middleware_stack(), self._gate_policy)
+
+
+def _gate_policy(public_origin: PublicOrigin | None) -> GatePolicy:
+    """Bind the gate to the configured body caps, upload slots and spool budget."""
+    upload_body_max = config.MAX_UPLOAD_BYTES + UPLOAD_FORM_ALLOWANCE_BYTES
+    too_large = f"Upload exceeds the {config.MAX_UPLOAD_BYTES // (1024 * 1024)} MiB local limit."
+    return GatePolicy(
+        public=public_origin,
+        body_max=JSON_BODY_MAX_BYTES,
+        uploads={
+            CLONE_REVIEW_PATH: UploadRoute(upload_body_max, too_large, decoded_max=upload_decoded_max_bytes()),
+            BATCH_DESIGN_PATH: UploadRoute(upload_body_max, too_large),
+        },
+        max_uploads=config.MAX_CONCURRENT_UPLOADS,
+        spool_budget=config.MAX_UPLOAD_SPOOL_BYTES,
+    )
 
 
 def _handle_domain_error(error: VoicesError) -> JSONResponse:
@@ -119,21 +154,6 @@ def _validation_response(error: RequestValidationError | ValidationError) -> JSO
     return JSONResponse(status_code=400, content={"error_code": "RequestValidationError", "detail": detail})
 
 
-def _multipart_content_length_too_large(request: Request) -> bool:
-    """Return whether a browser multipart request declares an impossible upload size."""
-    content_type = request.headers.get("content-type", "")
-    if "multipart/form-data" not in content_type.lower():
-        return False
-    content_length = request.headers.get("content-length")
-    if content_length is None:
-        return False
-    try:
-        declared_bytes = int(content_length)
-    except ValueError:
-        return False
-    return declared_bytes > config.MAX_UPLOAD_BYTES + MAX_MULTIPART_OVERHEAD_BYTES
-
-
 async def _raise_if_disconnected(request: Request) -> None:
     """Fail before persistence when the browser has canceled the request."""
     if await request.is_disconnected():
@@ -148,14 +168,21 @@ def _raise_if_cancelled(context: StudioContext, operation_token: str | None) -> 
 
 
 def create_edge_app(
-    *, library: Path, out_dir: Path, web_dist: Path | None = None, compute: ComputeSelection = LOCAL_COMPUTE
+    *,
+    library: Path,
+    out_dir: Path,
+    web_dist: Path | None = None,
+    compute: ComputeSelection = LOCAL_COMPUTE,
+    public_origin: PublicOrigin | None = None,
+    spool_parent: Path | None = None,
 ) -> FastAPI:
-    """Create the local studio FastAPI app for one configured library root."""
-    app = FastAPI(title="voices studio", lifespan=_edge_lifespan)
+    """Create the studio FastAPI app for one configured library root."""
+    app = StudioApp(_gate_policy(public_origin))
+    app.state.spool = spool = StudioSpool.open(spool_parent)
     app.state.context = StudioContext(
         library=library,
         out_dir=out_dir,
-        asset_store=StudioAssetStore(),
+        asset_store=StudioAssetStore(spool.root),
         cancellations=OperationCancellationRegistry(),
         compute=compute,
     )
@@ -181,18 +208,10 @@ def create_edge_app(
             headers=error.headers,
         )
 
-    @app.middleware("http")
-    async def enforce_local_listener(
-        request: Request,
-        call_next: Callable[[Request], Awaitable[Response]],
-    ) -> Response:
-        admission_error = local_request_error(request)
-        if admission_error is not None:
-            return _handle_domain_error(InvalidInputError(admission_error))
-        if request.method in MUTATING_METHODS and _multipart_content_length_too_large(request):
-            max_upload_mib = config.MAX_UPLOAD_BYTES // (1024 * 1024)
-            return _handle_domain_error(InvalidInputError(f"Upload exceeds the {max_upload_mib} MiB local limit."))
-        return await call_next(request)
+    @app.exception_handler(status.HTTP_413_CONTENT_TOO_LARGE)
+    async def handle_too_large(_request: object, error: HTTPException) -> JSONResponse:
+        """Answer a body the gate counted past its cap in the same envelope as its refusal of a declared one."""
+        return JSONResponse(status_code=413, content={"error_code": "RequestTooLarge", "detail": error.detail})
 
     @app.get("/api/ui-config", response_model=UiConfigResponse)
     async def ui_config() -> UiConfigResponse:
@@ -277,7 +296,7 @@ def create_edge_app(
         finally:
             context.cancellations.forget(payload.operation_token)
 
-    @app.post("/api/design/batch")
+    @app.post(BATCH_DESIGN_PATH, form_limits={"max_files": 1, "max_fields": 5, "max_part_size": UPLOAD_FIELD_MAX_BYTES})
     async def design_batch(
         request: Request,
         file: UploadFile = File(...),
@@ -319,8 +338,9 @@ def create_edge_app(
         finally:
             context.cancellations.forget(loaded.form.operation_token)
 
-    @app.post("/api/clone/review")
+    @app.post(CLONE_REVIEW_PATH, form_limits={"max_files": 1, "max_fields": 5, "max_part_size": UPLOAD_FIELD_MAX_BYTES})
     async def clone_review(
+        request: Request,
         audio: UploadFile = File(...),
         language: str = Form(config.DEFAULT_LANGUAGE),
         review_policy: Literal["import", "record_guided", "record_free"] = Form("import"),
@@ -336,7 +356,9 @@ def create_edge_app(
             name=name,
             voice_id=voice_id,
         )
-        draft = await run_in_threadpool(review_clone_upload, context, audio, form)
+        prepared = await run_in_threadpool(prepare_clone_upload, context, audio, form)
+        await _raise_if_disconnected(request)
+        draft = await run_in_threadpool(record_clone_review, context, prepared)
         return draft.model_dump(mode="json")
 
     @app.post("/api/clone/save")
@@ -365,13 +387,13 @@ def _open_browser(url: str) -> None:
 def launch_edge_server(
     *, library: Path, out_dir: Path, launch: LaunchOptions, compute: ComputeSelection = LOCAL_COMPUTE
 ) -> None:
-    """Launch the bundled local browser studio."""
+    """Launch the bundled browser studio on 127.0.0.1, never trusting forwarding headers."""
     web_dist = resolve_web_dist()
-    host = require_loopback_host(launch.host)
-    app = create_edge_app(library=library, out_dir=out_dir, web_dist=web_dist, compute=compute)
-    url = loopback_url(host, launch.port)
+    app = create_edge_app(
+        library=library, out_dir=out_dir, web_dist=web_dist, compute=compute, public_origin=launch.public_origin
+    )
     if launch.open_browser:
-        opener = threading.Timer(interval=0.8, function=_open_browser, args=[url])
+        opener = threading.Timer(interval=0.8, function=_open_browser, args=[studio_url(launch.port)])
         opener.daemon = True
         opener.start()
-    uvicorn.run(app, host=host, port=launch.port, log_level="warning", proxy_headers=False)
+    uvicorn.run(app, host=LISTEN_HOST, port=launch.port, log_level="warning", proxy_headers=False)

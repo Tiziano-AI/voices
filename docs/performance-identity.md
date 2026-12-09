@@ -96,12 +96,34 @@ stage/compare/board work; it disables generation without a usable target.
 
 ## Local HTTP admission
 
-Every route requires exactly one `Host` authority: `localhost`, `127.0.0.1` or
-`[::1]`, with optional ASCII decimal port 1..65535 (absent means 80), matching
-the actual ASGI socket port. Mutations permit no `Origin`, or exactly one
-complete `http://` authority with that same grammar and port. Userinfo, paths,
-queries, fragments, controls, empty delimiters and duplicate headers fail
-before effects with the existing structured error envelope.
+`voices.edge.listener_gate` wraps every other layer, FastAPI's error handler
+included, so every refusal happens before reference capture, inference or a
+write: a page from another site can neither start a preview, compare, render
+or export nor read one back. `voices.edge.local_admission` holds the rules.
 
-The launcher disables proxy headers. Host/request URL and forwarded headers
-are not socket authority; no remote proxy, CORS or hosted serving is added.
+- **Authority.** The listener binds `127.0.0.1`. A request needs exactly one
+  `Host`, `127.0.0.1:<port>` or `localhost:<port>` on the socket's port (no
+  port means 80), and any `Origin` must carry that same authority. Forwarding
+  headers are ignored. `Host` faults are 400 `RequestNotAdmitted`; origin and
+  fetch-metadata refusals are 403.
+- **Public origin.** `voices ui --public-origin` admits one exact `https://`
+  origin, as a browser serializes it; any other value refuses to start. On
+  its `Host`, `Origin` must equal it when present, and every method but GET
+  and HEAD needs it; a missing or `null` `Origin` never falls back to the
+  local rule. Unset, that `Host` is refused.
+- **Private reads.** Every `/api` route refuses a `Sec-Fetch-Site` other than
+  `same-origin` or `none` before lookup, `HEAD` and `Range` included.
+  `same-site` is refused too, because another port on 127.0.0.1 or a sibling
+  subdomain is same-site. No fetch metadata means a local client, admitted by
+  authority alone. `/api` responses carry `Cross-Origin-Resource-Policy:
+  same-origin` and `Cache-Control: private, no-store`; the page shell outside
+  `/api` serves cross-site navigations without them.
+- **Every response** (shell, errors, unhandled 500s) carries
+  `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options:
+  DENY`. WebSocket handshakes get 403 and other non-HTTP connections raise.
+  FastAPI's `/docs`, `/redoc` and `/openapi.json` are off.
+- **Bodies.** A declared `Content-Length` past the route's cap is refused
+  before any byte is read, and received bytes are counted, past the cap or
+  the declared length (1 MiB outside uploads; uploads per
+  [capture](audio-inference.md#browser-uploads)). Oversize is 413
+  `RequestTooLarge` in the browser envelope.

@@ -160,6 +160,7 @@ The UI lifecycle contract is:
 
 - `voices ui` launches one local FastAPI/browser process for the selected library and port
 - the studio displays its effective compute backend; selecting DGX does not expose a remote speech listener
-- `--host` accepts loopback hosts only: `127.0.0.1`, `localhost`, or `::1`
+- it listens only on `127.0.0.1` (also addressed as `localhost`, not `[::1]`); there is no `--host`
 - `--port` selects the listening port for that process
+- `--public-origin https://<host>` admits one HTTPS hostname whose proxy forwards to that listener; use it only when the operator names that hostname
 - cleanup uses the terminal process that launched `voices ui`; there are no `voices ui status` or `voices ui stop` subcommands

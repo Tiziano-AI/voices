@@ -152,7 +152,9 @@ def test_voice_io_boundaries_do_not_hide_programming_errors_or_interrupts(
 ):
     library = tmp_path / "voices"
     seed_voice(library, "alpha_voice")
-    context = StudioContext(library=library, out_dir=tmp_path / "outputs", asset_store=storage.StudioAssetStore())
+    context = StudioContext(
+        library=library, out_dir=tmp_path / "outputs", asset_store=storage.StudioAssetStore(tmp_path / "studio")
+    )
     open_directory = library_store.os.open
 
     def fail_preview(*_args):

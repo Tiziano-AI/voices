@@ -83,7 +83,7 @@ The UI is helpful for browse-and-compare loops. The CLI remains canonical for co
 
 Studio lifecycle:
 
-- start with `voices ui` on the desired loopback host and port
+- start with `voices ui` on the desired port; it listens only on `127.0.0.1`
 - use the terminal session that launched `voices ui` as the process owner
-- if the port is already occupied, stop the owning process or choose another loopback port
+- if the port is already occupied, stop the owning process or choose another port
 - do not invent `ui status`, `ui stop`, runtime lock files, or `/api/health` checks; the current product does not expose them

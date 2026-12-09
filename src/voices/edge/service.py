@@ -1,4 +1,3 @@
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
@@ -36,7 +35,12 @@ from voices.edge.storage import StudioAssetStore
 from voices.store.library_store import delete_voice_record as delete_persisted_voice
 from voices.store.library_store import list_voice_records, load_voice_record, load_voice_snapshot, voice_save_outcome
 from voices.util.prompt_loader import load_prompts
-from voices.workflow.clone_voice import clone_reference_voice, prepare_clone_review, suggest_voice_id
+from voices.workflow.clone_voice import (
+    PreparedCloneReview,
+    clone_reference_voice,
+    prepare_upload_clone_review,
+    suggest_voice_id,
+)
 from voices.workflow.design_voice import (
     PreparedDesignedVoice,
     prepare_designed_voice,
@@ -236,8 +240,8 @@ def save_design_voice(context: StudioContext, prepared: PreparedDesignedVoice, o
     return detail_from_record(record)
 
 
-def _write_upload_to_temp(upload: UploadFile, destination: Path) -> None:
-    """Persist one uploaded file to disk for downstream workflows."""
+def _write_upload(upload: UploadFile, destination: Path) -> None:
+    """Copy one parsed upload into its attempt folder, refusing more than the upload cap."""
     upload.file.seek(0)
     total_bytes = 0
     with destination.open("wb") as output_file:
@@ -259,9 +263,9 @@ def load_batch_design(context: StudioContext, upload: UploadFile, form: BatchDes
         raise InvalidPromptFileError("Unsupported prompt file format. Use .jsonl or .txt.")
     if suffix == ".txt" and form.text is None:
         raise InvalidPromptFileError(MISSING_TXT_SHARED_TEXT)
-    with tempfile.TemporaryDirectory(prefix="voices-batch-") as temp_dir_name:
-        prompt_path = Path(temp_dir_name) / f"upload{suffix}"
-        _write_upload_to_temp(upload, prompt_path)
+    with context.asset_store.attempt() as attempt:
+        prompt_path = attempt / f"upload{suffix}"
+        _write_upload(upload, prompt_path)
         prompts = load_prompts(prompt_path, default_text=form.text, default_language=form.language)
     return LoadedBatchDesign(prompts=prompts, form=form)
 
@@ -323,16 +327,19 @@ def batch_result_from_records(successes: list[VoiceRecord], failures: list[tuple
     return BatchDesignResult(dry_run=False, rows=rows)
 
 
-def review_clone_upload(context: StudioContext, upload: UploadFile, form: CloneReviewForm) -> CloneReviewDraft:
-    """Normalize one uploaded or browser-recorded clip and return a review draft."""
-    suffix = Path(upload.filename or "clip.wav").suffix or ".wav"
-    with tempfile.TemporaryDirectory(prefix="voices-review-upload-") as temp_dir_name:
-        upload_path = Path(temp_dir_name) / f"source{suffix}"
-        _write_upload_to_temp(upload, upload_path)
-        fallback_label = Path(upload.filename or "voice").stem.replace("_", " ").replace("-", " ").strip() or "Voice"
-        prepared = prepare_clone_review(
+def prepare_clone_upload(context: StudioContext, upload: UploadFile, form: CloneReviewForm) -> PreparedCloneReview:
+    """Copy one uploaded or browser-recorded clip into its own attempt, then review it through the upload path.
+
+    Inference and review read only the bounded decoder's normalized WAV, never the uploaded bytes.
+    """
+    fallback_label = Path(upload.filename or "voice").stem.replace("_", " ").replace("-", " ").strip() or "Voice"
+    with context.asset_store.attempt() as attempt:
+        source = attempt / "upload"
+        _write_upload(upload, source)
+        return prepare_upload_clone_review(
+            upload=source,
+            workdir=attempt,
             compute=context.compute,
-            audio_path=upload_path,
             library=context.library,
             request=CloneReviewRequest(
                 language=form.language,
@@ -343,6 +350,10 @@ def review_clone_upload(context: StudioContext, upload: UploadFile, form: CloneR
                 fallback_name=fallback_label,
             ),
         )
+
+
+def record_clone_review(context: StudioContext, prepared: PreparedCloneReview) -> CloneReviewDraft:
+    """Keep one prepared review's normalized audio as a live review and return its draft."""
     review_session = context.asset_store.save_review_audio(
         prepared.normalized_audio,
         language=prepared.draft.language,

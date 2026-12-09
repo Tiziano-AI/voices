@@ -107,7 +107,8 @@ def test_cross_origin_export_is_rejected_without_publication(studio):
     client, context, _voice, _identity, _synthesize = studio
     clip = preview(client)
     response = client.post(f"/api/previews/{clip['token']}/export", headers={"Origin": "https://untrusted.example"})
-    assert response.status_code == 400
+    assert response.status_code == 403
+    assert response.json()["error_code"] == "RequestNotAdmitted"
     assert not context.out_dir.exists()
 
 

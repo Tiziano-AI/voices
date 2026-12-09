@@ -93,6 +93,7 @@ src/voices/edge/__init__.py
 src/voices/edge/app.py
 src/voices/edge/contracts.py
 src/voices/edge/errors.py
+src/voices/edge/listener_gate.py
 src/voices/edge/local_admission.py
 src/voices/edge/service.py
 src/voices/edge/storage.py
@@ -139,7 +140,9 @@ tests/test_edge_api.py
 tests/test_edge_batch_design.py
 tests/test_edge_compare.py
 tests/test_edge_form_limits.py
+tests/test_edge_listener_surface.py
 tests/test_edge_local_admission.py
+tests/test_edge_private_reads.py
 tests/test_edge_service.py
 tests/test_edge_speech_inputs.py
 tests/test_gate.py

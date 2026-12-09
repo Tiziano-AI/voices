@@ -11,7 +11,7 @@
 
 The loop creates/imports a reference through `design`, `clone` or `record`, reviews it, auditions lines and exports WAV/JSON provenance.
 
-`voices.edge` owns loopback HTTP, `web/` browser rendering, and `voices ui` launch. No hosted API, remote speech listener, or alternate persistence exists. Optional DGX compute uses the same workflows/store over existing SSH, never a replacement product.
+`voices.edge` owns the studio's HTTP listener on `127.0.0.1`, `web/` browser rendering, and `voices ui` launch. No hosted API or alternate persistence exists; a public hostname reaches the listener only through a local proxy that `ui --public-origin` names. Optional DGX compute uses the same workflows/store over existing SSH, never a replacement product.
 
 ## Runtime compatibility and source contracts
 
@@ -34,8 +34,8 @@ Python manifests/lock and `web/package.json`/`web/pnpm-lock.yaml` own dependency
 | CLI ingress | `voices.cli`, `voices.cli_diagnostics`, `voices.cli_library`, `voices.cli_speech`, `voices.cli_create`, `voices.cli_clone`, `voices.cli_outputs`, `voices.cli_record`, `voices.cli_edge`, `voices.cli_align`, `voices.cli_transcribe` | Typer args and global output mode enter workflows and return human or JSON output. `voices.cli` owns the root app and callback; feature modules register commands. `voices.cli_edge` owns the read-only `edge get` probe. |
 | CLI JSON envelope | `voices.cli_json` | Owns `--json`, stdout JSON, and product-error envelopes. |
 | CLI human helpers | `voices.cli_support`, `voices.cli_review` | Own terminal rendering, playback, prompts, transcript approval, and human exits. |
-| Local HTTP ingress | `voices.edge.app`, `voices.edge.local_admission` | Own loopback request admission, responses, browser JSON contracts, and browser-safe errors. |
-| Studio orchestration | `voices.edge.service`, `voices.edge.storage` | Own edge contract mapping, temp previews, review tokens, and temp asset cleanup. |
+| Local HTTP ingress | `voices.edge.app`, `voices.edge.listener_gate`, `voices.edge.local_admission` | Own admission, response headers, body caps, upload slots and space, browser JSON contracts and errors. |
+| Studio orchestration | `voices.edge.service`, `voices.edge.storage` | Own edge contract mapping, temp spool, upload attempts, previews and review tokens. |
 | Browser studio | `web/src` | Owns launchpad, voice rail, audition workbench, Audition Board, transport/inspector, creation sheet, and palettes. `useStudioController` composes bootstrap, selection, freshness, and specialized owners; `useAudioSession` owns playback; `useAuditionBoard` owns candidates, stale/render state, and positions; `useRecorder` owns microphone acquisition, capture, metering, timers, and cleanup; `studioControllerTypes` owns the envelope; `StudioShell` owns composition only. |
 | Studio bundle | `voices.studio_bundle`, `pyproject.toml` build targets | Select installed `voices/web_dist` or editable `web/dist`; package generated assets in wheel and sdist. Missing assets fail before launch; runtime never builds them. |
 | MLX adapters | `voices.adapter.mlx_runtime`, `voices.adapter.mlx_qwen`, `voices.adapter.mlx_stt`, `voices.adapter.mlx_align`, `voices.adapter.model_snapshot` | Own immutable snapshot resolution, serialized inference and typed outputs. |
@@ -43,9 +43,9 @@ Python manifests/lock and `web/package.json`/`web/pnpm-lock.yaml` own dependency
 | Runtime identity | `voices.runtime_identity` | Own selected dependency and source-byte identity, shared by doctor and generation-time provenance. |
 | Alignment contract | `voices.domain.alignment_contracts` | Own audio/text/model identity, word timings, and explicit non-verification semantics. |
 | Transcription contract | `voices.domain.transcription_contracts`, `voices.domain.audio_contracts` | Recognized text/model/runtime; shared audio identity. No library writes. |
-| Audio adapter | `voices.adapter.ffmpeg_audio` | Owns import normalization and FFmpeg microphone capture. |
+| Audio adapter | `voices.adapter.ffmpeg_audio` | Owns import normalization, bounded upload decoding and FFmpeg microphone capture. |
 | Stores | `voices.store.library_store`, `voices.store.output_store` | Own schema-v2 voice assets and render artifact writes, reads, and path lookup. |
-| Workflows | `voices.workflow.design_voice`, `voices.workflow.clone_voice`, `voices.workflow.synthesize_voice`, `voices.workflow.align_speech`, `voices.workflow.transcribe_speech` | Own design, clone review/save, synthesis, supplied-text alignment, and independent audio-only recognition. |
+| Workflows | `voices.workflow.design_voice`, `voices.workflow.clone_voice`, `voices.workflow.synthesize_voice`, `voices.workflow.align_speech`, `voices.workflow.transcribe_speech` | Own design, clone review/save (uploads via the bounded decoder), synthesis, supplied-text alignment, and independent audio-only recognition. |
 | Operator skill | `skills/voices-local-studio` | One canonical skill for portable/Claude plugins and explicit standalone sync; dev/release proof stays in docs/devtools. |
 | Public archives | `devtools/export_public.py`, `devtools/public-source-files.txt` | Export only named regular blobs from HEAD, excluding history, local state, historical release records and unadmitted media. |
 | Codex projection | `.codex/environments/environment.toml` | Owns app top-bar setup, build, gate, and safe CLI actions only. |
@@ -117,7 +117,7 @@ Render publication is serialized per `./outputs/<voice_id>/`; concurrent renders
 - `render --model-revision` pins a full 40-hex Base revision. `align` uses Qwen3-ForcedAligner for supplied-word times, never spoken-content verification. `transcribe` requires WAV, public language and explicit ASR revision, recognizing without supplied text. [Existing-audio inference](docs/audio-inference.md) owns their JSON fields, shared audio identity, validation, dependencies and claim limits.
 - Clone import is explicit: `clone review --audio ... --review-out review.json` writes review JSON plus normalized WAV; `clone save --review ... --id ... --name ...` is the only CLI persistence step for imported clone reviews.
 - `record` remains interactive FFmpeg `avfoundation` microphone capture and saves a normal clone voice after transcript/playback review. `record plan` is the non-interactive script/timing/stop-rule read; JSON mode does not start capture.
-- `ui` is the loopback-only studio. It shares CLI workflows and keeps unsaved previews and board positions ephemeral. Close/path switch invalidates browser observation, not server-side persistence. Design checks cancellation before each save; earlier saves are not undone. Reconcile library state before replaying an interrupted save.
+- `ui` is the studio on `127.0.0.1`. It shares CLI workflows and keeps unsaved previews and board positions ephemeral. Close/path switch invalidates browser observation, not server-side persistence. Design checks cancellation before each save; earlier saves are not undone. Reconcile library state before replaying an interrupted save.
 - Browser state orchestration is split by owner: `useStudioController` composes bootstrap, selection and creation flows; `usePerformanceSession` owns stage preview/compare/export occurrences; `useAudioSession` owns playback and enters `playing` only after `HTMLAudioElement.play()` resolves; `useAuditionBoard` owns session-only performance cards, attempts, exports and positions; `useRecorder` owns capture, consumed by `RecordPane`. The shell owns no network, audio, capture, or persistence decisions.
 - [Performance identity](docs/performance-identity.md) owns browser freshness, target coverage, attempt/export identity and preconditions.
 - Each recorder permission request has one capture identity. Reset/unmount invalidates it; a late stream is stopped before encoder/meter setup, and a late rejection cannot replace newer state. Cleanup detaches recorder callbacks, stops an active encoder, retires every track, and closes the audio context. The browser cannot dismiss a pending operating-system permission prompt.
@@ -135,11 +135,7 @@ minimums and single-spend tokens. Optional compute does not change this path.
 
 `voices.edge.app` owns local HTTP validation and maps runtime failures into JSON error envelopes. Synchronous model, FFmpeg, STT, and filesystem work explicitly enters Starlette's threadpool. MLX load/TTS/STT and generator completion use the shared `voices.adapter.mlx_runtime` lock; the local Metal runtime is process-global.
 
-Every route requires one loopback `Host` on the actual ASGI socket port; mutations permit no `Origin` or one complete `http://` loopback origin on that port. Strict grammar rejects malformed/duplicate authorities before effects. The launcher disables proxy headers; [performance identity](docs/performance-identity.md) details admission.
-
-Multipart uploads are bounded by `config.MAX_UPLOAD_BYTES`. The edge rejects oversized multipart `Content-Length` values before form parsing when the browser supplies them, then prompt-pack and clone-review uploads stream through the same capped temp-file owner.
-
-Pydantic/FastAPI validation and Starlette parser HTTP 400 errors share the browser validation envelope. Starlette owns URL-encoded form limits (1,000 fields, 1 MiB per field), including requests without Content-Length; upload validation runs after this parser.
+`listener_gate` wraps every layer, FastAPI's error handler included, so admission, response headers, body caps and upload space apply to every connection before any route, lookup or body read. The listener binds `127.0.0.1` and ignores forwarding headers. `/api` refuses any `Sec-Fetch-Site` but `same-origin`/`none` on every route, `same-site` included (another 127.0.0.1 port or a sibling subdomain is same-site). [Local admission](docs/performance-identity.md#local-http-admission) owns the full rules; [capture](docs/audio-inference.md#browser-uploads) owns upload caps, slots, spool budget, attempts and decoding. Validation and parser 400s share the browser envelope.
 
 Read routes expose UI config, ordered voice summaries, full voice detail, and saved reference audio.
 

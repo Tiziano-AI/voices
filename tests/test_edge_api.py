@@ -4,11 +4,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
-import pytest
 from fastapi.testclient import TestClient
 from helpers import MOCK_AUDIO, seed_voice
 
-from voices import config
 from voices.domain.create_contracts import TranscriptionDraft
 from voices.domain.errors import InvalidInputError
 from voices.edge.app import create_edge_app
@@ -187,16 +185,15 @@ def test_mutating_request_rejects_cross_origin(mock_design_audio, tmp_path: Path
             headers={"Origin": "https://evil.example"},
         )
 
-    assert response.status_code == 400
-    assert response.json()["error_code"] == "InvalidInputError"
+    assert response.status_code == 403
+    assert response.json()["error_code"] == "RequestNotAdmitted"
     assert not (library / "evil_voice").exists()
     mock_design_audio.assert_not_called()
 
 
 @patch("voices.workflow.design_voice.design_reference_audio", return_value=(MOCK_AUDIO, 24000))
 def test_mutating_request_rejects_malformed_loopback_origin(mock_design_audio, tmp_path: Path):
-    app = create_edge_app(library=tmp_path / "voices", out_dir=tmp_path / "outputs", web_dist=None)
-    client = TestClient(app, base_url="http://localhost:80")
+    client, _library, _out_dir = _client(tmp_path)
 
     with client:
         response = client.post(
@@ -212,29 +209,8 @@ def test_mutating_request_rejects_malformed_loopback_origin(mock_design_audio, t
             headers={"Origin": "http://localhost:notaport"},
         )
 
-    assert response.status_code == 400
-    assert response.json()["error_code"] == "InvalidInputError"
-    mock_design_audio.assert_not_called()
-
-
-@patch("voices.workflow.design_voice.design_reference_audio", return_value=(MOCK_AUDIO, 24000))
-def test_multipart_content_length_preflight_rejects_declared_oversize(
-    mock_design_audio,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-):
-    client, _library, _out_dir = _client(tmp_path)
-    monkeypatch.setattr(config, "MAX_UPLOAD_BYTES", 1)
-
-    with client:
-        response = client.post(
-            "/api/design/batch",
-            files={"file": ("pack.jsonl", b"x" * (70 * 1024), "application/jsonl")},
-            data={"language": "English", "dry_run": "true"},
-        )
-
-    assert response.status_code == 400
-    assert response.json()["error_code"] == "InvalidInputError"
+    assert response.status_code == 403
+    assert response.json()["error_code"] == "RequestNotAdmitted"
     mock_design_audio.assert_not_called()
 
 
@@ -293,7 +269,7 @@ def test_preview_generation_does_not_block_ui_config(tmp_path: Path):
 
 
 @patch(
-    "voices.edge.service.prepare_clone_review",
+    "voices.workflow.clone_voice.prepare_clone_review",
     return_value=PreparedCloneReview(
         draft=TranscriptionDraft(
             transcript="Hello from local STT.",
@@ -306,7 +282,9 @@ def test_preview_generation_does_not_block_ui_config(tmp_path: Path):
     ),
 )
 @patch("voices.workflow.clone_voice.convert_to_reference_audio", return_value=MOCK_AUDIO)
+@patch("voices.workflow.clone_voice.normalize_upload_audio", return_value=4.0)
 def test_clone_review_and_save_workflow(
+    mock_normalize,
     mock_clone_convert,
     mock_prepare_review,
     tmp_path: Path,
@@ -341,6 +319,9 @@ def test_clone_review_and_save_workflow(
     assert save_response.json()["record"]["source"]["kind"] == "clone"
     assert (library / "stage-voice" / "reference.wav").exists()
     mock_prepare_review.assert_called_once()
+    normalized_path = mock_normalize.call_args.args[1]
+    assert mock_prepare_review.call_args.kwargs["audio_path"] == normalized_path
+    assert not normalized_path.parent.exists(), "The upload attempt is reclaimed once review is prepared."
     mock_clone_convert.assert_called_once()
 
     with client:
@@ -378,10 +359,11 @@ def test_clone_review_rejects_blank_multipart_fields_as_json_error(tmp_path: Pat
 
 
 @patch(
-    "voices.edge.service.prepare_clone_review",
+    "voices.workflow.clone_voice.prepare_clone_review",
     side_effect=InvalidInputError("Recorded take must be at least 3s before transcript review."),
 )
-def test_record_free_review_rejects_short_take(mock_prepare_review, tmp_path: Path):
+@patch("voices.workflow.clone_voice.normalize_upload_audio", return_value=2.0)
+def test_record_free_review_rejects_short_take(_mock_normalize, mock_prepare_review, tmp_path: Path):
     client, _library, _out_dir = _client(tmp_path)
     source_audio = tmp_path / "source.wav"
     source_audio.write_bytes(b"RIFF" + b"\x00" * 200)

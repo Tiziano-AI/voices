@@ -73,36 +73,44 @@ def test_console_entrypoint_emits_json_for_unknown_commands():
 
 @patch("voices.cli_diagnostics.launch_edge_server")
 def test_ui_launches_edge_server(mock_launch_edge_server, tmp_path):
-    result = runner.invoke(
-        app,
-        ["ui", "--library", str(tmp_path / "voices"), "--host", "127.0.0.1", "--port", "9901", "--no-open"],
-    )
+    result = runner.invoke(app, ["ui", "--library", str(tmp_path / "voices"), "--port", "9901", "--no-open"])
     assert result.exit_code == 0, result.output
+    assert "http://127.0.0.1:9901" in result.output
     mock_launch_edge_server.assert_called_once()
     kwargs = mock_launch_edge_server.call_args.kwargs
     assert kwargs["library"] == tmp_path / "voices"
-    assert kwargs["launch"].host == "127.0.0.1"
     assert kwargs["launch"].port == 9901
     assert kwargs["launch"].open_browser is False
+    assert kwargs["launch"].public_origin is None
 
 
 @patch("voices.cli_diagnostics.launch_edge_server")
-def test_ui_rejects_non_loopback_host(mock_launch_edge_server, tmp_path):
-    result = runner.invoke(
-        app,
-        ["ui", "--library", str(tmp_path / "voices"), "--host", "0.0.0.0", "--port", "9901", "--no-open"],
-    )
-    assert result.exit_code == 2
-    assert "loopback" in result.output
+def test_ui_has_no_host_choice(mock_launch_edge_server, tmp_path):
+    """The listener binds the literal 127.0.0.1, so no option can move it to another address."""
+    for host in ("0.0.0.0", "::1", "localhost"):
+        result = runner.invoke(app, ["ui", "--library", str(tmp_path / "voices"), "--host", host, "--no-open"])
+        assert result.exit_code == 2
+        assert "No such option: --host" in result.output
     mock_launch_edge_server.assert_not_called()
 
 
 @patch("voices.cli_diagnostics.launch_edge_server")
-def test_ui_formats_ipv6_loopback_url(mock_launch_edge_server, tmp_path):
+def test_ui_passes_one_exact_public_origin(mock_launch_edge_server, tmp_path):
     result = runner.invoke(
         app,
-        ["ui", "--library", str(tmp_path / "voices"), "--host", "::1", "--port", "9901", "--no-open"],
+        ["ui", "--library", str(tmp_path / "voices"), "--public-origin", "https://studio.example.com", "--no-open"],
     )
     assert result.exit_code == 0, result.output
-    assert "http://[::1]:9901" in result.output
-    mock_launch_edge_server.assert_called_once()
+    origin = mock_launch_edge_server.call_args.kwargs["launch"].public_origin
+    assert (origin.origin, origin.host) == ("https://studio.example.com", "studio.example.com")
+
+
+@patch("voices.cli_diagnostics.launch_edge_server")
+def test_ui_refuses_to_start_with_an_inexact_public_origin(mock_launch_edge_server, tmp_path):
+    result = runner.invoke(
+        app,
+        ["ui", "--library", str(tmp_path / "voices"), "--public-origin", "https://studio.example.com/", "--no-open"],
+    )
+    assert result.exit_code == 2
+    assert "must not contain a path" in result.output
+    mock_launch_edge_server.assert_not_called()

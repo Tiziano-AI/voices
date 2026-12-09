@@ -21,6 +21,11 @@ STT_SAMPLE_RATE = 16_000
 GUIDED_RECORD_TARGET_SECONDS = 30.0
 FREE_RECORD_MINIMUM_SECONDS = 3.0
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+MAX_CONCURRENT_UPLOADS = 2
+# Every studio upload in progress reserves its worst case here before its body is read: one full upload fits.
+MAX_UPLOAD_SPOOL_BYTES = 256 * 1024 * 1024
+MAX_UPLOAD_AUDIO_SECONDS = 600.0
+UPLOAD_DECODE_TIMEOUT_SECONDS = 60.0
 
 
 def get_library_path(cli_override: Path | None = None) -> Path:

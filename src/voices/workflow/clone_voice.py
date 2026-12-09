@@ -7,7 +7,7 @@ import numpy as np
 
 from voices import config
 from voices.adapter.dgx_compute import execute
-from voices.adapter.ffmpeg_audio import convert_to_reference_audio
+from voices.adapter.ffmpeg_audio import convert_to_reference_audio, normalize_upload_audio, normalized_upload_max_bytes
 from voices.adapter.mlx_stt import transcribe_audio
 from voices.compute import LOCAL_COMPUTE, ComputeSelection
 from voices.domain.contracts import (
@@ -164,3 +164,31 @@ def prepare_clone_review(
         normalized_audio=normalized_audio,
         suggested_voice_id=suggested_voice_id,
     )
+
+
+def upload_decoded_max_bytes() -> int:
+    """Largest normalized WAV one uploaded take can decode to, which the studio reserves in its spool budget."""
+    return normalized_upload_max_bytes(config.FALLBACK_SAMPLE_RATE, config.MAX_UPLOAD_AUDIO_SECONDS)
+
+
+def prepare_upload_clone_review(
+    *,
+    upload: Path,
+    workdir: Path,
+    library: Path,
+    request: CloneReviewRequest,
+    compute: ComputeSelection = LOCAL_COMPUTE,
+) -> PreparedCloneReview:
+    """Review one untrusted upload: decode it in the bounded CPU child into ``workdir``, then read only that WAV.
+
+    The CLI's ``clone review --audio`` reads the operator's own file through :func:`prepare_clone_review` instead.
+    """
+    normalized = workdir / "normalized.wav"
+    normalize_upload_audio(
+        upload,
+        normalized,
+        sample_rate=config.FALLBACK_SAMPLE_RATE,
+        max_seconds=config.MAX_UPLOAD_AUDIO_SECONDS,
+        timeout_seconds=config.UPLOAD_DECODE_TIMEOUT_SECONDS,
+    )
+    return prepare_clone_review(audio_path=normalized, library=library, request=request, compute=compute)

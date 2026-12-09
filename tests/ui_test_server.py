@@ -68,7 +68,8 @@ def main() -> int:
     with (
         patch("voices.workflow.design_voice.design_reference_audio", side_effect=mock_design_reference_audio),
         patch("voices.workflow.synthesize_voice.synthesize_reference_voice", return_value=(MOCK_AUDIO, 24000)),
-        patch("voices.edge.service.prepare_clone_review", side_effect=mock_prepare_clone_review),
+        patch("voices.workflow.clone_voice.normalize_upload_audio", return_value=4.0),
+        patch("voices.workflow.clone_voice.prepare_clone_review", side_effect=mock_prepare_clone_review),
         patch("voices.workflow.clone_voice.convert_to_reference_audio", return_value=LONG_MOCK_AUDIO),
     ):
         uvicorn.run(build_app(args.fixture), host="127.0.0.1", port=args.port, log_level="warning", proxy_headers=False)

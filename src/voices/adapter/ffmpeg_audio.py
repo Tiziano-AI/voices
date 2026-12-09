@@ -1,17 +1,33 @@
 """Audio capture and conversion helpers backed by the local ffmpeg executable."""
 
+import math
+import re
 import shutil
 import subprocess
+import threading
+import wave
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import IO
 
 import numpy as np
 
 from voices.config import FALLBACK_SAMPLE_RATE
-from voices.domain.errors import AudioConversionError, MissingDependencyError, RecordingError
+from voices.domain.errors import AudioConversionError, InvalidInputError, MissingDependencyError, RecordingError
 
 DEFAULT_MICROPHONE_INPUT = "none:default"
+# Containers and decoders an untrusted upload may use: browser recorders (WebM/Ogg Opus, MP4 AAC) and common files.
+APPROVED_UPLOAD_DEMUXERS = ("wav", "aiff", "caf", "mp3", "flac", "ogg", "webm", "mp4", "aac")
+APPROVED_UPLOAD_DECODERS = (
+    *(f"pcm_{kind}{order}" for kind in ("s16", "s24", "s32", "f32", "f64") for order in ("le", "be")),
+    *("pcm_u8", "mp3float", "mp3", "aac", "alac", "flac", "vorbis", "opus"),
+)
+APPROVED_UPLOAD_LABEL = "WAV, AIFF, CAF, MP3, FLAC, Ogg, WebM or MP4/M4A audio"
+UPLOAD_DIAGNOSTIC_BYTES = 2048
+UPLOAD_OVERRUN_SECONDS = 1.0  # decoded past the cap, so an overrun is proven rather than cut silently
+UPLOAD_OUTPUT_SLACK_BYTES = 1024 * 1024  # the WAV header, generously
+_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def _require_ffmpeg() -> None:
@@ -61,6 +77,121 @@ def convert_to_reference_audio(
     if pcm.size == 0:
         raise AudioConversionError(f"ffmpeg returned no decodable audio for {source.name}.")
     return pcm.astype(np.float32) / 32767.0
+
+
+def normalized_upload_max_bytes(sample_rate: int, max_seconds: float) -> int:
+    """Largest WAV :func:`normalize_upload_audio` writes: mono PCM16 up to the cap plus the overrun second."""
+    return math.ceil((max_seconds + UPLOAD_OVERRUN_SECONDS) * sample_rate) * 2 + UPLOAD_OUTPUT_SLACK_BYTES
+
+
+def normalize_upload_audio(
+    source: Path,
+    destination: Path,
+    *,
+    sample_rate: int,
+    max_seconds: float,
+    timeout_seconds: float,
+) -> float:
+    """Decode one untrusted upload into a new mono PCM16 WAV in a bounded CPU child; return its seconds.
+
+    Only the local file, approved containers and approved decoders open. At most ``max_seconds`` plus one
+    second (to prove an overrun) are decoded, so the output never passes :func:`normalized_upload_max_bytes`;
+    the child is killed at ``timeout_seconds``, and only the tail of its diagnostics is kept. The result is
+    refused unless it is non-empty, normalized and within the cap.
+    """
+    _require_ffmpeg()
+    command = [
+        "ffmpeg",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        ",".join(APPROVED_UPLOAD_DEMUXERS),
+        "-codec_whitelist",
+        ",".join(APPROVED_UPLOAD_DECODERS),
+        "-i",
+        f"file:{source}",
+        "-map",
+        "0:a:0",
+        "-t",
+        f"{max_seconds + UPLOAD_OVERRUN_SECONDS:.3f}",
+        "-ac",
+        "1",
+        "-ar",
+        str(sample_rate),
+        "-c:a",
+        "pcm_s16le",
+        "-f",
+        "wav",
+        "-n",
+        f"file:{destination}",
+    ]
+    failure = _run_bounded(command, timeout_seconds)
+    if failure is not None:
+        raise _upload_decode_error(failure.replace(f"file:{source}", "upload").replace(f"file:{destination}", "output"))
+    seconds = _normalized_seconds(destination, sample_rate)
+    if seconds > max_seconds:
+        raise InvalidInputError(f"Audio is longer than the {max_seconds:g}s upload limit. Trim it and try again.")
+    return seconds
+
+
+def _run_bounded(command: list[str], timeout_seconds: float) -> str | None:
+    """Run one child to exit or deadline, keeping only its diagnostic tail; return that tail on failure."""
+    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    tail = bytearray()
+    reader = threading.Thread(target=_keep_tail, args=(process.stderr, tail), daemon=True)
+    reader.start()
+    returncode: int | None = None
+    try:
+        returncode = process.wait(timeout=timeout_seconds)
+    except subprocess.TimeoutExpired:
+        pass
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        reader.join()
+        if process.stderr is not None:
+            process.stderr.close()
+    if returncode is None:
+        raise AudioConversionError(f"Decoding the upload took longer than {timeout_seconds:g}s and was stopped.")
+    return None if returncode == 0 else tail.decode(errors="replace")
+
+
+def _keep_tail(stream: IO[bytes], tail: bytearray) -> None:
+    """Drain one pipe so the child never blocks, retaining only its last bytes."""
+    while chunk := stream.read(4096):
+        tail.extend(chunk)
+        del tail[:-UPLOAD_DIAGNOSTIC_BYTES]
+
+
+def _upload_decode_error(diagnostics: str) -> AudioConversionError | InvalidInputError:
+    """Name an unsupported, unreadable or audio-less upload plainly; otherwise report ffmpeg's last line, bounded."""
+    if "not on whitelist" in diagnostics or "Invalid data found when processing input" in diagnostics:
+        return InvalidInputError(f"Unsupported or unreadable audio. Upload {APPROVED_UPLOAD_LABEL}.")
+    if "matches no streams" in diagnostics:
+        return InvalidInputError("The upload contains no audio stream.")
+    lines = [line.strip() for line in diagnostics.splitlines() if line.strip()]
+    detail = _CONTROL_CHARACTERS.sub(" ", lines[-1])[:300] if lines else "unknown ffmpeg failure"
+    return AudioConversionError(f"ffmpeg could not decode the upload: {detail}")
+
+
+def _normalized_seconds(path: Path, sample_rate: int) -> float:
+    """Return the duration of ffmpeg's normalized output after checking its exact shape."""
+    try:
+        with wave.open(str(path), "rb") as normalized:
+            shape = (normalized.getnchannels(), normalized.getsampwidth(), normalized.getframerate())
+            frames = normalized.getnframes()
+    except (OSError, EOFError, wave.Error) as exc:
+        raise AudioConversionError(f"ffmpeg did not produce a readable normalized WAV: {exc}") from exc
+    if shape != (1, 2, sample_rate):
+        raise AudioConversionError(f"ffmpeg produced {shape} instead of mono 16-bit {sample_rate} Hz audio.")
+    if frames == 0:
+        raise InvalidInputError("The upload contains no decodable audio.")
+    return frames / sample_rate
 
 
 def record_guided_audio(

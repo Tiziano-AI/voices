@@ -15,7 +15,8 @@ from voices.cli_support import LibraryOption, console
 from voices.config import DEFAULT_OUTPUT_DIR, get_library_path
 from voices.domain.contracts import SUPPORTED_LANGUAGE_LABELS
 from voices.domain.errors import InvalidInputError
-from voices.edge.app import LaunchOptions, launch_edge_server, loopback_url, require_loopback_host
+from voices.edge.app import LaunchOptions, launch_edge_server, studio_url
+from voices.edge.local_admission import parse_public_origin
 from voices.runtime_identity import get_runtime_identity
 from voices.store.library_store import list_voice_records
 from voices.studio_bundle import studio_bundle_path
@@ -27,24 +28,34 @@ def register_diagnostic_commands(root: typer.Typer) -> None:
     @root.command("ui")
     def ui(
         ctx: typer.Context,
-        host: Annotated[str, typer.Option("--host", help="Local host for the bundled studio.")] = "127.0.0.1",
-        port: Annotated[int, typer.Option("--port", help="Local port for the bundled studio.")] = 8765,
+        port: Annotated[
+            int, typer.Option("--port", min=1, max=65535, help="Port of the studio's 127.0.0.1 listener.")
+        ] = 8765,
         no_open: Annotated[bool, typer.Option("--no-open", help="Do not open the browser automatically.")] = False,
+        public_origin: Annotated[
+            str | None,
+            typer.Option(
+                "--public-origin",
+                help="Exact https:// origin of a public hostname whose proxy forwards to this listener.",
+            ),
+        ] = None,
         library: LibraryOption = None,
     ) -> None:
-        """Launch the bundled local browser studio."""
+        """Launch the bundled browser studio on 127.0.0.1."""
         context = context_from_typer(ctx)
 
         def run() -> None:
             if context.json_output:
                 raise InvalidInputError("JSON mode does not launch the browser studio.")
             lib = get_library_path(library)
-            resolved_host = require_loopback_host(host)
-            console.print(f"[cyan]Studio:[/] {loopback_url(resolved_host, port)}")
+            origin = None if public_origin is None else parse_public_origin(public_origin)
+            console.print(f"[cyan]Studio:[/] {studio_url(port)}")
+            if origin is not None:
+                console.print(f"[cyan]Public origin:[/] {origin.origin}")
             launch_edge_server(
                 library=lib,
                 out_dir=DEFAULT_OUTPUT_DIR,
-                launch=LaunchOptions(host=resolved_host, port=port, open_browser=not no_open),
+                launch=LaunchOptions(port=port, open_browser=not no_open, public_origin=origin),
                 compute=context.compute,
             )
 

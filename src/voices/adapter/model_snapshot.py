@@ -1,12 +1,12 @@
 """Immutable Hugging Face snapshot selection shared by every model adapter."""
 
-import re
 from pathlib import Path
 from typing import Protocol, cast
 
 import huggingface_hub
 
-from voices.domain.errors import GenerationError, InvalidInputError
+from voices.domain.errors import GenerationError
+from voices.domain.revisions import require_model_revision
 
 
 class _SnapshotHub(Protocol):
@@ -16,13 +16,6 @@ class _SnapshotHub(Protocol):
 
 
 _hub = cast(_SnapshotHub, huggingface_hub)
-
-
-def require_model_revision(revision: str) -> str:
-    """Accept only a complete commit SHA, never a mutable branch or tag."""
-    if re.fullmatch(r"[0-9a-fA-F]{40}", revision) is None:
-        raise InvalidInputError("model revision must be a full 40-character hexadecimal commit SHA.")
-    return revision.lower()
 
 
 def resolve_model_snapshot(model_id: str, revision: str) -> Path:

@@ -8,6 +8,7 @@ from voices import config
 from voices.adapter import mlx_qwen, mlx_stt, model_snapshot
 from voices.adapter.mlx_runtime import serialized_mlx_runtime
 from voices.domain.errors import GenerationError, InvalidInputError
+from voices.domain.revisions import require_model_revision
 
 
 @pytest.mark.parametrize("revision", ["", "main", "v1.0", "a" * 39, "a" * 41, "g" * 40, " a" + "0" * 38])
@@ -69,4 +70,4 @@ def test_all_configured_models_use_complete_commit_revisions():
         config.STT_MODEL_REVISION,
         config.ALIGNER_MODEL_REVISION,
     ):
-        assert model_snapshot.require_model_revision(revision) == revision
+        assert require_model_revision(revision) == revision

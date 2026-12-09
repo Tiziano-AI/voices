@@ -87,6 +87,7 @@ src/voices/domain/audio_contracts.py
 src/voices/domain/contracts.py
 src/voices/domain/create_contracts.py
 src/voices/domain/errors.py
+src/voices/domain/revisions.py
 src/voices/domain/speech_contracts.py
 src/voices/domain/transcription_contracts.py
 src/voices/edge/__init__.py
@@ -97,6 +98,7 @@ src/voices/edge/listener_gate.py
 src/voices/edge/local_admission.py
 src/voices/edge/service.py
 src/voices/edge/storage.py
+src/voices/home.py
 src/voices/runtime_identity.py
 src/voices/store/__init__.py
 src/voices/store/library_store.py
@@ -148,6 +150,7 @@ tests/test_edge_speech_inputs.py
 tests/test_gate.py
 tests/test_free_recording.py
 tests/test_hashing.py
+tests/test_home.py
 tests/test_library_store.py
 tests/test_mlx_qwen.py
 tests/test_mlx_stt.py
@@ -163,6 +166,7 @@ tests/test_render_provenance.py
 tests/test_runtime_identity.py
 tests/test_skill_audit_parity.py
 tests/test_slug.py
+tests/test_spark_imports.py
 tests/test_studio_bundle.py
 tests/test_timestamps.py
 tests/test_transcription.py

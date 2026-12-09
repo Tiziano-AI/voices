@@ -1,20 +1,29 @@
-"""Qwen ForcedAligner behind immutable selection and the process-global MLX lock."""
+"""Qwen ForcedAligner behind immutable selection and the process-global MLX lock.
+
+mlx-audio exists only on the Mac home, so it is imported by the calls that use
+it and this module imports on either home.
+"""
 
 import contextlib
 import io
+from typing import TYPE_CHECKING
 
 import numpy as np
-from mlx_audio.stt.models.qwen3_forced_aligner import ForcedAlignItem, ForcedAlignResult, Model
 
 from voices.adapter.mlx_runtime import serialized_mlx_runtime
-from voices.adapter.model_snapshot import require_model_revision, resolve_model_snapshot
+from voices.adapter.model_snapshot import resolve_model_snapshot
 from voices.domain.alignment_contracts import AlignmentWord
 from voices.domain.errors import GenerationError, MissingDependencyError
+from voices.domain.revisions import require_model_revision
 
-_runtime_cache: dict[tuple[str, str], Model] = {}
+if TYPE_CHECKING:
+    from mlx_audio.stt.models.qwen3_forced_aligner import Model as AlignerModel
+
+_runtime_cache: dict[tuple[str, str], AlignerModel] = {}
 
 
-def _load_runtime(model_id: str, revision: str) -> Model:
+def _load_runtime(model_id: str, revision: str) -> AlignerModel:
+    from mlx_audio.stt.models.qwen3_forced_aligner import Model
     from mlx_audio.stt.utils import load
 
     # The published snapshot's top-level model_type is qwen3_asr; its aligner
@@ -26,7 +35,7 @@ def _load_runtime(model_id: str, revision: str) -> Model:
     return runtime
 
 
-def _get_runtime(model_id: str, revision: str) -> Model:
+def _get_runtime(model_id: str, revision: str) -> AlignerModel:
     key = (model_id, require_model_revision(revision))
     runtime = _runtime_cache.get(key)
     if runtime is None:
@@ -46,6 +55,8 @@ def align_audio(
 ) -> list[AlignmentWord]:
     """Return eager upstream estimates; no private timestamp monkeypatches."""
     try:
+        from mlx_audio.stt.models.qwen3_forced_aligner import ForcedAlignItem, ForcedAlignResult
+
         with (
             serialized_mlx_runtime(),
             contextlib.redirect_stdout(io.StringIO()),

@@ -214,9 +214,10 @@ def test_generation_rejects_missing_or_empty_audio_chunks(generate_audio, arrays
 
 def test_load_runtime_uses_upstream_tokenizer_without_global_patch(monkeypatch, tmp_path):
     from mlx_audio.tts import utils
+    from mlx_audio.tts.models.qwen3_tts.qwen3_tts import Model as Qwen3TtsModel
     from transformers import AutoTokenizer
 
-    runtime = MagicMock(spec=mlx_qwen.Qwen3TtsModel)
+    runtime = MagicMock(spec=Qwen3TtsModel)
     original_from_pretrained = AutoTokenizer.from_pretrained
 
     def load_model(model_path):

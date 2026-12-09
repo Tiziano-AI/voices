@@ -22,10 +22,10 @@ Python manifests/lock and `web/package.json`/`web/pnpm-lock.yaml` own dependency
 - `mlx_qwen` loads the resolved snapshot, supplying Base `text/ref_audio/ref_text/lang_code` or VoiceDesign `text/instruct/language`. `_collect_audio` exhausts all generator chunks and post-yield cleanup under `serialized_mlx_runtime()`. Loading, generation, STT, alignment and cache clearing share that process-global lock.
 - Base consumes captured bytes and clears the weak upstream ICL cache under that lock; [performance identity](docs/performance-identity.md) owns the capture/decoder/cache contract.
 - `mlx_stt` maps audio-only `STTOutput`; `mlx_align` estimates supplied-text times, not spoken-content verification. Its snapshot loads with `strict=True, model_type="qwen3_forced_aligner"`; config otherwise dispatches to ASR. No tokenizer monkeypatch, separate `mlx-lm`, or parallel MLX path.
-- `voices.runtime_identity.RuntimeIdentity` owns runtime/source provenance. The digest covers installed Python bytes observed before generation, not Git or previously imported bytecode. Package identity covers selected dependencies, not the whole environment. Historical unknowns remain unknown.
+- `voices.runtime_identity.RuntimeIdentity` owns runtime/source provenance. The digest covers installed Python bytes observed before generation, not Git or previously imported bytecode. Package identity covers the home's selected dependencies, not the whole environment. Historical unknowns remain unknown.
 - Typer vendors Click: `cli_entrypoint` handles Typer's actual exception classes, not unrelated standalone Click classes. `cli_json`/`cli_support` separate JSON stdout from diagnostics.
-- Native pnpm `packageManager` and `devEngines.runtime` select the web runtime without replacing ambient tools. Basedpyright runs from that same Node development graph against the root Python project; no Python-distributed Node binary is installed.
-- `ffmpeg_audio` owns FFmpeg capture; `useRecorder` owns browser capture. `edge.app` explicitly dispatches synchronous workflow calls through Starlette `run_in_threadpool`; the shared MLX lock still serializes inference.
+- Native pnpm `packageManager` and `devEngines.runtime` select the web runtime without replacing ambient tools.
+- `ffmpeg_audio` owns FFmpeg capture; `useRecorder` owns browser capture.
 - Free CLI capture has one lexical owner, `ffmpeg_audio.free_recording`: cooperative stop, forced retirement when necessary, child collection and pipe closure precede every exit. EOF/interrupt abort only after cleanup; a forced or failed stop never enters review. Guided capture retains `subprocess.run` ownership.
 ## Boundary owners
 
@@ -40,7 +40,8 @@ Python manifests/lock and `web/package.json`/`web/pnpm-lock.yaml` own dependency
 | Studio bundle | `voices.studio_bundle`, `pyproject.toml` build targets | Select installed `voices/web_dist` or editable `web/dist`; package generated assets in wheel and sdist. Missing assets fail before launch; runtime never builds them. |
 | MLX adapters | `voices.adapter.mlx_runtime`, `voices.adapter.mlx_qwen`, `voices.adapter.mlx_stt`, `voices.adapter.mlx_align`, `voices.adapter.model_snapshot` | Own immutable snapshot resolution, serialized inference and typed outputs. |
 | Optional compute | `voices.compute`, `voices.cli_compute`, `voices.adapter.dgx_{compute,worker,engine}` | Four complete-result operations over SSH, explicit selection, actual CUDA provenance, exact owned custody/settlement; no fallback/replay or provisioning. |
-| Runtime identity | `voices.runtime_identity` | Own selected dependency and source-byte identity, shared by doctor and generation-time provenance. |
+| Home | `voices.home`, `pyproject.toml` markers | Only `current_home()` maps the machine to `mac` (darwin arm64) or `spark` (Linux aarch64), else refuses; no switch. MLX, mlx-audio and Transformers are Mac-only; MLX adapters import them in calls, so all modules import on Spark. |
+| Runtime identity | `voices.runtime_identity` | Own each home's selected dependency and source-byte identity, shared by doctor and generation-time provenance. |
 | Alignment contract | `voices.domain.alignment_contracts` | Own audio/text/model identity, word timings, and explicit non-verification semantics. |
 | Transcription contract | `voices.domain.transcription_contracts`, `voices.domain.audio_contracts` | Recognized text/model/runtime; shared audio identity. No library writes. |
 | Audio adapter | `voices.adapter.ffmpeg_audio` | Owns import normalization, bounded upload decoding and FFmpeg microphone capture. |

@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 from helpers import MOCK_AUDIO, seed_voice
 from mlx_audio.tts import utils as tts_utils
+from mlx_audio.tts.models.qwen3_tts.qwen3_tts import Model as Qwen3TtsModel
 from pydantic import ValidationError
 from typer.testing import CliRunner
 
@@ -78,7 +79,7 @@ def test_exact_loaded_revision_and_pre_generation_identity_survive_configuration
         assert (model_id, revision) == (selected_model, selected_revision)
         return snapshot
 
-    runtime = MagicMock(spec=mlx_qwen.Qwen3TtsModel)
+    runtime = MagicMock(spec=Qwen3TtsModel)
     runtime.sample_rate = 24000
     runtime._icl_cache = {}
 

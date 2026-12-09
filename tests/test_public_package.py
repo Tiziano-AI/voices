@@ -7,9 +7,12 @@ import re
 import subprocess
 import tomllib
 import zipfile
+from importlib.metadata import requires
 from pathlib import Path
 
 import pytest
+from helpers import HOME_ENVIRONMENTS
+from packaging.markers import Marker
 
 from devtools import export_public
 from voices import __version__
@@ -24,6 +27,37 @@ def test_release_versions_agree_across_runtime_build_and_plugin_surfaces() -> No
     assert __version__ == project["version"]
     for name in ("plugin.json", ".claude-plugin/plugin.json", "web/package.json"):
         assert json.loads((root / name).read_text())["version"] == project["version"], name
+
+
+def _by_name(requirements: list[str]) -> dict[str, str]:
+    return {re.split(r"[<>=!~;\s\[]", item, maxsplit=1)[0]: item for item in requirements}
+
+
+def test_mac_engine_dependencies_are_darwin_only_and_the_lock_covers_exactly_the_two_homes() -> None:
+    root = export_public.REPO_ROOT
+    pyproject = tomllib.loads((root / "pyproject.toml").read_text())
+    requirements = _by_name(pyproject["project"]["dependencies"])
+    mac_only = {"mlx", "mlx-audio", "transformers"}
+    for name in mac_only:
+        assert requirements[name].endswith("; sys_platform == 'darwin'"), name
+    assert "huggingface-hub" in requirements, "Voices imports huggingface_hub directly on both homes"
+    assert all(";" not in requirement for name, requirement in requirements.items() if name not in mac_only)
+    built = _by_name(requires("voices") or [])
+    for name in mac_only:
+        assert built[name].replace('"', "'").endswith("; sys_platform == 'darwin'"), built[name]
+    homes = [
+        "sys_platform == 'darwin' and platform_machine == 'arm64'",
+        "sys_platform == 'linux' and platform_machine == 'aarch64'",
+    ]
+    assert pyproject["tool"]["uv"]["environments"] == homes
+    assert pyproject["tool"]["uv"]["required-environments"] == homes
+    lock = tomllib.loads((root / "uv.lock").read_text())
+    for key in ("supported-markers", "required-markers"):
+        covered = [
+            sorted(home for home, values in HOME_ENVIRONMENTS.items() if Marker(marker).evaluate(values))
+            for marker in lock[key]
+        ]
+        assert sorted(covered) == [["mac"], ["spark"]], key
 
 
 def commit_fixture(repo: Path, files: dict[str, str | bytes]) -> None:

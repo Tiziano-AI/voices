@@ -1,21 +1,27 @@
-"""Typed adapter boundary around the mlx-audio Qwen3-TTS runtime."""
+"""Typed adapter boundary around the mlx-audio Qwen3-TTS runtime.
+
+MLX and mlx-audio exist only on the Mac home, so they are imported by the calls
+that use them and this module imports on either home.
+"""
 
 import contextlib
 import io
 import logging
 import os
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
-import mlx.core as mx
 import numpy as np
-from mlx_audio.audio_io import read as read_audio
-from mlx_audio.tts.models.base import GenerationResult
-from mlx_audio.tts.models.qwen3_tts.qwen3_tts import Model as Qwen3TtsModel
 
 from voices import config
 from voices.adapter.mlx_runtime import serialized_mlx_runtime
-from voices.adapter.model_snapshot import require_model_revision, resolve_model_snapshot
+from voices.adapter.model_snapshot import resolve_model_snapshot
 from voices.domain.errors import GenerationError
+from voices.domain.revisions import require_model_revision
+
+if TYPE_CHECKING:
+    from mlx_audio.tts.models.base import GenerationResult
+    from mlx_audio.tts.models.qwen3_tts.qwen3_tts import Model as Qwen3TtsModel
 
 os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 
@@ -26,6 +32,7 @@ MLX_RUNTIME_ERRORS = (OSError, RuntimeError, ValueError)
 
 def _load_runtime(model_id: str, revision: str) -> Qwen3TtsModel:
     """Load one MLX Qwen runtime while suppressing known upstream noise."""
+    from mlx_audio.tts.models.qwen3_tts.qwen3_tts import Model
     from mlx_audio.tts.utils import load_model
 
     config_logger = logging.getLogger("transformers.configuration_utils")
@@ -39,7 +46,7 @@ def _load_runtime(model_id: str, revision: str) -> Qwen3TtsModel:
             runtime = load_model(resolve_model_snapshot(model_id, revision))
     finally:
         config_logger.setLevel(previous_level)
-    if not isinstance(runtime, Qwen3TtsModel):
+    if not isinstance(runtime, Model):
         raise GenerationError(f"Loaded runtime for '{model_id}' is not a Qwen3-TTS model.")
     return runtime
 
@@ -108,6 +115,9 @@ def synthesize_reference_voice(
     """Generate speech from text using a saved reference voice."""
     selected_model = config.BASE_MODEL if model_id is None else model_id
     revision = require_model_revision(config.BASE_MODEL_REVISION if model_revision is None else model_revision)
+    import mlx.core as mx
+    from mlx_audio.audio_io import read as read_audio
+
     try:
         with serialized_mlx_runtime():
             runtime = _get_runtime(selected_model, revision)

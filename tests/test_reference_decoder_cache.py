@@ -9,6 +9,8 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+from mlx_audio import audio_io
+from mlx_audio.tts.models.qwen3_tts.qwen3_tts import Model as Qwen3TtsModel
 from mlx_audio.utils import load_audio
 
 from voices.adapter import mlx_qwen, mlx_runtime
@@ -44,7 +46,7 @@ def test_owned_bytes_decode_matches_native_path_loader_for_stereo_resampling(tmp
 
 def adopted_reference_encoder():
     """Exercise the adopted method's cache/encode prefix, without model weights."""
-    source = textwrap.dedent(inspect.getsource(mlx_qwen.Qwen3TtsModel._prepare_icl_generation_inputs))
+    source = textwrap.dedent(inspect.getsource(Qwen3TtsModel._prepare_icl_generation_inputs))
     method = ast.parse(source).body[0]
     assert isinstance(method, ast.FunctionDef)
     prefix = []
@@ -113,7 +115,7 @@ def test_adapter_prevents_adopted_equal_size_sum_cache_collision_without_discard
     monkeypatch.setattr(mlx_qwen, "_runtime_cache", {})
     monkeypatch.setattr(mlx_qwen, "_load_runtime", get_runtime)
     monkeypatch.setattr(
-        mlx_qwen, "read_audio", lambda data, **_kwargs: (first if data.getvalue() == b"first" else second, 24000)
+        audio_io, "read", lambda data, **_kwargs: (first if data.getvalue() == b"first" else second, 24000)
     )
     one = mlx_qwen.synthesize_reference_voice("One.", "English", b"first", "Same transcript.")[0]
     two = mlx_qwen.synthesize_reference_voice("Two.", "English", b"second", "Same transcript.")[0]

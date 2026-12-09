@@ -7,7 +7,6 @@ import numpy as np
 
 from voices.adapter.dgx_compute import execute
 from voices.adapter.mlx_qwen import synthesize_reference_voice
-from voices.adapter.model_snapshot import require_model_revision
 from voices.compute import LOCAL_COMPUTE, ComputeSelection
 from voices.domain.contracts import (
     OutputDraft,
@@ -17,6 +16,7 @@ from voices.domain.contracts import (
     require_voice_id,
 )
 from voices.domain.errors import InputConflictError
+from voices.domain.revisions import require_model_revision
 from voices.domain.speech_contracts import SpeechModelIdentity, SpeechReferenceIdentity
 from voices.runtime_identity import get_runtime_identity
 from voices.store.library_store import load_voice_snapshot

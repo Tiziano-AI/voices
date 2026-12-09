@@ -10,9 +10,11 @@ authors = [
 ]
 requires-python = ">=3.15.2,<3.16"
 dependencies = [
-  "mlx-audio>=0.6.10",
-  "mlx>=0.32.5",
-  "transformers>=5.27.0",
+  # The Mac home's in-process MLX engine; the DGX Spark home's engine lives in its own environment.
+  "mlx-audio>=0.6.10; sys_platform == 'darwin'",
+  "mlx>=0.32.5; sys_platform == 'darwin'",
+  "transformers>=5.27.0; sys_platform == 'darwin'",
+  "huggingface-hub>=2.6.0",
   "typer>=0.29.3",
   "rich>=15.0.0",
   "numpy>=2.5.5",
@@ -40,6 +42,17 @@ only-include = ["src", "pyproject.toml", "README.md", "LICENSE", "NOTICE.md"]
 
 [tool.hatch.build.targets.sdist.force-include]
 "web/dist" = "web/dist"
+
+[tool.uv]
+# Voices has two native homes, an Apple Silicon Mac and a DGX Spark (Linux aarch64); voices.home decides which.
+environments = [
+  "sys_platform == 'darwin' and platform_machine == 'arm64'",
+  "sys_platform == 'linux' and platform_machine == 'aarch64'",
+]
+required-environments = [
+  "sys_platform == 'darwin' and platform_machine == 'arm64'",
+  "sys_platform == 'linux' and platform_machine == 'aarch64'",
+]
 
 [tool.pytest.ini_options]
 pythonpath = ["tests"]

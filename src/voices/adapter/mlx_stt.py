@@ -1,17 +1,24 @@
-"""Typed adapter boundary around the local MLX speech-to-text runtime."""
+"""Typed adapter boundary around the local MLX speech-to-text runtime.
+
+mlx-audio exists only on the Mac home, so it is imported by the calls that use
+it and this module imports on either home.
+"""
 
 import contextlib
 import io
+from typing import TYPE_CHECKING
 
 import numpy as np
-from mlx_audio.stt.models.base import STTOutput
-from mlx_audio.stt.models.qwen3_asr.qwen3_asr import Model as Qwen3AsrModel
 
 from voices import config
 from voices.adapter.mlx_runtime import serialized_mlx_runtime
-from voices.adapter.model_snapshot import require_model_revision, resolve_model_snapshot
+from voices.adapter.model_snapshot import resolve_model_snapshot
 from voices.domain.create_contracts import TranscriptionDraft, TranscriptionSegment
 from voices.domain.errors import GenerationError
+from voices.domain.revisions import require_model_revision
+
+if TYPE_CHECKING:
+    from mlx_audio.stt.models.qwen3_asr.qwen3_asr import Model as Qwen3AsrModel
 
 _runtime_cache: dict[tuple[str, str], Qwen3AsrModel] = {}
 MLX_RUNTIME_ERRORS = (OSError, RuntimeError, ValueError)
@@ -19,6 +26,7 @@ MLX_RUNTIME_ERRORS = (OSError, RuntimeError, ValueError)
 
 def _load_runtime(model_id: str, revision: str) -> Qwen3AsrModel:
     """Load one MLX STT runtime while suppressing upstream noise."""
+    from mlx_audio.stt.models.qwen3_asr.qwen3_asr import Model
     from mlx_audio.stt.utils import load as load_model
 
     with (
@@ -26,7 +34,7 @@ def _load_runtime(model_id: str, revision: str) -> Qwen3AsrModel:
         contextlib.redirect_stderr(io.StringIO()),
     ):
         runtime = load_model(resolve_model_snapshot(model_id, revision))
-    if not isinstance(runtime, Qwen3AsrModel):
+    if not isinstance(runtime, Model):
         raise GenerationError(f"Loaded runtime for '{model_id}' is not a Qwen3-ASR model.")
     return runtime
 
@@ -71,6 +79,8 @@ def transcribe_audio(
     model_id: str | None = None,
 ) -> TranscriptionDraft:
     """Transcribe normalized mono audio through the canonical STT model."""
+    from mlx_audio.stt.models.base import STTOutput
+
     revision = require_model_revision(model_revision if model_revision is not None else config.STT_MODEL_REVISION)
     selected_model = model_id if model_id is not None else config.STT_MODEL
     try:

@@ -112,6 +112,13 @@ class MissingDependencyError(VoicesError):
     exit_code = EXIT_INTERNAL
 
 
+class UnsupportedHomeError(VoicesError):
+    """This machine is neither of Voices' homes: an Apple Silicon Mac or a DGX Spark."""
+
+    code = "unsupported_home"
+    exit_code = EXIT_INTERNAL
+
+
 class AudioConversionError(VoicesError):
     """Audio conversion failed before reference assets could be saved."""
 

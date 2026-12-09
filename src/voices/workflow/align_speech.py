@@ -11,12 +11,12 @@ from voices import config
 from voices.adapter.dgx_compute import execute
 from voices.adapter.ffmpeg_audio import convert_to_reference_audio
 from voices.adapter.mlx_align import align_audio
-from voices.adapter.model_snapshot import require_model_revision
 from voices.compute import LOCAL_COMPUTE, ComputeSelection
 from voices.domain.alignment_contracts import AlignmentResult, AlignmentWord
 from voices.domain.audio_contracts import AudioIdentity
 from voices.domain.contracts import require_non_empty_text, require_supported_language
 from voices.domain.errors import AudioConversionError, GenerationError, InvalidInputError, MissingDependencyError
+from voices.domain.revisions import require_model_revision
 from voices.runtime_identity import get_runtime_identity
 
 

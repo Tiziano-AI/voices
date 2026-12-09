@@ -1,5 +1,5 @@
-"""Local FastAPI/browser edge for the bundled voices studio."""
+"""Local FastAPI/browser edge for the bundled voices studio.
 
-from voices.edge.app import create_edge_app, launch_edge_server, resolve_web_dist
-
-__all__ = ["create_edge_app", "launch_edge_server", "resolve_web_dist"]
+Callers import the owning submodule (`voices.edge.app`, `voices.edge.local_admission`, ...);
+importing this package loads none of them.
+"""

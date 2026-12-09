@@ -10,20 +10,25 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from voices.domain.errors import MissingDependencyError
+from voices.home import Home, current_home
 
-# This deliberately named selected set is not a complete dependency lockfile.
-SELECTED_RUNTIME_PACKAGES = (
-    "huggingface-hub",
-    "miniaudio",
-    "mlx",
-    "mlx-audio",
-    "mlx-metal",
-    "numpy",
-    "pydantic",
-    "scipy",
-    "tokenizers",
-    "transformers",
-)
+# Each home's deliberately named selected set, not a complete dependency lockfile. The Mac's
+# includes its in-process MLX engine; the Spark service's has no engine, which runs in its own environment.
+SELECTED_RUNTIME_PACKAGES: dict[Home, tuple[str, ...]] = {
+    "mac": (
+        "huggingface-hub",
+        "miniaudio",
+        "mlx",
+        "mlx-audio",
+        "mlx-metal",
+        "numpy",
+        "pydantic",
+        "scipy",
+        "tokenizers",
+        "transformers",
+    ),
+    "spark": ("huggingface-hub", "numpy", "pydantic"),
+}
 
 
 class ComputeRuntimeIdentity(BaseModel):
@@ -80,6 +85,7 @@ def source_sha256(package_root: Path) -> str:
 
 def get_runtime_identity() -> RuntimeIdentity:
     """Observe this installed package before inference; never invent missing versions."""
+    selected = SELECTED_RUNTIME_PACKAGES[current_home()]
     try:
         return RuntimeIdentity(
             python=platform.python_version(),
@@ -87,7 +93,7 @@ def get_runtime_identity() -> RuntimeIdentity:
             platform=platform.platform(),
             voices_version=version("voices"),
             source_sha256=source_sha256(Path(__file__).resolve().parent),
-            packages={name: version(name) for name in SELECTED_RUNTIME_PACKAGES},
+            packages={name: version(name) for name in selected},
         )
     except (OSError, RuntimeError, PackageNotFoundError) as exc:
         raise MissingDependencyError(f"Cannot establish the installed Voices runtime identity: {exc}") from exc

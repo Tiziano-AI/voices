@@ -16,10 +16,11 @@ preview you heard rather than generating it again.
 [Commands](#command-reference) · [Agent plugin](PLUGIN.md) ·
 [Development](devtools/README.md)
 
-## Release 0.4.0
+## Release 0.4.1
 
 Designs voices from who speaks and a typical line; dry runs say what a real
 run would save. Needs Python 3.15. Voice quality needs your own listening.
+0.4.1 changes only agent skill text.
 
 ## Requirements
 

@@ -75,29 +75,37 @@ def test_guide_command_passes_a_situated_and_an_italian_row(tmp_path: Path, pyth
 @pytest.mark.parametrize("locale", ["inherited", "C"])
 @pytest.mark.parametrize("python", INTERPRETERS)
 def test_rows_the_product_rejects_still_get_one_report(tmp_path: Path, python: str, locale: str) -> None:
-    """A lone surrogate from a JSON escape and a row nested a million deep are errors, never a traceback."""
+    """Lone surrogates, a row nested a million deep and a 5000-digit number are errors, never a traceback.
+
+    Python 3.11 and later decline to read the number, as design-batch does; macOS's 3.9 reads it as a `name`
+    that is not a string. Either way the row is refused.
+    """
     rows = [
         json.dumps({"id": "\ud800", "instruct": "Warm narrator", "text": "One."}),
         json.dumps({"id": "two", "instruct": "Warm narrator", "text": "Two.", "\udc80": 1}),
         "[" * 1_000_000 + "]" * 1_000_000,
+        json.dumps({"id": "four", "instruct": "Warm narrator", "text": "Four."})[:-1] + ', "name": ' + "9" * 5000 + "}",
     ]
     (tmp_path / "pack.jsonl").write_text("".join(f"{row}\n" for row in rows), encoding="ascii")
     env = None if locale == "inherited" else {**os.environ, "LC_ALL": locale}
+    reads_long_numbers = python == MACOS_PYTHON
 
     text = _run(tmp_path, "audit", "pack.jsonl", python=python, env=env)
     report = _run(tmp_path, "audit", "pack.jsonl", "--json", python=python, env=env)
     payload = json.loads(report.stdout)
 
     assert (text.returncode, text.stderr, report.returncode, report.stderr) == (1, "", 1, "")
-    assert "id '\\ud800' must match" in text.stdout and "design-batch rejects \\udc80;" in text.stdout
+    assert text.stdout.count("error invalid_text: The row holds an unpaired UTF-16 surrogate") == 2
     assert "[line 3]\n- error invalid_row: Not valid JSON" in text.stdout
-    assert payload["summary"] == {"errors": 3, "warnings": 0, "notes": 0}
+    assert payload["summary"] == {"errors": 4, "warnings": 0, "notes": 0}
     assert [[finding["code"] for finding in item["diagnostics"]] for item in payload["items"]] == [
-        ["invalid_voice_id"],
-        ["unknown_field"],
+        ["invalid_text"],
+        ["invalid_text"],
         ["invalid_row"],
+        ["invalid_field"] if reads_long_numbers else ["invalid_row"],
     ]
-    assert payload["items"][0]["diagnostics"][0]["message"].startswith("id '\ud800' must match")
+    if not reads_long_numbers:
+        assert "[line 4]\n- error invalid_row: Valid JSON that Python declines to read" in text.stdout
 
 
 @pytest.mark.parametrize("python", INTERPRETERS)
@@ -169,12 +177,14 @@ def test_json_report_counts_findings_and_exits_one_on_errors(tmp_path: Path) -> 
 def test_one_description_audits_without_a_pack(tmp_path: Path) -> None:
     clean = _run(tmp_path, "audit", "--instruct", SITUATED)
     blank = _run(tmp_path, "audit", "--instruct", " ")
+    not_utf8 = _run(tmp_path, "audit", "--instruct", "Warm \udcff narrator")
 
     assert (clean.returncode, clean.stdout) == (
         0,
         "input_kind: inline\nsummary: 0 error(s), 0 warning(s), 0 note(s)\n\n[inline]\n- ok: no findings\n",
     )
     assert blank.returncode == 1 and "error missing_field" in blank.stdout
+    assert not_utf8.returncode == 1 and "error invalid_text: The description is not Unicode text" in not_utf8.stdout
 
 
 @pytest.mark.parametrize(
@@ -189,11 +199,15 @@ def test_one_description_audits_without_a_pack(tmp_path: Path) -> None:
         (("audit",), "one of the arguments pack --instruct is required"),
         (("audit", "pack.jsonl", "--instruct", "x"), "not allowed with argument"),
         (("audit", "--instruct", "x", "--default-text", "y"), "--default-text applies to a pack"),
+        (("audit", "pack.jsonl", "--default-text", "   "), "--default-text is blank"),
+        (("audit", "pack.jsonl", "--default-text", ""), "--default-text is blank"),
+        (("audit", "pack.jsonl", "--default-text", "Hi \udcff."), "--default-text is not Unicode text"),
     ],
 )
 def test_usage_and_input_errors_exit_two(tmp_path: Path, arguments: tuple[str, ...], message: str) -> None:
     (tmp_path / "spec.json").write_text("{}", encoding="utf-8")
     (tmp_path / "latin1.jsonl").write_bytes('{"id": "café"}\n'.encode("latin-1"))
+    (tmp_path / "pack.jsonl").write_text('{"id": "a", "instruct": "x", "text": "y"}\n', encoding="utf-8")
 
     completed = _run(tmp_path, *arguments)
 

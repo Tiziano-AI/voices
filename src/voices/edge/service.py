@@ -34,7 +34,7 @@ from voices.edge.contracts import (
 from voices.edge.errors import edge_payload_for_error
 from voices.edge.storage import StudioAssetStore
 from voices.store.library_store import delete_voice_record as delete_persisted_voice
-from voices.store.library_store import list_voice_records, load_voice_record, load_voice_snapshot
+from voices.store.library_store import list_voice_records, load_voice_record, load_voice_snapshot, voice_save_outcome
 from voices.util.prompt_loader import load_prompts
 from voices.workflow.clone_voice import clone_reference_voice, prepare_clone_review, suggest_voice_id
 from voices.workflow.design_voice import (
@@ -276,8 +276,8 @@ def _batch_language(loaded: LoadedBatchDesign, prompt: DesignPromptInput) -> str
     return prompt.language or loaded.form.language
 
 
-def dry_run_batch_design(loaded: LoadedBatchDesign) -> BatchDesignResult:
-    """Project parsed prompts into dry-run browser rows."""
+def dry_run_batch_design(context: StudioContext, loaded: LoadedBatchDesign) -> BatchDesignResult:
+    """Project parsed prompts into dry-run browser rows, each with what saving its id would do now."""
     rows = [
         BatchDesignRow(
             voice_id=prompt.id,
@@ -286,6 +286,7 @@ def dry_run_batch_design(loaded: LoadedBatchDesign) -> BatchDesignResult:
             detail=prompt.instruct,
             reference_text=_batch_reference_text(loaded, prompt),
             language=_batch_language(loaded, prompt),
+            save=voice_save_outcome(context.library, prompt.id, overwrite=loaded.form.overwrite),
         )
         for prompt in loaded.prompts
     ]

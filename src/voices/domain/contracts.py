@@ -28,6 +28,8 @@ SUPPORTED_LANGUAGE_LABELS = (
     "Spanish",
 )
 DEFAULT_LANGUAGE_LABEL = "English"
+# What saving a voice id would do: create it, replace the saved voice (overwrite) or be refused (it exists).
+VoiceSaveOutcome = Literal["create", "replace", "refuse"]
 _SUPPORTED_LANGUAGE_SET = frozenset(SUPPORTED_LANGUAGE_LABELS)
 
 
@@ -96,12 +98,27 @@ def require_supported_language(value: str) -> str:
         raise InvalidInputError(str(exc)) from exc
 
 
+def is_unicode_text(value: str) -> bool:
+    """Return whether a string is Unicode text: one holding an unpaired surrogate is not, and UTF-8 cannot carry it.
+
+    A JSON escape such as \\ud800, or an argument that was not UTF-8, gives Python such a string.
+    """
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def require_non_empty_text(label: str, value: str) -> str:
     """Validate one required non-empty text field and raise a product input error on failure."""
     try:
-        return _validate_non_empty(label, value)
+        normalized = _validate_non_empty(label, value)
     except ValueError as exc:
         raise InvalidInputError(str(exc)) from exc
+    if not is_unicode_text(normalized):
+        raise InvalidInputError(f"{label} must be valid Unicode text")
+    return normalized
 
 
 def validate_output_artifact_name(value: str) -> str:

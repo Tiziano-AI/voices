@@ -8,10 +8,9 @@ from unittest.mock import patch
 
 import pytest
 from helpers import MOCK_AUDIO
+from typer.testing import CliRunner
 
-from voices.domain.errors import VoicesError
-from voices.util.prompt_loader import load_prompts
-from voices.workflow.design_voice import create_voice_batch
+from voices.cli import app
 
 WORKBENCH = Path(__file__).resolve().parents[1] / "skills/voices-local-studio/scripts/voice_prompt_workbench.py"
 LINE = "Please keep your ticket until the end of the journey."
@@ -34,6 +33,12 @@ CASES: list[tuple[str, object, str | None, bool]] = [
     ("no text alone", {"id": "voice_01", "instruct": "x"}, None, False),
     ("no text, shared line", {"id": "voice_01", "instruct": "x"}, LINE, True),
     ("no text, blank shared line", {"id": "voice_01", "instruct": "x"}, "   ", False),
+    ("no text, shared line not UTF-8", {"id": "voice_01", "instruct": "x"}, "Hello \udcff.", False),
+    ("complete, blank shared line", ROW, "   ", False),
+    ("complete, empty shared line", ROW, "", False),
+    ("surrogate in instruct", {**ROW, "instruct": "Warm \ud800 narrator"}, None, False),
+    ("surrogate in text", {**ROW, "text": "One \udc80 two"}, None, False),
+    ("surrogate in a key", {**ROW, "\ud83d": "x"}, None, False),
     ("null text alone", {**ROW, "text": None}, None, False),
     ("null text, shared line", {**ROW, "text": None}, LINE, True),
     ("null text, blank shared line", {**ROW, "text": None}, "   ", False),
@@ -58,24 +63,25 @@ PACKS: list[tuple[str, str, str, str | None, int | None]] = [
     ("one line twice", "pack.txt", "Same description.\nSame description.", LINE, None),
     ("one line in two cases", "pack.txt", "Same description.\nsame description.", LINE, 2),
     ("byte-order mark, txt", "pack.txt", f"{BOM}# heading\nFirst description.", LINE, 1),
+    ("nested id, no name", "pack.jsonl", '{"id": ' + "[" * 100_000 + "]" * 100_000 + ', "instruct": "x"}', LINE, None),
+    ("number over 4300 digits", "pack.jsonl", json.dumps(ROW)[:-1] + ', "name": ' + "9" * 5000 + "}", None, None),
 ]
 
 
 def _design_batch_voices(pack: Path, default_text: str | None) -> int | None:
-    """Run design-batch's loader and batch workflow with generation stubbed: the voices made, or None on any failure."""
-    try:
-        prompts = load_prompts(pack, default_text=default_text, default_language="English")
-    except VoicesError:
-        return None
+    """Run `voices --json design-batch` with generation stubbed: the voices made, or None when it refuses any row.
+
+    A refusal must be clean: one JSON document on stdout and an input (2) or row-failure (4) exit, never a traceback.
+    """
+    shared = [] if default_text is None else ["--text", default_text]
+    library = ["--library", str(pack.parent / "library")]
     with patch("voices.workflow.design_voice.design_reference_audio", return_value=(MOCK_AUDIO, 24000)):
-        successes, failures = create_voice_batch(
-            prompts=prompts,
-            default_text=default_text,
-            default_language="English",
-            library=pack.parent / "library",
-            overwrite=False,
-        )
-    return None if failures else len(successes)
+        result = CliRunner().invoke(app, ["--json", "design-batch", str(pack), *shared, *library])
+    assert result.exit_code in (0, 2, 4), result.output
+    payload = json.loads(result.stdout_bytes.decode("utf-8"))
+    if result.exit_code:
+        return None
+    return sum(1 for item in payload["items"] if item["status"] == "ok")
 
 
 def _audit_voices(pack: Path, default_text: str | None) -> int | None:
@@ -85,7 +91,7 @@ def _audit_voices(pack: Path, default_text: str | None) -> int | None:
         command.extend(("--default-text", default_text))
     completed = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", check=False)
     if completed.returncode == 2:
-        assert completed.stdout == "" and completed.stderr.startswith("error: ")
+        assert completed.stdout == "" and "error: " in completed.stderr
         return None
     assert completed.returncode in (0, 1), completed.stderr
     payload = json.loads(completed.stdout)

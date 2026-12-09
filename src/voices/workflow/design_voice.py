@@ -17,8 +17,8 @@ from voices.domain.contracts import (
     require_supported_language,
     require_voice_id,
 )
-from voices.domain.errors import VoiceAlreadyExistsError, VoicesError
-from voices.store.library_store import save_voice_record, voice_exists
+from voices.domain.errors import InvalidInputError, VoicesError
+from voices.store.library_store import require_voice_save, save_voice_record
 from voices.util.slug import display_name_from_voice_id
 from voices.util.timestamps import utc_now
 
@@ -48,8 +48,7 @@ def prepare_designed_voice(
     language = require_supported_language(language)
     instruct = require_non_empty_text("voice design prompt", instruct)
     text = require_non_empty_text("reference text", text)
-    if voice_exists(library, voice_id) and not overwrite:
-        raise VoiceAlreadyExistsError(f"Voice '{voice_id}' already exists. Use --overwrite to replace.")
+    require_voice_save(library, voice_id, overwrite=overwrite)
     model_id, revision = compute.model("design")
     source = DesignVoiceSource(
         kind="design",
@@ -129,14 +128,14 @@ def create_voice_batch(
     library: Path,
     overwrite: bool,
     compute: ComputeSelection = LOCAL_COMPUTE,
-) -> tuple[list[VoiceRecord], list[tuple[str, str]]]:
-    """Create a batch of designed voices while continuing past recoverable failures."""
+) -> tuple[list[VoiceRecord], list[tuple[str, VoicesError]]]:
+    """Create a batch of designed voices while continuing past recoverable failures, kept for the caller to word."""
     successes: list[VoiceRecord] = []
-    failures: list[tuple[str, str]] = []
+    failures: list[tuple[str, VoicesError]] = []
     for prompt in prompts:
         text = prompt.text or default_text
         if text is None:
-            failures.append((prompt.id, "No reference line provided."))
+            failures.append((prompt.id, InvalidInputError("No reference line provided.")))
             continue
         try:
             successes.append(
@@ -152,5 +151,5 @@ def create_voice_batch(
                 )
             )
         except VoicesError as exc:
-            failures.append((prompt.id, str(exc)))
+            failures.append((prompt.id, exc))
     return successes, failures

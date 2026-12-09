@@ -21,10 +21,18 @@ class VoicesError(Exception):
 
 
 class VoiceAlreadyExistsError(VoicesError):
-    """The target voice id already exists in the library."""
+    """The target voice id already exists in the library.
+
+    The message only states the fact; each surface adds its own way to replace the voice.
+    """
 
     code = "voice_already_exists"
     exit_code = EXIT_INPUT
+
+    def __init__(self, voice_id: str) -> None:
+        """Create the error for one occupied voice id."""
+        super().__init__(f"Voice '{voice_id}' already exists.")
+        self.voice_id = voice_id
 
 
 class VoiceNotFoundError(VoicesError):

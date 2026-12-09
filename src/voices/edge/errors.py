@@ -42,6 +42,18 @@ def edge_status_for_error(error: VoicesError) -> int:
     return status.HTTP_500_INTERNAL_SERVER_ERROR
 
 
+# The studio's checkboxes that allow replacing a saved voice: one per creation form, one for a prompt pack.
+OVERWRITE_EXISTING_VOICE = "Overwrite existing voice"
+OVERWRITE_MATCHES = "Overwrite matches"
+
+
+def studio_error_message(error: VoicesError, *, overwrite_control: str = OVERWRITE_EXISTING_VOICE) -> str:
+    """Return the error's message plus the studio's own way out, where it has one."""
+    if isinstance(error, VoiceAlreadyExistsError):
+        return f'{error} Tick "{overwrite_control}" to replace it.'
+    return str(error)
+
+
 def edge_payload_for_error(error: VoicesError) -> EdgeErrorPayload:
     """Project one domain error into the browser payload."""
-    return EdgeErrorPayload(error_code=type(error).__name__, detail=str(error))
+    return EdgeErrorPayload(error_code=type(error).__name__, detail=studio_error_message(error))

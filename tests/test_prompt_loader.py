@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from voices.domain.errors import InvalidPromptFileError
@@ -107,3 +109,70 @@ def test_jsonl_blank_lines_skipped(tmp_path):
     prompt_file.write_text('\n{"id":"v1","instruct":"x"}\n\n', encoding="utf-8")
     prompts = load_prompts(prompt_file, default_text="Hello.", default_language="English")
     assert len(prompts) == 1
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"id": "v1", "instruct": "Warm \ud800 narrator", "text": "Hello."},
+        {"id": "v1", "instruct": "x", "text": "One \udc80 two"},
+        {"id": "v1", "instruct": "x", "name": "Half \ud83d"},
+        {"id": "v1", "instruct": "x", "\udcff": "an unknown key"},
+        {"id": "v1", "instruct": "x", "extra": [[{"deep": "\ude00"}]]},
+    ],
+    ids=["instruct", "text", "name", "key", "nested"],
+)
+def test_a_row_holding_an_unpaired_surrogate_is_refused_whole(tmp_path, row):
+    """A JSON escape such as \\ud800 parses but is not Unicode text; the message does not echo it."""
+    prompt_file = tmp_path / "prompts.jsonl"
+    prompt_file.write_text('{"id":"ok","instruct":"x"}\n' + json.dumps(row) + "\n", encoding="utf-8")
+    with pytest.raises(InvalidPromptFileError, match="^Line 2 holds an unpaired UTF-16 surrogate") as caught:
+        load_prompts(prompt_file, default_text="Hello.", default_language="English")
+    str(caught.value).encode("utf-8")
+
+
+def test_a_number_python_declines_to_read_is_named_truthfully(tmp_path):
+    prompt_file = tmp_path / "prompts.jsonl"
+    prompt_file.write_text('{"id":"v1","instruct":"x","name":' + "9" * 5000 + "}\n", encoding="utf-8")
+    with pytest.raises(InvalidPromptFileError, match=r"^Line 1 is valid JSON that Python declines to read: Exceeds"):
+        load_prompts(prompt_file, default_text="Hello.", default_language="English")
+
+
+def test_a_deeply_nested_id_without_a_name_is_an_invalid_entry(tmp_path):
+    """The default name is derived from a string id only, so a nested id reaches validation instead of str()."""
+    prompt_file = tmp_path / "prompts.jsonl"
+    prompt_file.write_text('{"id":' + "[" * 100_000 + "]" * 100_000 + ',"instruct":"x"}\n', encoding="utf-8")
+    with pytest.raises(InvalidPromptFileError, match="^Line 1: invalid prompt entry"):
+        load_prompts(prompt_file, default_text="Hello.", default_language="English")
+
+
+def test_unreadable_and_non_utf8_packs_are_named_without_their_path(tmp_path):
+    """In the studio the path is a temporary copy the person never chose."""
+    latin1 = tmp_path / "prompts.txt"
+    latin1.write_bytes("Café owner\n".encode("latin-1"))
+    missing = tmp_path / "missing.jsonl"
+
+    with pytest.raises(InvalidPromptFileError) as not_utf8:
+        load_prompts(latin1, default_text="Hello.", default_language="English")
+    with pytest.raises(InvalidPromptFileError) as unreadable:
+        load_prompts(missing, default_text="Hello.", default_language="English")
+
+    assert str(not_utf8.value) == "The prompt pack is not UTF-8 text (byte 0xe9: invalid continuation byte)."
+    assert str(unreadable.value) == "Unable to read the prompt pack: No such file or directory."
+
+
+def test_a_pack_that_repeats_an_id_is_refused_with_both_lines(tmp_path):
+    """One id is one saved voice: a dry run could not otherwise say which row a real run would keep."""
+    rows = [{"id": " v1 ", "instruct": "x"}, {"id": "v2", "instruct": "y"}, {"id": "v1", "instruct": "z"}]
+    jsonl = tmp_path / "prompts.jsonl"
+    jsonl.write_text("".join(f"{json.dumps(row)}\n\n" for row in rows), encoding="utf-8")
+    txt = tmp_path / "prompts.txt"
+    txt.write_text("# heading\nSame description.\nAnother one.\nSame description.\n", encoding="utf-8")
+
+    with pytest.raises(InvalidPromptFileError) as repeated_id:
+        load_prompts(jsonl, default_text="Hello.", default_language="English")
+    with pytest.raises(InvalidPromptFileError) as repeated_line:
+        load_prompts(txt, default_text="Hello.", default_language="English")
+
+    assert str(repeated_id.value).startswith("Line 5 repeats the id 'v1' of line 1: ")
+    assert str(repeated_line.value).startswith("Line 4 repeats the description on line 2: ")

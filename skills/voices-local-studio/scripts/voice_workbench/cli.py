@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .audit_packs import audit_jsonl, audit_txt
 from .audit_rows import audit_description
-from .contracts import AuditItem, WorkbenchError
+from .contracts import AuditItem, WorkbenchError, is_unicode_text
 from .report import json_report, summarize, text_report
 
 
@@ -41,6 +41,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.instruct is not None and args.default_text is not None:
         parser.error("--default-text applies to a pack, not to --instruct")
+    if args.default_text is not None and not args.default_text.strip():
+        parser.error("--default-text is blank; design-batch refuses a blank --text, so leave it out or write the line")
+    if args.default_text is not None and not is_unicode_text(args.default_text):
+        parser.error("--default-text is not Unicode text (its bytes were not UTF-8); design-batch refuses such --text")
     try:
         items, input_kind = _audit(args.pack, args.instruct, args.default_text, args.strict_imitation)
     except WorkbenchError as exc:

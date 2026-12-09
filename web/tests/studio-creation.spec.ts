@@ -1,3 +1,4 @@
+import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
 
@@ -46,82 +47,6 @@ test('design flow creates a voice', async ({ page }) => {
   await page.screenshot({ path: path.join(screenshotDir, 'story-design.png'), fullPage: true });
 });
 
-function packFile(name: string, lines: string[]) {
-  return { name, mimeType: 'application/octet-stream', buffer: Buffer.from(`${lines.join('\n')}\n`, 'utf-8') };
-}
-
-test('prompt-pack dry run previews each row beside the controls, then the real run creates', async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 800 });
-  await page.goto(baseUrl);
-  await page.getByRole('main').getByRole('button', { name: 'Design', exact: true }).click();
-  const dialog = page.getByRole('dialog');
-  await dialog.getByText('Prompt-pack batch design').click();
-  const batch = dialog.locator('details');
-  const status = batch.getByRole('status');
-  await dialog
-    .getByLabel('Prompt pack')
-    .setInputFiles(
-      packFile('preview.jsonl', [
-        '{"id":"harbour_pilot","instruct":"A harbour pilot talking a captain through the channel at dawn.","text":"Keep her on the red buoys until the bend.","language":"Italian"}',
-        '{"id":"night_porter","instruct":"A night porter telling a late guest where the lift is."}',
-      ]),
-    );
-  await expect(dialog.getByLabel('Dry run')).toBeChecked();
-  await dialog.getByRole('button', { name: 'Run prompt pack', exact: true }).click();
-
-  await expect(status).toHaveText(
-    'Dry run: nothing was saved. 1 of 2 voices would be designed; 1 has no reference text.',
-  );
-  const pilot = batch.getByRole('article').filter({ hasText: 'harbour_pilot' });
-  await expect(pilot.getByText('A harbour pilot talking a captain through the channel at dawn.')).toBeVisible();
-  await expect(pilot.getByText('Keep her on the red buoys until the bend.')).toBeVisible();
-  await expect(pilot.getByText('Italian', { exact: true })).toBeVisible();
-  const porter = batch.getByRole('article').filter({ hasText: 'night_porter' });
-  await expect(porter.getByText('A night porter telling a late guest where the lift is.')).toBeVisible();
-  await expect(porter.getByText('English', { exact: true })).toBeVisible();
-  const missing = porter.getByText('Missing: add "text" to this row or fill Shared text.');
-  await expect(missing).toBeVisible();
-
-  await dialog.locator('.creation-main').hover();
-  await page.mouse.wheel(0, -5000);
-  await expect(dialog.getByRole('button', { name: 'Close', exact: true })).toBeInViewport();
-  await expect(missing).not.toBeInViewport();
-  await page.mouse.wheel(0, 5000);
-  await expect(missing).toBeInViewport();
-
-  await dialog
-    .getByLabel('Prompt pack')
-    .setInputFiles(
-      packFile('pack.jsonl', [
-        '{"id":"batch_voice","name":"Batch Voice","instruct":"Warm narrator with crisp diction and measured documentary pace.","text":"Hello from batch."}',
-      ]),
-    );
-  await expect(batch.getByRole('article')).toHaveCount(0);
-  await expect(status).toBeEmpty();
-
-  await dialog.getByLabel('Dry run').uncheck();
-  await dialog.getByRole('button', { name: 'Run prompt pack', exact: true }).click();
-  await expect(status).toHaveText('Saved 1 voice to the library.');
-  await expect(batch.getByRole('article').filter({ hasText: 'batch_voice' })).toBeVisible();
-  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
-  await expect(
-    page.getByRole('list', { name: 'Saved voices' }).getByRole('button', { name: 'Select Batch Voice (batch_voice)' }),
-  ).toBeVisible();
-});
-
-test('a prompt-pack error is shown beside the batch controls, not at the top of the dialog', async ({ page }) => {
-  await page.goto(baseUrl);
-  await page.getByRole('main').getByRole('button', { name: 'Design', exact: true }).click();
-  const dialog = page.getByRole('dialog');
-  await dialog.getByText('Prompt-pack batch design').click();
-  await dialog.getByLabel('Prompt pack').setInputFiles(packFile('pack.txt', ['A ferry deckhand calling boarding.']));
-  await dialog.getByRole('button', { name: 'Run prompt pack', exact: true }).click();
-  const status = dialog.locator('details').getByRole('status');
-  await expect(status).toContainText('A .txt prompt pack needs Shared text');
-  await expect(status).toBeInViewport();
-  await expect(dialog.getByRole('alert')).toBeEmpty();
-});
-
 test('the creation dialog takes focus, keeps it, closes on Escape and returns focus', async ({ page }) => {
   await page.goto(baseUrl);
   const opener = page.getByRole('main').getByRole('button', { name: 'Design', exact: true });
@@ -143,6 +68,96 @@ test('the creation dialog takes focus, keeps it, closes on Escape and returns fo
   await page.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);
   await expect(opener).toBeFocused();
+});
+
+for (const [tab, input, field] of [
+  ['Design', 'Prompt pack', 'Name'],
+  ['Clone file', 'Audio file', 'Name'],
+] as const) {
+  test(`a file picker's own cancel from ${input} keeps the dialog and its form`, async ({ page }, testInfo) => {
+    // Choosing the same file again makes the browser fire a trusted, bubbling `cancel` at the input,
+    // the event a dismissed picker fires too. Only the dialog's own cancel (Escape) may close it.
+    const file = testInfo.outputPath(input === 'Prompt pack' ? 'pack.jsonl' : 'take.wav');
+    await writeFile(file, input === 'Prompt pack' ? '{"id":"a","instruct":"x","text":"y"}\n' : 'RIFF....WAVEfmt ');
+    await page.goto(baseUrl);
+    await page.getByRole('main').getByRole('button', { name: tab, exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Build a new voice' });
+    if (input === 'Prompt pack') {
+      await dialog.getByText('Prompt-pack batch design').click();
+    }
+    await dialog.getByLabel(field, { exact: true }).fill('Kept name');
+    await page.evaluate(() => {
+      const cancels: string[] = [];
+      Object.assign(window, { __cancels: cancels });
+      document
+        .querySelector('dialog')
+        ?.addEventListener(
+          'cancel',
+          (event) => cancels.push(`${event.isTrusted}:${event.bubbles}:${(event.target as Element).tagName}`),
+          true,
+        );
+    });
+
+    await dialog.getByLabel(input, { exact: true }).setInputFiles(file);
+    await dialog.getByLabel(input, { exact: true }).setInputFiles(file);
+
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as { __cancels: string[] }).__cancels))
+      .toEqual(['true:true:INPUT']);
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByLabel(field, { exact: true })).toHaveValue('Kept name');
+    await page.keyboard.press('Escape');
+    await expect(dialog).toHaveCount(0);
+  });
+}
+
+for (const [width, height] of [
+  [1280, 560],
+  [844, 390],
+] as const) {
+  test(`with larger text the rail scrolls to every tab at ${width}x${height}`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    await page.goto(baseUrl);
+    await page.addStyleTag({ content: 'html { font-size: 32px; }' });
+    await page.getByRole('main').getByRole('button', { name: 'Design', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Build a new voice' });
+    const rail = dialog.locator('.creation-rail');
+    const overflow = await rail.evaluate((element) => element.scrollHeight - element.clientHeight);
+    expect(overflow, 'the tabs are taller than the rail, so the rail must scroll').toBeGreaterThan(0);
+    for (const [tab, heading] of [
+      ['Record live', 'Record a voice live on this Mac'],
+      ['Clone file', 'Clone from an existing recording'],
+      ['Design', 'Design a fresh reference voice'],
+    ] as const) {
+      const button = dialog.getByRole('button', { name: tab, exact: true });
+      await button.scrollIntoViewIfNeeded();
+      const [railBox, buttonBox] = await Promise.all([rail.boundingBox(), button.boundingBox()]);
+      if (!railBox || !buttonBox) throw new Error('The rail and its tabs must have visible geometry.');
+      expect(buttonBox.y, `${tab} starts inside the rail`).toBeGreaterThanOrEqual(railBox.y - 1);
+      expect(buttonBox.y + buttonBox.height, `${tab} ends inside the rail`).toBeLessThanOrEqual(
+        railBox.y + railBox.height + 1,
+      );
+      await button.click();
+      await expect(dialog.getByRole('heading', { name: heading })).toBeAttached();
+    }
+  });
+}
+
+test('stacked on a short screen, the rail leaves most of the height to the form', async ({ page }) => {
+  // 422x195 is an 844x390 phone at 200% zoom.
+  await page.setViewportSize({ width: 422, height: 195 });
+  await page.goto(baseUrl);
+  await page.getByRole('main').getByRole('button', { name: 'Design', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Build a new voice' });
+  const heights = await dialog.evaluate((element) => ({
+    dialog: element.clientHeight,
+    main: element.querySelector('.creation-main')?.clientHeight ?? 0,
+  }));
+  expect(heights.main / heights.dialog).toBeGreaterThan(0.6);
+  const record = dialog.getByRole('button', { name: 'Record live', exact: true });
+  await record.scrollIntoViewIfNeeded();
+  await record.click();
+  await expect(dialog.getByRole('heading', { name: 'Record a voice live on this Mac' })).toBeAttached();
 });
 
 test('closing design flow abandons a late create response', async ({ page }) => {

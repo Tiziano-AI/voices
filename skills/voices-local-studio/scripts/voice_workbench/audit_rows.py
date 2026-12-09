@@ -3,7 +3,15 @@
 from __future__ import annotations
 
 from .audit_imitation import imitation_diagnostic
-from .contracts import ROW_FIELDS, SUPPORTED_LANGUAGES, VOICE_ID_PATTERN, AuditItem, Diagnostic
+from .contracts import (
+    ROW_FIELDS,
+    SUPPORTED_LANGUAGES,
+    VOICE_ID_PATTERN,
+    AuditItem,
+    Diagnostic,
+    holds_unpaired_surrogate,
+    is_unicode_text,
+)
 
 
 def usable_line(value: object) -> str | None:
@@ -29,12 +37,21 @@ def audit_description(label: str, instruct: str, strict_imitation: bool) -> Audi
     """Audit one description on its own, as design --instruct takes it."""
     if not instruct.strip():
         return AuditItem(label, (Diagnostic("error", "missing_field", "The description is blank."),))
+    if not is_unicode_text(instruct):
+        message = "The description is not Unicode text (its bytes were not UTF-8): design refuses it."
+        return AuditItem(label, (Diagnostic("error", "invalid_text", message),))
     imitation = imitation_diagnostic(instruct, strict_imitation)
     return AuditItem(label, () if imitation is None else (imitation,))
 
 
 def audit_row(label: str, row: dict[str, object], default_text: str | None, strict_imitation: bool) -> AuditItem:
     """Audit one JSONL row: whether design-batch will run it, and whether it names someone to imitate."""
+    if holds_unpaired_surrogate(row):
+        message = (
+            "The row holds an unpaired UTF-16 surrogate, a JSON escape such as \\ud800 without its pair, "
+            "so it is not Unicode text: design-batch refuses the whole row."
+        )
+        return AuditItem(label, (Diagnostic("error", "invalid_text", message),))
     diagnostics: list[Diagnostic] = []
     unknown = sorted(key for key in row if key not in ROW_FIELDS)
     if unknown:

@@ -1,14 +1,20 @@
 """Advisory check for a description that names someone to imitate.
 
-A word check cannot know who is a real person. It reads capitalized words after
-imitation or comparison wording, before a voice noun and in a possessive. It
-misses a lowercase name, a name with other wording ("reminiscent of", "narrated
-by", a name and then a verb), a single surname before "voice", a surname that
-is one of the product's ten language names ("Dawn French"), and descriptions in
-another language. It warns on capitalized words that are not people: places,
-nationalities other than those ten, acronyms, relations, days and genres.
-Representative misses and false alarms are pinned in the skill's
-tests/imitation_probes.json; a clean result does not show that no one is named.
+A word check cannot know who is a real person. Any imitate, impersonate or mimic
+word warns, whether or not a name follows ("mimics bird calls"). Otherwise it
+reads capitalized words in set places: after comparison wording (like, think,
+sound like, voice, style or manner of, as ... would, does or did), two before
+voice, tone, sound or style, one before -style, and a possessive before voice,
+tone, sound, style, cadence, delivery or accent. Outside a possessive, the
+product's ten language names never count as a name word. Any capitalized word
+in those places that is not a person therefore warns: roles, Title Case
+descriptions, places, nationalities, acronyms, holidays and the like. It misses
+a lowercase name, a name with other wording ("reminiscent of", "narrated by", a
+name and then a verb), a single surname before "voice", a name word that is one
+of the ten language names ("Dawn French", "French Stewart"), and descriptions
+in another language. Representative misses and false alarms are pinned in the
+skill's tests/imitation_probes.json; a clean result does not show that no one
+is named.
 """
 
 from __future__ import annotations

@@ -106,6 +106,7 @@ await runFixture('seeded', 'tests/studio-compare-recovery.spec.ts');
 await runFixture('seeded', 'tests/studio-retained-empty.spec.ts');
 await runFixture('many', 'tests/studio-board-large.spec.ts');
 await runFixture('seeded', 'tests/studio-creation.spec.ts');
+await runFixture('seeded', 'tests/studio-batch.spec.ts');
 await runFixture('seeded', 'tests/studio-record.spec.ts');
 await runFixture('seeded', 'tests/studio-record-recovery.spec.ts');
 await runFixture('slow-design', 'tests/studio-cancel.spec.ts');

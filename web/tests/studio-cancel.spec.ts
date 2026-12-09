@@ -37,3 +37,37 @@ for (const how of ['Close', 'Escape'] as const) {
     expect(payload.map((voice) => voice.id)).not.toContain(voiceId);
   });
 }
+
+test('closing during a real prompt-pack run leaves no late rows and no new voices', async ({ page }) => {
+  const ids = ['closed_batch_one', 'closed_batch_two'];
+  const pack = ids.map((id) =>
+    JSON.stringify({ id, instruct: 'A night porter at the desk.', text: 'Lift on the left.' }),
+  );
+  await page.goto(baseUrl);
+  const savedVoices = page.getByRole('list', { name: 'Saved voices' }).getByRole('button', { name: /^Select / });
+  await expect(savedVoices).not.toHaveCount(0);
+  const before = await savedVoices.count();
+  await page.getByRole('main').getByRole('button', { name: 'Design', exact: true }).click();
+  let dialog = page.getByRole('dialog');
+  await dialog.getByText('Prompt-pack batch design').click();
+  await dialog.getByLabel('Prompt pack').setInputFiles({
+    name: 'pack.jsonl',
+    mimeType: 'application/octet-stream',
+    buffer: Buffer.from(`${pack.join('\n')}\n`, 'utf-8'),
+  });
+  await dialog.getByLabel('Dry run').uncheck();
+  await dialog.getByRole('button', { name: 'Design and save voices', exact: true }).click();
+  await expect(dialog.getByRole('button', { name: 'Designing…', exact: true })).toBeVisible();
+  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await page.waitForTimeout(2600);
+
+  const voices = (await (await page.request.get(`${baseUrl}/api/voices`)).json()) as Array<{ id: string }>;
+  expect(voices.filter((voice) => ids.includes(voice.id))).toEqual([]);
+  await expect(savedVoices).toHaveCount(before);
+  await page.getByRole('main').getByRole('button', { name: 'Design', exact: true }).click();
+  dialog = page.getByRole('dialog');
+  await dialog.getByText('Prompt-pack batch design').click();
+  await expect(dialog.locator('details').getByRole('status')).toBeEmpty();
+  await expect(dialog.locator('details').getByRole('article')).toHaveCount(0);
+});

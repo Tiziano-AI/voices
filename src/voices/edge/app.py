@@ -30,7 +30,12 @@ from voices.edge.contracts import (
     RenderRequest,
     UiConfigResponse,
 )
-from voices.edge.errors import edge_payload_for_error, edge_status_for_error
+from voices.edge.errors import (
+    OVERWRITE_MATCHES,
+    edge_payload_for_error,
+    edge_status_for_error,
+    studio_error_message,
+)
 from voices.edge.local_admission import LOOPBACK_HOSTS, MUTATING_METHODS, local_request_error
 from voices.edge.service import (
     OperationCancellationRegistry,
@@ -293,7 +298,7 @@ def create_edge_app(
         loaded = await run_in_threadpool(load_batch_design, context, file, form)
         if loaded.form.dry_run:
             try:
-                return dry_run_batch_design(loaded).model_dump(mode="json")
+                return (await run_in_threadpool(dry_run_batch_design, context, loaded)).model_dump(mode="json")
             finally:
                 context.cancellations.forget(loaded.form.operation_token)
         successes: list[VoiceRecord] = []
@@ -309,7 +314,7 @@ def create_edge_app(
                 except OperationCancelledError:
                     raise
                 except VoicesError as exc:
-                    failures.append((prompt.id, str(exc)))
+                    failures.append((prompt.id, studio_error_message(exc, overwrite_control=OVERWRITE_MATCHES)))
             return batch_result_from_records(successes, failures).model_dump(mode="json")
         finally:
             context.cancellations.forget(loaded.form.operation_token)

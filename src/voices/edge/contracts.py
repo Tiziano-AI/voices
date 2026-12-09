@@ -10,6 +10,7 @@ from voices.domain.contracts import (
     SUPPORTED_LANGUAGE_LABELS,
     OutputRecord,
     VoiceRecord,
+    VoiceSaveOutcome,
     require_optional_supported_language,
     require_supported_language,
     require_voice_id,
@@ -293,8 +294,9 @@ class BatchDesignRow(BaseModel):
     """One row in the batch-design browser result.
 
     Dry-run rows carry the description in ``detail``, the reference line the row would design with in
-    ``reference_text`` (``None`` when neither the row nor the shared text supplies one) and the language it
-    would be designed in, which the real run uses too: the row's own, else the batch language.
+    ``reference_text`` (``None`` when neither the row nor the shared text supplies one), the language it
+    would be designed in, which the real run uses too: the row's own, else the batch language, and in
+    ``save`` what saving its id would do now, by the rule the real run applies before generating.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -305,6 +307,7 @@ class BatchDesignRow(BaseModel):
     detail: str
     reference_text: str | None = None
     language: str | None = None
+    save: VoiceSaveOutcome | None = None
 
 
 class BatchDesignResult(BaseModel):

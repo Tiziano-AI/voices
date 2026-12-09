@@ -16,7 +16,9 @@ and what came with it, keep the person's own words for their world, and ask
 once for whatever is missing and would change the voice, usually a few lines
 of the real text. If the person leaves a point open, say what you assumed in
 one line and go on. If there is no text yet, write a line of the kind the
-voice will say and tell the person it stands in for theirs.
+voice will say and tell the person it stands in for theirs. When they can
+send their own line, it is worth the wait: the voice keeps the line it was
+made from.
 
 ## The description
 
@@ -68,8 +70,13 @@ carries nothing private.
 Set the language to the listeners' language: `--language` for one voice, each
 row's `language` (or `design-batch --language`) for a pack. It defaults to
 English, is saved, and every render defaults to it. Before generating, read
-`voices --json design ... --dry-run`: it shows the exact description, line
-and language that will be sent.
+the dry run, which shows the exact description, line and language that will
+be sent:
+
+```bash
+voices --json design --id <id> --name "<name>" --language <language> \
+  --instruct "<description>" --text "<line>" --dry-run
+```
 
 ## First answers
 
@@ -135,7 +142,8 @@ When one misses:
 - Sounds like any narrator: the description says what the voice is, not who
   is speaking to whom, or the reference line is generic.
 - Performs instead of speaking: the reference line is a showpiece, or the
-  description leans on a role.
+  description gives the role's stock traits where this speaker and listener
+  should be.
 - Changes from line to line: the reference line is too short or unlike the
   rest of the text; use a fuller, more typical one.
 - Wrong weight (thin, breathy, boomy): name the one quality to change.
@@ -162,9 +170,11 @@ voices --json design-batch ./voices.jsonl --dry-run
 
 The audit needs only Python's standard library. It checks that `design-batch`
 can read each row, notes rows that share one reference line, and warns when a
-description seems to name someone to imitate. That check matches capitalised
-names after imitation wording and misses other phrasings, so describing an
-original voice stays your rule to keep. Add `--default-text "<line>"` when the
+description seems to name someone to imitate. That check reads words, not
+people: it warns on any "imitate" or "mimic" wording and on capitalised
+words where a name would stand ("like …", "in the style of …", "… voice"),
+so it misses some names and flags some words that are not names. Describing
+an original voice stays your rule to keep. Add `--default-text "<line>"` when the
 pack relies on a shared `--text`; `audit --instruct "<description>"` checks
 one description. The audit judges no style and cannot see the library: a
 clean result does not mean the voices fit, or that an id is free. Listen to

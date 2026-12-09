@@ -80,6 +80,11 @@ export function CreationStudio({
       className="studio-modal"
       aria-labelledby={titleId}
       onCancel={(event) => {
+        // Only the dialog's own cancel (Escape) closes it. A file input inside fires a bubbling `cancel`
+        // when its picker is dismissed or the same file is chosen again; that must not close the form.
+        if (event.target !== event.currentTarget) {
+          return;
+        }
         event.preventDefault();
         onClose();
       }}

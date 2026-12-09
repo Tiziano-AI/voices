@@ -16,7 +16,7 @@ from uuid import uuid4
 import numpy as np
 from pydantic import TypeAdapter, ValidationError
 
-from voices.domain.contracts import VoiceDraft, VoiceRecord, require_voice_id
+from voices.domain.contracts import VoiceDraft, VoiceRecord, VoiceSaveOutcome, require_voice_id
 from voices.domain.errors import (
     InvalidInputError,
     InvalidVoiceEntryError,
@@ -164,9 +164,7 @@ def _publish_staged_voice_directory(staging_directory: Path, voice_directory: Pa
             staging_directory.rename(voice_directory)
         except OSError as exc:
             if voice_directory.exists() or voice_directory.is_symlink():
-                raise VoiceAlreadyExistsError(
-                    f"Voice '{voice_directory.name}' already exists. Use --overwrite to replace."
-                ) from exc
+                raise VoiceAlreadyExistsError(voice_directory.name) from exc
             raise
         return
     backup_directory: Path | None = None
@@ -197,6 +195,22 @@ def voice_exists(library: Path, voice_id: str) -> bool:
     return voice_directory.is_dir()
 
 
+def voice_save_outcome(library: Path, voice_id: str, *, overwrite: bool) -> VoiceSaveOutcome:
+    """Say what saving this id would do now: create it, replace the saved voice, or be refused.
+
+    This is the one rule every save applies before any generation, and every dry run reports.
+    """
+    if not voice_exists(library, voice_id):
+        return "create"
+    return "replace" if overwrite else "refuse"
+
+
+def require_voice_save(library: Path, voice_id: str, *, overwrite: bool) -> None:
+    """Refuse a save of an existing voice unless overwrite is set."""
+    if voice_save_outcome(library, voice_id, overwrite=overwrite) == "refuse":
+        raise VoiceAlreadyExistsError(voice_id)
+
+
 def save_voice_record(
     library: Path,
     voice_draft: VoiceDraft,
@@ -205,11 +219,8 @@ def save_voice_record(
     overwrite: bool = False,
 ) -> VoiceRecord:
     """Persist one reference voice and return the finalized record."""
+    require_voice_save(library, voice_draft.id, overwrite=overwrite)
     voice_directory = _voice_directory(library, voice_draft.id)
-    if voice_directory.exists() and not voice_directory.is_dir():
-        raise InvalidInputError(f"Voice '{voice_draft.id}' path must be a directory.")
-    if voice_directory.exists() and not overwrite:
-        raise VoiceAlreadyExistsError(f"Voice '{voice_draft.id}' already exists. Use --overwrite to replace.")
     staging_directory = _staging_directory(voice_directory.parent, prefix=f".{voice_draft.id}-staging-")
     try:
         finalized_record = _write_voice_directory(staging_directory, voice_draft, audio_data, sample_rate)

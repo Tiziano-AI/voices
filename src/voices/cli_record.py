@@ -14,8 +14,8 @@ from voices.cli_support import console, default_display_name, resolve_optional_n
 from voices.config import get_library_path
 from voices.domain.contracts import require_supported_language, require_voice_id
 from voices.domain.create_contracts import get_guided_recording_script
-from voices.domain.errors import InvalidInputError, VoiceAlreadyExistsError
-from voices.store.library_store import voice_exists
+from voices.domain.errors import InvalidInputError
+from voices.store.library_store import require_voice_save
 from voices.util.slug import voice_id_from_name
 from voices.workflow.clone_voice import clone_reference_voice, suggest_voice_id
 
@@ -117,10 +117,7 @@ def record(
         resolved_name = resolve_optional_name(name)
         if id is not None:
             resolved_requested_id = require_voice_id(id)
-            if voice_exists(lib, resolved_requested_id) and not overwrite:
-                raise VoiceAlreadyExistsError(
-                    f"Voice '{resolved_requested_id}' already exists. Use --overwrite to replace."
-                )
+            require_voice_save(lib, resolved_requested_id, overwrite=overwrite)
         with tempfile.TemporaryDirectory(prefix="voices-record-") as temp_dir_name:
             audio_path = Path(temp_dir_name) / "recording.wav"
             approved_transcript = record_and_review(

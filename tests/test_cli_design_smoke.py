@@ -204,8 +204,9 @@ def test_design_json_dry_run_does_not_generate(mock_design_audio, tmp_path):
 
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
-    assert set(payload) == {"voice", "dry_run", "paths"}
+    assert set(payload) == {"voice", "dry_run", "save", "paths"}
     assert payload["dry_run"] is True
+    assert payload["save"] == "create"
     assert payload["voice"] == {
         "id": "v1",
         "name": "V1",
@@ -315,8 +316,8 @@ def test_design_batch_json_dry_run(tmp_path):
     payload = json.loads(result.output)
     assert payload["count"] == 2
     assert payload["items"] == [
-        {"id": "a", "name": "A", "language": "English", "instruct": "x", "text": "Own line."},
-        {"id": "b", "name": "B", "language": "English", "instruct": "y", "text": "Hello."},
+        {"id": "a", "name": "A", "language": "English", "instruct": "x", "text": "Own line.", "save": "create"},
+        {"id": "b", "name": "B", "language": "English", "instruct": "y", "text": "Hello.", "save": "create"},
     ]
     assert not lib.exists()
 
@@ -392,20 +393,31 @@ def test_design_batch_rejects_a_blank_shared_line_up_front(mock_design_audio, tm
 
 
 @patch("voices.workflow.design_voice.design_reference_audio", return_value=(MOCK_AUDIO, 24000))
-def test_design_batch_previews_and_designs_with_the_same_trimmed_shared_line(mock_design_audio, tmp_path):
+def test_design_batch_previews_and_designs_with_the_same_line_row_by_row(mock_design_audio, tmp_path):
+    """Each row's own text wins over the trimmed shared line, in both previews and in what generation receives."""
     prompts = tmp_path / "prompts.jsonl"
-    prompts.write_text('{"id":"absent","instruct":"x"}\n{"id":"null","instruct":"y","text":null}\n')
+    rows = [
+        {"id": "absent", "instruct": "x"},
+        {"id": "own", "instruct": "z", "text": " Own line. ", "language": "Italian"},
+    ]
+    rows.insert(1, {"id": "null", "instruct": "y", "text": None})
+    prompts.write_text("".join(f"{json.dumps(row)}\n" for row in rows))
     lib = tmp_path / "voices"
     arguments = ["design-batch", str(prompts), "--text", "  Doors close at nine.  ", "--library", str(lib)]
+    expected = ["Doors close at nine.", "Doors close at nine.", "Own line."]
 
     preview = runner.invoke(app, ["--json", *arguments, "--dry-run"])
     table = runner.invoke(app, [*arguments, "--dry-run"], env=TERMINAL_80)
     designed = runner.invoke(app, ["--json", *arguments])
 
-    assert [item["text"] for item in json.loads(preview.stdout)["items"]] == ["Doors close at nine."] * 2
-    assert [" ".join(row[2]) for row in table_rows(table.stdout)[1:]] == ["Doors close at nine."] * 2
+    items = json.loads(preview.stdout)["items"]
+    previewed = [(item["text"], item["language"]) for item in items]
+    assert [item["id"] for item in items] == ["absent", "null", "own"]
+    assert previewed == list(zip(expected, ["English", "English", "Italian"], strict=True))
+    assert [" ".join(row[2]) for row in table_rows(table.stdout)[1:]] == expected
     assert designed.exit_code == 0, designed.output
-    assert [call.kwargs["text"] for call in mock_design_audio.call_args_list] == ["Doors close at nine."] * 2
+    generated = [(call.kwargs["text"], call.kwargs["language"]) for call in mock_design_audio.call_args_list]
+    assert generated == previewed
 
 
 def test_design_batch_json_reports_a_pack_that_is_not_utf8(tmp_path):

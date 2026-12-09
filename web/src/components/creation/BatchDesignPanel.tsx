@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 
 import { batchDesignVoicePack } from '../../lib/api';
-import type { BatchDesignResult, BatchDesignRow, UiConfig } from '../../lib/types';
+import type { BatchDesignResult, BatchDesignRow, UiConfig, VoiceSaveOutcome } from '../../lib/types';
 import { cancelOperationToken } from './shared';
 
 interface BatchDesignPanelProps {
@@ -11,44 +11,68 @@ interface BatchDesignPanelProps {
 }
 
 const MISSING_REFERENCE_TEXT = 'Missing: add "text" to this row or fill Shared text.';
+const SAVE_NOTES: Record<VoiceSaveOutcome, string | null> = {
+  create: null,
+  replace: 'Replaces the saved voice with this id.',
+  refuse:
+    'Already in the library: a real run fails this row. Tick "Overwrite matches" to replace it, or change its id.',
+};
 
 function counted(count: number, singular: string, plural: string): string {
   return `${count} ${count === 1 ? singular : plural}`;
 }
 
+/** Says what a real run would do with the previewed rows: which it designs, which it replaces, which fail and why. */
+function previewSummary(rows: BatchDesignRow[]): string {
+  if (rows.length === 0) {
+    return 'Previewed the pack; nothing was saved. It has no voices.';
+  }
+  const missing = rows.filter((row) => !row.reference_text).length;
+  const existing = rows.filter((row) => row.reference_text && row.save === 'refuse').length;
+  const replacing = rows.filter((row) => row.reference_text && row.save === 'replace').length;
+  const designed = rows.length - missing - existing;
+  const reasons = [
+    missing > 0 ? `${missing} ${missing === 1 ? 'has' : 'have'} no reference text` : null,
+    existing > 0 ? `${existing} already ${existing === 1 ? 'exists' : 'exist'}` : null,
+  ]
+    .filter((reason) => reason !== null)
+    .join(' and ');
+  const previewed = `Previewed ${counted(rows.length, 'voice', 'voices')}; nothing was saved.`;
+  if (designed === 0) {
+    return `${previewed} None would be designed: ${reasons}.`;
+  }
+  const replaced = replacing > 0 ? `, ${replacing} of them replacing a saved voice` : '';
+  const outcome = `${previewed} ${designed} would be designed${replaced}.`;
+  return reasons ? `${outcome} ${missing + existing} would fail without stopping the others: ${reasons}.` : outcome;
+}
+
 /** States in one line what a finished run saved and what it did not. */
 function batchSummary(result: BatchDesignResult): string {
-  const total = result.rows.length;
   if (result.dry_run) {
-    if (total === 0) {
-      return 'Dry run: nothing was saved. The pack has no voices.';
-    }
-    const missing = result.rows.filter((row) => !row.reference_text).length;
-    if (missing === 0) {
-      return `Dry run: nothing was saved. ${counted(total, 'voice', 'voices')} would be designed.`;
-    }
-    const designed = `${total - missing} of ${counted(total, 'voice', 'voices')} would be designed`;
-    return `Dry run: nothing was saved. ${designed}; ${missing} ${missing === 1 ? 'has' : 'have'} no reference text.`;
+    return previewSummary(result.rows);
   }
+  const total = result.rows.length;
   if (total === 0) {
-    return 'Nothing was saved: the pack has no voices.';
+    return 'Designed nothing: the pack has no voices.';
   }
   const saved = result.rows.filter((row) => row.status === 'ok').length;
   const failed = total - saved;
   if (saved === 0) {
-    return `Nothing was saved: ${counted(failed, 'voice', 'voices')} failed.`;
+    return `Designed nothing: ${counted(failed, 'voice', 'voices')} failed and nothing was saved.`;
   }
-  const savedLine = `Saved ${counted(saved, 'voice', 'voices')} to the library.`;
+  const savedLine = `Designed and saved ${counted(saved, 'voice', 'voices')} to the library.`;
   return failed === 0 ? savedLine : `${savedLine} ${failed} failed and ${failed === 1 ? 'was' : 'were'} not saved.`;
 }
 
 function BatchResultRow({ row }: { row: BatchDesignRow }) {
+  const saveNote = row.status === 'dry_run' && row.save ? SAVE_NOTES[row.save] : null;
   return (
     <article className={`batch-row batch-${row.status}`}>
       <div className="batch-row-title">
         <strong>{row.voice_id}</strong>
         {row.name ? <span>{row.name}</span> : null}
       </div>
+      {saveNote ? <p className="batch-row-save">{saveNote}</p> : null}
       {row.status === 'dry_run' ? (
         <dl>
           <div className="batch-row-language">
@@ -73,6 +97,14 @@ function BatchResultRow({ row }: { row: BatchDesignRow }) {
       )}
     </article>
   );
+}
+
+/** Names what the button does now: a dry run only previews, a real run designs and saves. */
+function runLabel(dryRun: boolean, busy: boolean): string {
+  if (dryRun) {
+    return busy ? 'Previewing…' : 'Preview prompt pack';
+  }
+  return busy ? 'Designing…' : 'Design and save voices';
 }
 
 /**
@@ -202,13 +234,14 @@ export function BatchDesignPanel({ config, onBatchCreated, onError }: BatchDesig
             />
           </label>
           <p id={packHintId} className="field-hint">
-            A .jsonl file with one voice per line (<code>id</code>, <code>instruct</code>, <code>text</code>; optional{' '}
-            <code>name</code>, <code>language</code>), or a .txt file with one description per line plus Shared text.
+            A .jsonl file with one voice per line (<code>id</code>, <code>instruct</code>, <code>text</code>, which
+            Shared text can supply; optional <code>name</code>, <code>language</code>), or a .txt file with one
+            description per line plus Shared text.
           </p>
         </div>
         <div className="form-grid-two">
           <label>
-            <span>Language</span>
+            <span>Language for rows without their own</span>
             <select
               value={language}
               disabled={busy}
@@ -255,14 +288,17 @@ export function BatchDesignPanel({ config, onBatchCreated, onError }: BatchDesig
               type="checkbox"
               checked={overwrite}
               disabled={busy}
-              onChange={(event) => setOverwrite(event.target.checked)}
+              onChange={(event) => {
+                setOverwrite(event.target.checked);
+                clearOutcome();
+              }}
             />
             <span>Overwrite matches</span>
           </label>
         </div>
         <div className="batch-run" ref={runRef}>
           <button type="button" className="ghost-button" aria-disabled={busy} onClick={handleRun}>
-            {busy ? 'Running…' : 'Run prompt pack'}
+            {runLabel(dryRun, busy)}
           </button>
           <div role="status" className={summary || error ? 'batch-outcome' : 'sr-only'}>
             {summary ? <p>{summary}</p> : null}

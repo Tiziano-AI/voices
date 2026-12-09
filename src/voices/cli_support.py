@@ -10,7 +10,13 @@ from rich.panel import Panel
 from rich.table import Table
 
 from voices.domain.contracts import VoiceRecord, require_non_empty_text
-from voices.domain.errors import InvalidInputError, PlaybackError, VoiceNotFoundError, VoicesError
+from voices.domain.errors import (
+    InvalidInputError,
+    PlaybackError,
+    VoiceAlreadyExistsError,
+    VoiceNotFoundError,
+    VoicesError,
+)
 from voices.store.library_store import list_voice_records
 
 console = Console()
@@ -30,9 +36,16 @@ LanguageOption = Annotated[
 ]
 
 
+def cli_error_message(error: VoicesError) -> str:
+    """Return the error's message plus the CLI's own way out, where it has one."""
+    if isinstance(error, VoiceAlreadyExistsError):
+        return f"{error} Use --overwrite to replace."
+    return str(error)
+
+
 def exit_for_error(error: VoicesError) -> Never:
     """Render one domain error and terminate with its declared exit code."""
-    err_console.print(f"[bold red]Error:[/] {error}")
+    err_console.print(f"[bold red]Error:[/] {cli_error_message(error)}")
     raise SystemExit(error.exit_code) from error
 
 

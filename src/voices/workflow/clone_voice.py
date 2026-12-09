@@ -19,8 +19,8 @@ from voices.domain.contracts import (
     require_voice_id,
 )
 from voices.domain.create_contracts import CloneReviewRequest, TranscriptionDraft, TranscriptionSegment
-from voices.domain.errors import AudioConversionError, InvalidInputError, VoiceAlreadyExistsError
-from voices.store.library_store import save_voice_record, voice_exists
+from voices.domain.errors import AudioConversionError, InvalidInputError
+from voices.store.library_store import require_voice_save, save_voice_record, voice_exists
 from voices.util.slug import display_name_from_voice_id, voice_id_from_name
 from voices.util.timestamps import utc_now
 
@@ -79,8 +79,7 @@ def clone_reference_voice(
     voice_id = require_voice_id(voice_id)
     language = require_supported_language(language)
     transcript = require_non_empty_text("reference text", transcript)
-    if voice_exists(library, voice_id) and not overwrite:
-        raise VoiceAlreadyExistsError(f"Voice '{voice_id}' already exists. Use --overwrite to replace.")
+    require_voice_save(library, voice_id, overwrite=overwrite)
     voice_draft = VoiceDraft(
         id=voice_id,
         name=name or display_name_from_voice_id(voice_id),

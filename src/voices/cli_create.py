@@ -12,19 +12,31 @@ from rich.text import Text
 from voices.cli_json import collection_payload, context_from_typer, emit_json, model_object, run_cli_action
 from voices.cli_support import (
     LibraryOption,
+    cli_error_message,
     console,
     default_display_name,
     err_console,
     resolve_optional_name,
 )
 from voices.config import DEFAULT_LANGUAGE, get_library_path
-from voices.domain.contracts import require_non_empty_text, require_supported_language, require_voice_id
+from voices.domain.contracts import (
+    VoiceSaveOutcome,
+    require_non_empty_text,
+    require_supported_language,
+    require_voice_id,
+)
+from voices.store.library_store import voice_save_outcome
 from voices.util.prompt_loader import load_prompts
 from voices.workflow.design_voice import create_designed_voice, create_voice_batch
 
 create_app = typer.Typer()
 
 MISSING_REFERENCE_LINE = 'missing: give this row a "text" or pass --text'
+SAVE_NOTES: dict[VoiceSaveOutcome, Text] = {
+    "create": Text(),
+    "replace": Text("replaces the saved voice with this id", style="yellow"),
+    "refuse": Text("already exists: pass --overwrite to replace it, or use another id", style="red"),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +48,7 @@ class _PlannedVoice:
     language: str
     description: str
     reference_line: str | None
+    save: VoiceSaveOutcome
 
 
 def _dry_run_table(title: str, voices: list[_PlannedVoice]) -> Table:
@@ -45,7 +58,8 @@ def _dry_run_table(title: str, voices: list[_PlannedVoice]) -> Table:
     table.add_column("Description", max_width=50, overflow="fold")
     table.add_column("Reference line", max_width=50, overflow="fold")
     for voice in voices:
-        identity = Text("\n").join([Text(voice.id, style="bold"), Text(voice.name), Text(voice.language, style="dim")])
+        lines = [Text(voice.id, style="bold"), Text(voice.name), Text(voice.language, style="dim")]
+        identity = Text("\n").join([*lines, SAVE_NOTES[voice.save]] if voice.save != "create" else lines)
         if voice.reference_line is None:
             reference_line = Text(MISSING_REFERENCE_LINE, style="red")
         else:
@@ -86,6 +100,7 @@ def design(
                 language=resolved_language,
                 description=resolved_instruct,
                 reference_line=resolved_text,
+                save=voice_save_outcome(lib, resolved_id, overwrite=overwrite),
             )
             payload: dict[str, object] = {
                 "voice": {
@@ -97,6 +112,7 @@ def design(
                     "reference_text": planned.reference_line,
                 },
                 "dry_run": True,
+                "save": planned.save,
                 "paths": {
                     "voice": str(lib / resolved_id),
                     "reference_audio": str(lib / resolved_id / "reference.wav"),
@@ -106,7 +122,7 @@ def design(
             if context.json_output:
                 emit_json(payload)
                 return
-            console.print(_dry_run_table("Dry Run — voice to create", [planned]))
+            console.print(_dry_run_table("Dry Run — nothing generated or saved", [planned]))
             return
         record = create_designed_voice(
             voice_id=resolved_id,
@@ -165,6 +181,7 @@ def design_batch(
                     language=prompt.language or resolved_language,
                     description=prompt.instruct,
                     reference_line=prompt.text or shared_text,
+                    save=voice_save_outcome(lib, prompt.id, overwrite=overwrite),
                 )
                 for prompt in prompts
             ]
@@ -176,12 +193,13 @@ def design_batch(
                         "language": voice.language,
                         "instruct": voice.description,
                         "text": voice.reference_line,
+                        "save": voice.save,
                     }
                     for voice in planned
                 ]
                 emit_json(collection_payload(items, len(items)))
                 return
-            console.print(_dry_run_table("Dry Run — voices to create", planned))
+            console.print(_dry_run_table("Dry Run — nothing generated or saved", planned))
             return
         with Progress(
             SpinnerColumn(),
@@ -214,9 +232,9 @@ def design_batch(
                 {
                     "status": "error",
                     "id": voice_id,
-                    "message": message,
+                    "message": cli_error_message(error),
                 }
-                for voice_id, message in failures
+                for voice_id, error in failures
             ]
             emit_json(collection_payload([*success_items, *failure_items], len(prompts)))
             if failures:
@@ -228,8 +246,8 @@ def design_batch(
         table.add_column("Status")
         for record in successes:
             table.add_row(record.id, record.name, "[green]OK[/]")
-        for voice_id, message in failures:
-            table.add_row(voice_id, "", f"[red]{message}[/]")
+        for voice_id, error in failures:
+            table.add_row(voice_id, "", f"[red]{cli_error_message(error)}[/]")
         console.print(table)
         if failures:
             raise SystemExit(4)

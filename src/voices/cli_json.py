@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import typer
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
-from voices.cli_support import exit_for_error
+from voices.cli_support import cli_error_message, exit_for_error
 from voices.compute import LOCAL_COMPUTE, ComputeSelection
 from voices.domain.errors import InvalidInputError, VoicesError
 
@@ -54,7 +54,7 @@ def error_payload(error: VoicesError) -> dict[str, object]:
     return {
         "error": {
             "code": error.code,
-            "message": str(error),
+            "message": cli_error_message(error),
             "exit_code": error.exit_code,
         }
     }

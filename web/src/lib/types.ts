@@ -125,6 +125,9 @@ export interface CloneReviewDraft {
   audio_url: string;
 }
 
+/** What saving a voice id would do: create it, replace the saved voice (overwrite) or be refused (it exists). */
+export type VoiceSaveOutcome = 'create' | 'replace' | 'refuse';
+
 export interface BatchDesignRow {
   voice_id: string;
   name: string;
@@ -132,6 +135,7 @@ export interface BatchDesignRow {
   detail: string;
   reference_text: string | null;
   language: string | null;
+  save: VoiceSaveOutcome | null;
 }
 
 export interface BatchDesignResult {

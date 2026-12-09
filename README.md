@@ -177,7 +177,7 @@ uv run voices design \
 - `--overwrite` replaces an existing saved voice at the same id
 - `--instruct` says who speaks, to whom and how; it is used once
 - `--text` is a typical line; its recording is saved and later lines continue from it
-- `--dry-run` validates and reports the voice that would be created without loading the model or writing the library
+- `--dry-run` loads no model and writes nothing; `save` is `create`, or `refuse` for a saved id (`replace` with `--overwrite`)
 
 ### `design-batch`
 
@@ -191,7 +191,7 @@ uv run voices design-batch examples/prompts/basic.jsonl
 - Supported prompt files: `.jsonl` and `.txt`
 - `.txt` prompt files require `--text` as the reference line every row shares
 - Comment lines starting with `#` are ignored in `.txt` prompt files
-- `--dry-run` previews the voices that would be created without generating them
+- `--dry-run` previews each voice and its `save` without generating
 - `--overwrite` replaces existing saved voices with matching ids
 
 ### `clone review` and `clone save`

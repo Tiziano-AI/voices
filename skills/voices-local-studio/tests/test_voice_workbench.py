@@ -233,7 +233,10 @@ def test_imitation_check_reads_long_runs_promptly(text: str) -> None:
 
 def test_the_guide_examples_are_clean_rows(tmp_path: Path) -> None:
     rows: list[dict[str, str]] = []
-    for flag, value in re.findall(r'^\s+--(instruct|text|language) "?(.*?)"?$', GUIDE.read_text("utf-8"), re.M):
+    # One flag per indented line, as the worked examples are written; a one-line command template is not a row.
+    example_flag = re.compile(r'^\s+--(instruct|text|language) (?:"([^"]*)"|(\w+))$', re.M)
+    for flag, quoted, bare in example_flag.findall(GUIDE.read_text("utf-8")):
+        value = quoted or bare
         if flag == "instruct":
             rows.append({"id": f"example_{len(rows) + 1}"})
         rows[-1][flag] = value

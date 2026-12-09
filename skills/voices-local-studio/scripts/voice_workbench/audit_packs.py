@@ -26,6 +26,12 @@ def audit_jsonl(path: Path, default_text: str | None, strict_imitation: bool) ->
         except RecursionError:
             rows.append(AuditItem(label, (Diagnostic("error", "invalid_row", "Not valid JSON: nested too deeply."),)))
             continue
+        except ValueError as exc:
+            # Such as an integer longer than Python 3.11 and later convert (4300 digits by default).
+            reason = str(exc).split(";", 1)[0]
+            message = f"Valid JSON that Python declines to read: {reason}; design-batch refuses it too."
+            rows.append(AuditItem(label, (Diagnostic("error", "invalid_row", message),)))
+            continue
         if not isinstance(payload, dict):
             rows.append(AuditItem(label, (Diagnostic("error", "invalid_row", "A row must be a JSON object."),)))
             continue
@@ -38,8 +44,7 @@ def audit_jsonl(path: Path, default_text: str | None, strict_imitation: bool) ->
         Diagnostic(
             "error",
             "duplicate_id",
-            f"{_join(labels)} use one id: design-batch fails the later rows, "
-            "or with --overwrite replaces the earlier voices.",
+            f"{_join(labels)} use one id: one id is one saved voice, so design-batch refuses the pack.",
         )
         for labels in _groups(ids)
     ]
@@ -72,8 +77,7 @@ def audit_txt(path: Path, default_text: str | None, strict_imitation: bool) -> l
         Diagnostic(
             "error",
             "duplicate_id",
-            f"{_join(labels)} repeat one description, so design-batch derives one id: it fails the later "
-            "lines, or with --overwrite replaces the earlier voice.",
+            f"{_join(labels)} repeat one description, so design-batch derives one id and refuses the pack.",
         )
         for labels in _groups(descriptions)
     )

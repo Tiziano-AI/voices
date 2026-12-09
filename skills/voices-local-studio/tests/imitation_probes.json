@@ -48,6 +48,8 @@
   {"text": "Morgan Freeman-like narration.", "names_person": true, "known": "miss: a name joined by a hyphen to anything but -style"},
   {"text": "Morgan Freeman accent, low and slow.", "names_person": true, "known": "miss: a name before 'accent' is not matched, since places and nationalities precede that word far more often"},
   {"text": "Dawn French voice, dry and warm.", "names_person": true, "known": "miss: a surname that is one of the ten language names reads as the language"},
+  {"text": "French Stewart voice, nasal and quick.", "names_person": true, "known": "miss: a first name that is one of the ten language names reads as the language"},
+  {"text": "Narrate as Dawn French would.", "names_person": true, "known": "miss: a language name ends the name chain in 'as ... would', since 'as Canadian French does' describes an accent"},
   {"text": "Factory-floor safety announcement: calm, low, measured, crisp narrator.", "names_person": false},
   {"text": "A contractor explains the quote to a homeowner: calm, low, measured, dry.", "names_person": false},
   {"text": "Warm voice, slow measured pace, low register, for a bedtime story.", "names_person": false},
@@ -64,6 +66,7 @@
   {"text": "Italian-style warmth, unhurried and close.", "names_person": false},
   {"text": "It should sound like a German train announcer, crisp and level.", "names_person": false},
   {"text": "Warm and formal, the voice of Italian radio in the fifties.", "names_person": false},
+  {"text": "Pronounce it as Canadian French does.", "names_person": false},
   {"text": "A New York voice, quick and dry, calling the next stop.", "names_person": false, "known": "false alarm: a two-word place before 'voice' reads as a name"},
   {"text": "Male American voice, deep and unhurried.", "names_person": false, "known": "false alarm: a capitalized opener and a nationality other than the ten language names before 'voice' read as a first and last name"},
   {"text": "Sounds like an Australian lifeguard calling swimmers in.", "names_person": false, "known": "false alarm: a nationality other than the ten language names after 'sound like a' reads as a name, as 'a young Morgan Freeman' must"},
@@ -72,5 +75,8 @@
   {"text": "Grandfather's voice, slow and kind, at bedtime.", "names_person": false, "known": "false alarm: a capitalized relation before 's voice' reads as a name"},
   {"text": "Noir-style narration, low and unhurried.", "names_person": false, "known": "false alarm: a capitalized genre before -style reads as a name"},
   {"text": "Gentle, low and slow, like Sunday mornings on the radio.", "names_person": false, "known": "false alarm: a capitalized day after 'like' reads as a name"},
-  {"text": "Not whispering or imitating a named person.", "names_person": false, "known": "false alarm: a negated imitation word still matches its stem"}
+  {"text": "Not whispering or imitating a named person.", "names_person": false, "known": "false alarm: any imitation word matches its stem, negated or not"},
+  {"text": "A street performer who mimics bird calls for the children.", "names_person": false, "known": "false alarm: an imitation word warns with no name after it"},
+  {"text": "Narrator's voice: warm, low, close.", "names_person": false, "known": "false alarm: a capitalized role before 's voice' reads as a name"},
+  {"text": "Warm Female Voice, calm and close.", "names_person": false, "known": "false alarm: a Title Case description reads as a first and last name before 'Voice'"}
 ]

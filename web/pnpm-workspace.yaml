@@ -1,7 +1,0 @@
-minimumReleaseAgeExclude:
-  - '@rolldown/binding-android-arm64@1.2.18'
-  - '@rolldown/binding-freebsd-x64@1.2.18'
-  - '@rolldown/binding-linux-s390x-gnu@1.2.18'
-  - '@rolldown/binding-linux-x64-musl@1.2.18'
-  - rolldown@1.2.18
-  - vite@8.3.7

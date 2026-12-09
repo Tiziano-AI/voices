@@ -10,18 +10,18 @@ authors = [
 ]
 requires-python = ">=3.14.10,<3.15"
 dependencies = [
-  "mlx-audio>=0.6.5",
-  "mlx>=0.32.4",
-  "transformers>=5.22.2",
-  "typer>=0.29.0",
+  "mlx-audio>=0.6.10",
+  "mlx>=0.32.5",
+  "transformers>=5.27.0",
+  "typer>=0.29.3",
   "rich>=15.0.0",
-  "numpy>=2.5.4",
-  "pydantic>=2.14.3",
-  "fastapi>=0.162.2",
+  "numpy>=2.5.5",
+  "pydantic>=2.14.4",
+  "fastapi>=0.166.0",
   "starlette>=1.10.0",
-  "httpx>=0.28.1",
-  "uvicorn>=0.54.0",
-  "python-multipart>=0.0.33",
+  "httpx>=0.29.0",
+  "uvicorn>=0.56.0",
+  "python-multipart>=0.0.34",
 ]
 
 [project.scripts]
@@ -69,6 +69,6 @@ reportUnknownVariableType = "error"
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
-    "ruff>=0.17.4",
-    "httpx2>=2.16.0",
+    "ruff>=0.17.6",
+    "httpx2>=2.18.1",
 ]

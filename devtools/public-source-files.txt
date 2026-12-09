@@ -196,7 +196,6 @@ web/index.html
 web/package.json
 web/playwright.config.ts
 web/pnpm-lock.yaml
-web/pnpm-workspace.yaml
 web/src/App.tsx
 web/src/components/AuditionBoard.tsx
 web/src/components/BlockingStates.tsx

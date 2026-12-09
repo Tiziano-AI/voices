@@ -13,19 +13,22 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+from fakes.engine import FAKE_RUNTIME, FakeEngine
 from mlx_audio.stt.models.base import STTOutput
 from mlx_audio.stt.models.qwen3_asr.qwen3_asr import Model
 from typer.testing import CliRunner
 
-from voices import config
+from voices import cli_json
 from voices.adapter import mlx_stt
+from voices.catalog import MAC, Catalogue
 from voices.cli import app
 from voices.domain.create_contracts import TranscriptionDraft
+from voices.domain.engine_contracts import EngineTranscript, ModelPin
 from voices.domain.errors import AudioConversionError, GenerationError, InvalidInputError
-from voices.runtime_identity import RuntimeIdentity
 from voices.workflow import transcribe_speech as workflow
 
 REVISION = "b" * 40
+ASR = MAC.pins["asr"]
 
 
 def _wav(path):
@@ -42,20 +45,17 @@ def inputs(tmp_path, monkeypatch):
     audio = _wav(tmp_path / "speech.wav")
     normalized = np.zeros(16000, dtype=np.float32)
     monkeypatch.setattr(workflow, "convert_to_reference_audio", lambda *a, **k: normalized)
-    runtime = RuntimeIdentity(
-        python="test", executable="test", platform="test", voices_version="test", source_sha256="a" * 64, packages={}
-    )
-    monkeypatch.setattr(workflow, "get_runtime_identity", lambda: runtime)
     transcriber = MagicMock(
         return_value=TranscriptionDraft(transcript="Hello world.", language="English", duration_seconds=1, segments=[])
     )
-    monkeypatch.setattr(workflow, "transcribe_audio", transcriber)
-    return audio, normalized, transcriber
+    engine = FakeEngine(recognize=lambda **arguments: EngineTranscript(transcriber(**arguments), FAKE_RUNTIME))
+    monkeypatch.setattr(cli_json, "home_engine", lambda: engine)
+    return audio, normalized, transcriber, engine
 
 
 @pytest.mark.parametrize("language", ["English", "Italian"])
 def test_json_transcription_has_audio_model_and_runtime_identity(inputs, language):
-    audio, normalized, transcriber = inputs
+    audio, normalized, transcriber, _engine = inputs
     before = audio.read_bytes()
     result = CliRunner().invoke(
         app,
@@ -66,9 +66,9 @@ def test_json_transcription_has_audio_model_and_runtime_identity(inputs, languag
     assert set(payload) == {"transcript", "language", "model_id", "model_revision", "runtime", "audio"}
     assert payload["transcript"] == "Hello world."
     assert payload["language"] == language
-    assert payload["model_id"] == config.STT_MODEL
+    assert payload["model_id"] == ASR.model_id
     assert payload["model_revision"] == REVISION
-    assert payload["runtime"]["source_sha256"] == "a" * 64
+    assert payload["runtime"] == FAKE_RUNTIME.model_dump(mode="json")
     assert payload["audio"] == {
         "path": str(audio.resolve()),
         "sha256": hashlib.sha256(before).hexdigest(),
@@ -81,32 +81,28 @@ def test_json_transcription_has_audio_model_and_runtime_identity(inputs, languag
     }
     assert result.stderr == ""
     assert audio.read_bytes() == before
-    assert transcriber.call_args.args[1] == language
-    assert transcriber.call_args.kwargs == {"model_revision": REVISION, "model_id": config.STT_MODEL}
+    arguments = transcriber.call_args.kwargs
+    assert (arguments["language"], arguments["revision"]) == (language, REVISION)
+    assert arguments["audio16k"] is normalized
 
 
-def test_model_selection_and_runtime_are_observed_before_inference(inputs, monkeypatch):
-    audio, _, transcriber = inputs
-    original_model = config.STT_MODEL
+def test_model_selection_is_read_before_inference(inputs):
+    audio, _, transcriber, engine = inputs
     expected = transcriber.return_value
 
-    def infer(*args, model_id, model_revision):
-        assert model_id == original_model
-        assert model_revision == REVISION
-        monkeypatch.setattr(config, "STT_MODEL", "other/model")
-        monkeypatch.setattr(config, "STT_MODEL_REVISION", "c" * 40)
-        monkeypatch.setattr(workflow, "get_runtime_identity", lambda: pytest.fail("runtime observed after inference"))
+    def infer(**arguments):
+        assert arguments["revision"] == REVISION
+        engine.catalogue = Catalogue(pins={"asr": ModelPin("other/model", "c" * 40)}, other_revisions=True)
         return expected
 
     transcriber.side_effect = infer
-    result = workflow.transcribe_speech(audio=audio, language="English", model_revision=REVISION.upper())
-    assert result.model_id == original_model
-    assert result.model_revision == REVISION
+    result = workflow.transcribe_speech(audio=audio, language="English", model_revision=REVISION.upper(), engine=engine)
+    assert (result.model_id, result.model_revision) == (ASR.model_id, REVISION)
 
 
 @pytest.mark.parametrize("kind", ["missing", "directory", "not_wav", "language", "revision"])
 def test_invalid_input_never_enters_inference(inputs, kind):
-    audio, _, transcriber = inputs
+    audio, _, transcriber, _engine = inputs
     language, revision = "English", REVISION
     if kind == "missing":
         audio.unlink()
@@ -129,15 +125,15 @@ def test_invalid_input_never_enters_inference(inputs, kind):
 
 @pytest.mark.parametrize("normalized", [np.array([]), np.array([float("nan")]), np.zeros((3, 2))])
 def test_invalid_normalized_audio_never_enters_inference(inputs, monkeypatch, normalized):
-    audio, _, transcriber = inputs
+    audio, _, transcriber, engine = inputs
     monkeypatch.setattr(workflow, "convert_to_reference_audio", lambda *a, **k: normalized)
     with pytest.raises(AudioConversionError):
-        workflow.transcribe_speech(audio=audio, language="English", model_revision=REVISION)
-    transcriber.assert_not_called()
+        workflow.transcribe_speech(audio=audio, language="English", model_revision=REVISION, engine=engine)
+    assert engine.calls == []
 
 
 def test_changed_source_never_enters_inference(inputs, monkeypatch):
-    audio, normalized, transcriber = inputs
+    audio, normalized, transcriber, engine = inputs
 
     def convert(*args, **kwargs):
         audio.write_bytes(audio.read_bytes() + b"changed")
@@ -145,12 +141,12 @@ def test_changed_source_never_enters_inference(inputs, monkeypatch):
 
     monkeypatch.setattr(workflow, "convert_to_reference_audio", convert)
     with pytest.raises(InvalidInputError, match="changed during normalization"):
-        workflow.transcribe_speech(audio=audio, language="English", model_revision=REVISION)
-    transcriber.assert_not_called()
+        workflow.transcribe_speech(audio=audio, language="English", model_revision=REVISION, engine=engine)
+    assert engine.calls == []
 
 
 def test_human_transcription_has_no_rich_markup_interpretation(inputs):
-    audio, _, transcriber = inputs
+    audio, _, transcriber, _engine = inputs
     transcriber.return_value = TranscriptionDraft(
         transcript="[red]Hello[/red]", language="English", duration_seconds=1, segments=[]
     )
@@ -166,7 +162,7 @@ def test_snapshot_selection_generation_and_cleanup_use_existing_lock(monkeypatch
 
     events = []
     locked = False
-    model_id = config.STT_MODEL
+    model_id = ASR.model_id
     runtime = MagicMock(spec=Model)
 
     @contextmanager
@@ -225,7 +221,7 @@ def test_invalid_upstream_results_are_product_errors(monkeypatch, output):
     runtime.generate.return_value = output
     monkeypatch.setattr(mlx_stt, "_get_runtime", lambda *args: runtime)
     with pytest.raises(GenerationError):
-        mlx_stt.transcribe_audio(np.zeros(16000), "English", model_revision=REVISION)
+        mlx_stt.transcribe_audio(np.zeros(16000), "English", model_id=ASR.model_id, model_revision=REVISION)
 
 
 CONSOLE_CODE = """

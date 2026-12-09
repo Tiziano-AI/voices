@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from pydantic import ValidationError
 
-from voices import config
+from voices.catalog import MAC
 from voices.domain.contracts import OutputDraft, OutputRecord
 from voices.domain.errors import InvalidInputError, InvalidOutputEntryError
 from voices.runtime_identity import RuntimeIdentity
@@ -22,8 +22,8 @@ def _draft() -> OutputDraft:
         voice_id="test_voice",
         created_at="2026-04-08T12:00:00Z",
         language="English",
-        base_model_id=config.BASE_MODEL,
-        base_model_revision=config.BASE_MODEL_REVISION,
+        base_model_id=MAC.pins["base"].model_id,
+        base_model_revision=MAC.pins["base"].revision,
         runtime=RuntimeIdentity(
             python="test-python",
             executable="/test/python",
@@ -45,7 +45,7 @@ def _record_payload(output_audio: str) -> dict[str, object]:
         "voice_id": "test_voice",
         "created_at": "2026-04-08T12:00:00Z",
         "language": "English",
-        "base_model_id": config.BASE_MODEL,
+        "base_model_id": MAC.pins["base"].model_id,
         "text": "Hello world.",
         "output_audio": output_audio,
         "reference_voice_id": "test_voice",

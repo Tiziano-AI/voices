@@ -4,9 +4,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from voices import config
 from voices.adapter import mlx_qwen, mlx_stt, model_snapshot
 from voices.adapter.mlx_runtime import serialized_mlx_runtime
+from voices.catalog import MAC
 from voices.domain.errors import GenerationError, InvalidInputError
 from voices.domain.revisions import require_model_revision
 
@@ -65,9 +65,9 @@ def test_runtime_cache_separates_model_and_revision(monkeypatch, adapter):
 
 def test_all_configured_models_use_complete_commit_revisions():
     for revision in (
-        config.BASE_MODEL_REVISION,
-        config.VOICE_DESIGN_MODEL_REVISION,
-        config.STT_MODEL_REVISION,
-        config.ALIGNER_MODEL_REVISION,
+        MAC.pins["base"].revision,
+        MAC.pins["design"].revision,
+        MAC.pins["asr"].revision,
+        MAC.pins["align"].revision,
     ):
         assert require_model_revision(revision) == revision

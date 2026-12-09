@@ -118,10 +118,11 @@ def record(
         if id is not None:
             resolved_requested_id = require_voice_id(id)
             require_voice_save(lib, resolved_requested_id, overwrite=overwrite)
+        engine = context.engine()
         with tempfile.TemporaryDirectory(prefix="voices-record-") as temp_dir_name:
             audio_path = Path(temp_dir_name) / "recording.wav"
             approved_transcript = record_and_review(
-                audio_path, resolved_mode, resolved_language, script, lib, compute=context.compute
+                audio_path, resolved_mode, resolved_language, script, lib, engine=engine, compute=context.compute
             )
             resolved_id, resolved_display_name = _resolve_record_identity(
                 lib,
@@ -137,6 +138,7 @@ def record(
                 language=resolved_language,
                 library=lib,
                 overwrite=overwrite,
+                engine=engine,
             )
         console.print(f"[green]Recorded voice:[/] {record_result.id} → {lib / record_result.id}")
 

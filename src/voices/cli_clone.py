@@ -127,6 +127,7 @@ def review_clone(
         resolved_transcript = require_non_empty_text("transcript", transcript) if transcript is not None else None
         fallback_name = resolved_name or default_display_name(audio.stem)
         prepared = prepare_clone_review(
+            engine=context.engine(),
             compute=context.compute,
             audio_path=audio,
             library=lib,
@@ -191,6 +192,7 @@ def save_clone(
             language=review_file.language,
             library=lib,
             overwrite=overwrite,
+            engine=context.engine(),
         )
         payload: dict[str, object] = {
             "voice": model_object(record),

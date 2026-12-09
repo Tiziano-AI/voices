@@ -59,10 +59,12 @@ src/voices/adapter/dgx_engine.py
 src/voices/adapter/dgx_worker.py
 src/voices/adapter/ffmpeg_audio.py
 src/voices/adapter/mlx_align.py
+src/voices/adapter/mlx_engine.py
 src/voices/adapter/mlx_qwen.py
 src/voices/adapter/mlx_runtime.py
 src/voices/adapter/mlx_stt.py
 src/voices/adapter/model_snapshot.py
+src/voices/catalog.py
 src/voices/cli.py
 src/voices/cli_align.py
 src/voices/cli_clone.py
@@ -86,6 +88,7 @@ src/voices/domain/alignment_contracts.py
 src/voices/domain/audio_contracts.py
 src/voices/domain/contracts.py
 src/voices/domain/create_contracts.py
+src/voices/domain/engine_contracts.py
 src/voices/domain/errors.py
 src/voices/domain/revisions.py
 src/voices/domain/speech_contracts.py
@@ -98,6 +101,7 @@ src/voices/edge/listener_gate.py
 src/voices/edge/local_admission.py
 src/voices/edge/service.py
 src/voices/edge/storage.py
+src/voices/engines.py
 src/voices/home.py
 src/voices/runtime_identity.py
 src/voices/store/__init__.py
@@ -116,6 +120,9 @@ src/voices/workflow/design_voice.py
 src/voices/workflow/synthesize_voice.py
 src/voices/workflow/transcribe_speech.py
 tests/__init__.py
+tests/conftest.py
+tests/fakes/__init__.py
+tests/fakes/engine.py
 tests/fixtures/LICENSE.Apache-2.0
 tests/fixtures/NOTICE.md
 tests/fixtures/qwen3_forced_aligner_53c8c0e_config.json
@@ -147,6 +154,7 @@ tests/test_edge_local_admission.py
 tests/test_edge_private_reads.py
 tests/test_edge_service.py
 tests/test_edge_speech_inputs.py
+tests/test_engine_seam.py
 tests/test_gate.py
 tests/test_free_recording.py
 tests/test_hashing.py

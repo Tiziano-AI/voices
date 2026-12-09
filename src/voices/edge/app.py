@@ -19,6 +19,7 @@ from starlette.types import ASGIApp
 from voices import config
 from voices.compute import LOCAL_COMPUTE, ComputeSelection
 from voices.domain.contracts import VoiceRecord
+from voices.domain.engine_contracts import Engine
 from voices.domain.errors import InvalidInputError, OperationCancelledError, VoicesError
 from voices.edge.contracts import (
     BatchDesignForm,
@@ -171,21 +172,25 @@ def create_edge_app(
     *,
     library: Path,
     out_dir: Path,
+    engine: Engine,
     web_dist: Path | None = None,
     compute: ComputeSelection = LOCAL_COMPUTE,
     public_origin: PublicOrigin | None = None,
     spool_parent: Path | None = None,
 ) -> FastAPI:
-    """Create the studio FastAPI app for one configured library root."""
+    """Create the studio FastAPI app for one configured library root and the engine its models run in."""
     app = StudioApp(_gate_policy(public_origin))
     app.state.spool = spool = StudioSpool.open(spool_parent)
     app.state.context = StudioContext(
         library=library,
         out_dir=out_dir,
         asset_store=StudioAssetStore(spool.root),
+        engine=engine,
         cancellations=OperationCancellationRegistry(),
         compute=compute,
     )
+    # The legacy SSH lane keeps its own pins; everything else is this home's engine.
+    checkpoints = compute if compute.backend == "dgx" else engine
 
     @app.exception_handler(VoicesError)
     async def handle_voices_error(_request: object, error: VoicesError) -> JSONResponse:
@@ -215,7 +220,7 @@ def create_edge_app(
 
     @app.get("/api/ui-config", response_model=UiConfigResponse)
     async def ui_config() -> UiConfigResponse:
-        model, revision = compute.model("base")
+        model, revision = checkpoints.model("base")
         return UiConfigResponse(base_model_id=model, base_model_revision=revision, compute_backend=compute.backend)
 
     @app.post("/api/operations/{operation_token}/cancel", status_code=status.HTTP_204_NO_CONTENT)
@@ -385,12 +390,17 @@ def _open_browser(url: str) -> None:
 
 
 def launch_edge_server(
-    *, library: Path, out_dir: Path, launch: LaunchOptions, compute: ComputeSelection = LOCAL_COMPUTE
+    *, library: Path, out_dir: Path, launch: LaunchOptions, engine: Engine, compute: ComputeSelection = LOCAL_COMPUTE
 ) -> None:
     """Launch the bundled browser studio on 127.0.0.1, never trusting forwarding headers."""
     web_dist = resolve_web_dist()
     app = create_edge_app(
-        library=library, out_dir=out_dir, web_dist=web_dist, compute=compute, public_origin=launch.public_origin
+        library=library,
+        out_dir=out_dir,
+        engine=engine,
+        web_dist=web_dist,
+        compute=compute,
+        public_origin=launch.public_origin,
     )
     if launch.open_browser:
         opener = threading.Timer(interval=0.8, function=_open_browser, args=[studio_url(launch.port)])

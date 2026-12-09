@@ -8,7 +8,6 @@ import numpy as np
 from voices import config
 from voices.adapter.dgx_compute import execute
 from voices.adapter.ffmpeg_audio import convert_to_reference_audio, normalize_upload_audio, normalized_upload_max_bytes
-from voices.adapter.mlx_stt import transcribe_audio
 from voices.compute import LOCAL_COMPUTE, ComputeSelection
 from voices.domain.contracts import (
     ClonedVoiceSource,
@@ -19,6 +18,7 @@ from voices.domain.contracts import (
     require_voice_id,
 )
 from voices.domain.create_contracts import CloneReviewRequest, TranscriptionDraft, TranscriptionSegment
+from voices.domain.engine_contracts import Engine
 from voices.domain.errors import AudioConversionError, InvalidInputError
 from voices.store.library_store import require_voice_save, save_voice_record, voice_exists
 from voices.util.slug import display_name_from_voice_id, voice_id_from_name
@@ -74,8 +74,9 @@ def clone_reference_voice(
     language: str,
     library: Path,
     overwrite: bool,
+    engine: Engine,
 ) -> VoiceRecord:
-    """Create and persist one cloned reference voice from imported or recorded audio."""
+    """Create and persist one cloned reference voice from imported or recorded audio, for this home's Base."""
     voice_id = require_voice_id(voice_id)
     language = require_supported_language(language)
     transcript = require_non_empty_text("reference text", transcript)
@@ -85,7 +86,7 @@ def clone_reference_voice(
         name=name or display_name_from_voice_id(voice_id),
         created_at=utc_now(),
         language=language,
-        base_model_id=config.BASE_MODEL,
+        base_model_id=engine.model("base").model_id,
         reference_text=transcript,
         source=ClonedVoiceSource(kind="clone"),
     )
@@ -103,9 +104,10 @@ def transcribe_clone_audio(
     *,
     audio_path: Path,
     language: str,
+    engine: Engine,
     compute: ComputeSelection = LOCAL_COMPUTE,
 ) -> TranscriptionDraft:
-    """Transcribe one clone reference candidate through the canonical STT path."""
+    """Transcribe one clone reference candidate with the pinned ASR checkpoint."""
     resolved_language = require_supported_language(language)
     normalized_audio = _require_decoded_audio(convert_to_reference_audio(audio_path, config.STT_SAMPLE_RATE))
     if compute.backend == "dgx":
@@ -118,7 +120,8 @@ def transcribe_clone_audio(
         )
         duration = float(normalized_audio.size) / config.STT_SAMPLE_RATE
         return _review_draft_from_transcript(result.payload["transcript"], resolved_language, duration)
-    return transcribe_audio(normalized_audio, resolved_language)
+    asr = engine.model("asr")
+    return engine.recognize(audio16k=normalized_audio, language=resolved_language, revision=asr.revision).draft
 
 
 def measure_clone_audio_duration(audio_path: Path) -> float:
@@ -143,6 +146,7 @@ def prepare_clone_review(
     audio_path: Path,
     library: Path,
     request: CloneReviewRequest,
+    engine: Engine,
     compute: ComputeSelection = LOCAL_COMPUTE,
 ) -> PreparedCloneReview:
     """Normalize one imported or recorded clip and project the canonical review payload."""
@@ -154,7 +158,7 @@ def prepare_clone_review(
             f"Recorded take must be at least {minimum_duration_seconds:.0f}s before transcript review."
         )
     if request.transcript is None:
-        draft = transcribe_clone_audio(audio_path=audio_path, language=request.language, compute=compute)
+        draft = transcribe_clone_audio(audio_path=audio_path, language=request.language, engine=engine, compute=compute)
     else:
         draft = _review_draft_from_transcript(request.transcript, request.language, duration_seconds)
     requested_name = request.requested_name or request.fallback_name
@@ -177,6 +181,7 @@ def prepare_upload_clone_review(
     workdir: Path,
     library: Path,
     request: CloneReviewRequest,
+    engine: Engine,
     compute: ComputeSelection = LOCAL_COMPUTE,
 ) -> PreparedCloneReview:
     """Review one untrusted upload: decode it in the bounded CPU child into ``workdir``, then read only that WAV.
@@ -191,4 +196,4 @@ def prepare_upload_clone_review(
         max_seconds=config.MAX_UPLOAD_AUDIO_SECONDS,
         timeout_seconds=config.UPLOAD_DECODE_TIMEOUT_SECONDS,
     )
-    return prepare_clone_review(audio_path=normalized, library=library, request=request, compute=compute)
+    return prepare_clone_review(audio_path=normalized, library=library, request=request, engine=engine, compute=compute)

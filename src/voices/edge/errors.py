@@ -5,6 +5,7 @@ from pydantic import BaseModel, ConfigDict
 
 from voices.domain.errors import (
     AudioConversionError,
+    EngineStoppedError,
     GenerationError,
     InputConflictError,
     InvalidInputError,
@@ -37,7 +38,9 @@ def edge_status_for_error(error: VoicesError) -> int:
         return status.HTTP_404_NOT_FOUND
     if isinstance(error, (InputConflictError, LibraryIntegrityError, InvalidVoiceEntryError)):
         return status.HTTP_409_CONFLICT
-    if isinstance(error, (MissingDependencyError, AudioConversionError, GenerationError, PreviewStorageError)):
+    if isinstance(
+        error, (MissingDependencyError, AudioConversionError, GenerationError, EngineStoppedError, PreviewStorageError)
+    ):
         return status.HTTP_503_SERVICE_UNAVAILABLE
     return status.HTTP_500_INTERNAL_SERVER_ERROR
 

@@ -1,7 +1,6 @@
 """Design dry runs say what the real run will do with an id that is already saved, and refusals stay clean."""
 
 import json
-from unittest.mock import patch
 
 import pytest
 from helpers import seed_voice
@@ -25,8 +24,7 @@ def _plain(output: str) -> str:
 
 
 @pytest.mark.parametrize(("overwrite", "save"), [([], "refuse"), (["--overwrite"], "replace")])
-@patch("voices.workflow.design_voice.design_reference_audio")
-def test_design_dry_run_reports_a_saved_id(mock_design_audio, tmp_path, overwrite, save):
+def test_design_dry_run_reports_a_saved_id(fake_engine, tmp_path, overwrite, save):
     lib = tmp_path / "voices"
     seed_voice(lib, "harbour_pilot")
     before = sorted(path.name for path in lib.rglob("*"))
@@ -39,11 +37,10 @@ def test_design_dry_run_reports_a_saved_id(mock_design_audio, tmp_path, overwrit
     assert json.loads(machine.stdout)["save"] == save
     assert (REFUSED if save == "refuse" else REPLACED) in _plain(human.stdout)
     assert sorted(path.name for path in lib.rglob("*")) == before
-    mock_design_audio.assert_not_called()
+    assert fake_engine.calls == []
 
 
-@patch("voices.workflow.design_voice.design_reference_audio")
-def test_design_batch_dry_run_marks_only_the_rows_whose_id_is_saved(mock_design_audio, tmp_path):
+def test_design_batch_dry_run_marks_only_the_rows_whose_id_is_saved(fake_engine, tmp_path):
     lib = tmp_path / "voices"
     seed_voice(lib, "night_porter")
     prompts = tmp_path / "prompts.jsonl"
@@ -65,11 +62,10 @@ def test_design_batch_dry_run_marks_only_the_rows_whose_id_is_saved(mock_design_
     assert plain.count(REFUSED) == 1
     assert plain.index("harbour_pilot") < plain.index("night_porter") < plain.index(REFUSED)
     assert not (lib / "harbour_pilot").exists()
-    mock_design_audio.assert_not_called()
+    assert fake_engine.calls == []
 
 
-@patch("voices.workflow.design_voice.design_reference_audio")
-def test_the_cli_adds_its_flag_to_an_existing_voice_error(mock_design_audio, tmp_path):
+def test_the_cli_adds_its_flag_to_an_existing_voice_error(fake_engine, tmp_path):
     """The error's own text names no surface; the CLI adds --overwrite in human, JSON and batch-row output."""
     lib = tmp_path / "voices"
     seed_voice(lib, "harbour_pilot")
@@ -87,7 +83,7 @@ def test_the_cli_adds_its_flag_to_an_existing_voice_error(mock_design_audio, tmp
     assert json.loads(machine.stdout)["error"] == {"code": "voice_already_exists", "message": message, "exit_code": 2}
     assert batch.exit_code == 4
     assert json.loads(batch.stdout)["items"] == [{"status": "error", "id": "harbour_pilot", "message": message}]
-    mock_design_audio.assert_not_called()
+    assert fake_engine.calls == []
 
 
 @pytest.mark.parametrize("dry_run", [[], ["--dry-run"]], ids=["real", "dry-run"])
@@ -100,8 +96,7 @@ def test_the_cli_adds_its_flag_to_an_existing_voice_error(mock_design_audio, tmp
     ],
     ids=["surrogate escape in instruct", "surrogate escape in text", "shared line not UTF-8"],
 )
-@patch("voices.workflow.design_voice.design_reference_audio")
-def test_text_that_is_not_unicode_is_one_clean_json_refusal(mock_design_audio, tmp_path, row, shared, dry_run):
+def test_text_that_is_not_unicode_is_one_clean_json_refusal(fake_engine, tmp_path, row, shared, dry_run):
     """A row or --text holding an unpaired surrogate would crash, or print bytes that are not UTF-8."""
     prompts = tmp_path / "prompts.jsonl"
     prompts.write_text(row + "\n", encoding="utf-8")
@@ -114,12 +109,11 @@ def test_text_that_is_not_unicode_is_one_clean_json_refusal(mock_design_audio, t
     assert error["code"] in {"invalid_prompt_file", "invalid_input"}
     assert "not Unicode text" in error["message"] or "must be valid Unicode text" in error["message"]
     assert not lib.exists()
-    mock_design_audio.assert_not_called()
+    assert fake_engine.calls == []
 
 
 @pytest.mark.parametrize("extra", [["--dry-run"], [], ["--overwrite"]])
-@patch("voices.workflow.design_voice.design_reference_audio")
-def test_design_batch_refuses_a_pack_that_repeats_an_id_before_any_row(mock_design_audio, tmp_path, extra):
+def test_design_batch_refuses_a_pack_that_repeats_an_id_before_any_row(fake_engine, tmp_path, extra):
     """The preview and the real run agree: neither can say which of two rows one id would keep."""
     pack = tmp_path / "pack.jsonl"
     rows = [{"id": "dup_one", "instruct": "x", "text": "One."}, {"id": "dup_one", "instruct": "y", "text": "Two."}]
@@ -131,4 +125,4 @@ def test_design_batch_refuses_a_pack_that_repeats_an_id_before_any_row(mock_desi
     assert result.exit_code == 2, result.output
     assert json.loads(result.stdout)["error"]["message"].startswith("Line 2 repeats the id 'dup_one' of line 1: ")
     assert not lib.exists()
-    mock_design_audio.assert_not_called()
+    assert fake_engine.calls == []

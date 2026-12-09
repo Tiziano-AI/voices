@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from fakes.engine import FakeEngine
 from fastapi.testclient import TestClient
 from helpers import MOCK_AUDIO, seed_voice
 
@@ -23,6 +24,7 @@ def client(tmp_path: Path) -> Iterator[TestClient]:
     (web_dist / "index.html").write_text("<!doctype html><title>Voices</title>", encoding="utf-8")
     seed_voice(tmp_path / "library", "deep_voice")
     app = create_edge_app(
+        engine=FakeEngine(),
         library=tmp_path / "library",
         out_dir=tmp_path / "outputs",
         web_dist=web_dist,

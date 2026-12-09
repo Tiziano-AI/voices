@@ -7,21 +7,24 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+from fakes.engine import FAKE_RUNTIME, FakeEngine
 from mlx_audio.stt.models.qwen3_forced_aligner import ForcedAlignItem, ForcedAlignResult, Model
 from typer.testing import CliRunner
 
-from voices import config
-from voices.adapter import mlx_align
+from voices import cli_json
+from voices.adapter import mlx_align, mlx_engine
 from voices.adapter.ffmpeg_audio import convert_to_reference_audio
+from voices.catalog import MAC, Catalogue
 from voices.cli import app
 from voices.compute import ComputeSelection
 from voices.domain.alignment_contracts import AlignmentWord
 from voices.domain.contracts import SUPPORTED_LANGUAGE_LABELS
-from voices.domain.errors import GenerationError
-from voices.runtime_identity import RuntimeIdentity
+from voices.domain.engine_contracts import EngineAlignment, ModelPin
+from voices.domain.errors import GenerationError, MissingDependencyError
 from voices.workflow import align_speech as workflow
 
 REVISION = "b" * 40
+ALIGNER = MAC.pins["align"]
 
 
 @pytest.fixture
@@ -32,28 +35,16 @@ def inputs(tmp_path, monkeypatch):
     text.write_text("  Hello world.\n")
     normalized = np.zeros(16000, dtype=np.float32)
     monkeypatch.setattr(workflow, "convert_to_reference_audio", lambda *a, **k: normalized)
-    monkeypatch.setattr(workflow, "find_spec", lambda name: object())
-    monkeypatch.setattr(
-        workflow,
-        "get_runtime_identity",
-        lambda: RuntimeIdentity(
-            python="test",
-            executable="test",
-            platform="test",
-            voices_version="test",
-            source_sha256="a" * 64,
-            packages={},
-        ),
-    )
     aligner = MagicMock(
         return_value=[AlignmentWord(text="Hello", start=0, end=0), AlignmentWord(text="world", start=0, end=1)]
     )
-    monkeypatch.setattr(workflow, "align_audio", aligner)
-    return audio, text, normalized, aligner
+    engine = FakeEngine(align=lambda **arguments: EngineAlignment(tuple(aligner(**arguments)), FAKE_RUNTIME))
+    monkeypatch.setattr(cli_json, "home_engine", lambda: engine)
+    return audio, text, normalized, aligner, engine
 
 
 def test_cli_alignment_json_preserves_exact_input_and_zero_width(inputs):
-    audio, text, normalized, aligner = inputs
+    audio, text, normalized, aligner, _engine = inputs
     before = (audio.read_bytes(), text.read_bytes())
     result = CliRunner().invoke(
         app,
@@ -73,7 +64,7 @@ def test_cli_alignment_json_preserves_exact_input_and_zero_width(inputs):
     assert result.exit_code == 0, result.output
     payload = json.loads(result.stdout)
     assert result.stderr == ""
-    assert payload["model_id"] == config.ALIGNER_MODEL
+    assert payload["model_id"] == ALIGNER.model_id
     assert payload["model_revision"] == REVISION
     assert payload["language"] == "English"
     assert payload["text"] == "  Hello world.\n"
@@ -86,34 +77,34 @@ def test_cli_alignment_json_preserves_exact_input_and_zero_width(inputs):
     assert payload["spoken_content_verified"] is False
     assert payload["timing_diagnostics"] is None
     assert payload["words"][0] == {"text": "Hello", "start": 0, "end": 0}
-    assert payload["runtime"]["source_sha256"] == "a" * 64
+    assert payload["runtime"] == FAKE_RUNTIME.model_dump(mode="json")
     assert (audio.read_bytes(), text.read_bytes()) == before
-    assert aligner.call_args.args[1:] == ("  Hello world.\n", "English", REVISION)
-    assert aligner.call_args.kwargs == {"model_id": config.ALIGNER_MODEL}
+    arguments = aligner.call_args.kwargs
+    assert (arguments["text"], arguments["language"], arguments["revision"]) == (
+        "  Hello world.\n",
+        "English",
+        REVISION,
+    )
+    assert arguments["audio16k"] is normalized
 
 
-def test_provenance_retains_model_selection_when_config_changes_during_generation(inputs, monkeypatch):
-    audio, text, _, aligner = inputs
-    original_model = config.ALIGNER_MODEL
-    original_revision = config.ALIGNER_MODEL_REVISION
+def test_provenance_retains_model_selection_when_the_catalogue_changes_during_generation(inputs):
+    audio, text, _, aligner, engine = inputs
     expected_words = aligner.return_value
 
-    def generate(*args, model_id):
-        assert model_id == original_model
-        assert args[3] == original_revision
-        monkeypatch.setattr(config, "ALIGNER_MODEL", "different/model")
-        monkeypatch.setattr(config, "ALIGNER_MODEL_REVISION", "d" * 40)
+    def generate(**arguments):
+        assert arguments["revision"] == ALIGNER.revision
+        engine.catalogue = Catalogue(pins={"align": ModelPin("different/model", "d" * 40)}, other_revisions=True)
         return expected_words
 
     aligner.side_effect = generate
-    result = workflow.align_speech(audio=audio, text_file=text, language="English")
-    assert result.model_id == original_model
-    assert result.model_revision == original_revision
+    result = workflow.align_speech(audio=audio, text_file=text, language="English", engine=engine)
+    assert (result.model_id, result.model_revision) == ALIGNER
 
 
 @pytest.mark.parametrize("kind", ["audio", "text", "empty", "utf8", "language", "revision"])
 def test_bad_inputs_fail_before_alignment(inputs, kind):
-    audio, text, _, aligner = inputs
+    audio, text, _, aligner, _engine = inputs
     language, revision = "English", REVISION
     if kind == "audio":
         audio.unlink()
@@ -149,16 +140,19 @@ def test_bad_inputs_fail_before_alignment(inputs, kind):
 
 @pytest.mark.parametrize("language", SUPPORTED_LANGUAGE_LABELS)
 def test_supported_labels_normalized_without_model_load(inputs, language):
-    audio, text, _, aligner = inputs
-    result = workflow.align_speech(audio=audio, text_file=text, language=f" {language.lower()} ")
+    audio, text, _, aligner, engine = inputs
+    result = workflow.align_speech(audio=audio, text_file=text, language=f" {language.lower()} ", engine=engine)
     assert result.language == language
-    assert aligner.call_args.args[3] == config.ALIGNER_MODEL_REVISION
+    assert aligner.call_args.kwargs["revision"] == ALIGNER.revision
 
 
 @pytest.mark.parametrize("language,package", [("Japanese", "nagisa"), ("Korean", "soynlp")])
-def test_optional_tokenizer_missing_before_alignment(inputs, monkeypatch, language, package):
-    audio, text, _, aligner = inputs
-    monkeypatch.setattr(workflow, "find_spec", lambda name: None)
+def test_mac_engine_refuses_a_missing_optional_tokenizer_before_alignment(inputs, monkeypatch, language, package):
+    audio, text, _, aligner, _engine = inputs
+    monkeypatch.setattr(cli_json, "home_engine", mlx_engine.MlxEngine)
+    monkeypatch.setattr(mlx_engine, "find_spec", lambda name: None)
+    monkeypatch.setattr(mlx_engine, "get_runtime_identity", MagicMock(side_effect=AssertionError("runtime observed")))
+    monkeypatch.setattr(mlx_engine, "align_audio", MagicMock(side_effect=AssertionError("aligner reached")))
     result = CliRunner().invoke(
         app, ["--json", "align", "--audio", str(audio), "--text-file", str(text), "--language", language]
     )
@@ -169,19 +163,17 @@ def test_optional_tokenizer_missing_before_alignment(inputs, monkeypatch, langua
 
 @pytest.mark.parametrize("language", ["Japanese", "Korean"])
 def test_dgx_alignment_does_not_require_unused_mac_tokenizer(inputs, monkeypatch, language):
-    audio, text, normalized, aligner = inputs
-    local_dependency = MagicMock(return_value=None)
-    monkeypatch.setattr(workflow, "find_spec", local_dependency)
+    audio, text, normalized, aligner, _engine = inputs
     remote = MagicMock(
         return_value=MagicMock(
-            payload={"words": [{"text": "Hello world.", "start": 0, "end": 1}]},
-            runtime=workflow.get_runtime_identity(),
+            payload={"words": [{"text": "Hello world.", "start": 0, "end": 1}]}, runtime=FAKE_RUNTIME
         )
     )
     monkeypatch.setattr(workflow, "execute", remote)
     selection = ComputeSelection("dgx", "dgx-b")
-    result = workflow.align_speech(audio=audio, text_file=text, language=language, compute=selection)
-    local_dependency.assert_not_called()
+    result = workflow.align_speech(
+        audio=audio, text_file=text, language=language, engine=FakeEngine.refusing("Mac engine"), compute=selection
+    )
     aligner.assert_not_called()
     assert remote.call_args.args == (selection, "align")
     assert remote.call_args.kwargs["audio"] == normalized.astype("<f4").tobytes()
@@ -199,20 +191,20 @@ def test_dgx_alignment_does_not_require_unused_mac_tokenizer(inputs, monkeypatch
     ],
 )
 def test_invalid_timeline_becomes_product_error(inputs, words):
-    audio, text, _, aligner = inputs
+    audio, text, _, aligner, engine = inputs
     aligner.return_value = words
     with pytest.raises(GenerationError, match="invalid timeline"):
-        workflow.align_speech(audio=audio, text_file=text, language="English")
+        workflow.align_speech(audio=audio, text_file=text, language="English", engine=engine)
 
 
 def test_one_millisecond_rounding_tolerance(inputs):
-    audio, text, _, aligner = inputs
+    audio, text, _, aligner, engine = inputs
     aligner.return_value = [AlignmentWord(text="Hello", start=0, end=1.001)]
-    assert workflow.align_speech(audio=audio, text_file=text, language="English").words[0].end == 1.001
+    assert workflow.align_speech(audio=audio, text_file=text, language="English", engine=engine).words[0].end == 1.001
 
 
 def test_source_change_during_normalization_rejected_before_model(inputs, monkeypatch):
-    audio, text, normalized, aligner = inputs
+    audio, text, normalized, aligner, _engine = inputs
 
     def changing_source(*args, **kwargs):
         audio.write_bytes(b"different source")
@@ -242,7 +234,7 @@ def test_invalid_upstream_words_rejected(monkeypatch, items):
     runtime.generate.return_value = ForcedAlignResult(items)
     monkeypatch.setattr(mlx_align, "_get_runtime", lambda *args: runtime)
     with pytest.raises(GenerationError):
-        mlx_align.align_audio(np.zeros(16000), "Hello", "English", REVISION, model_id=config.ALIGNER_MODEL)
+        mlx_align.align_audio(np.zeros(16000), "Hello", "English", REVISION, model_id=ALIGNER.model_id)
 
 
 def test_unexpected_upstream_type_rejected(monkeypatch):
@@ -250,7 +242,7 @@ def test_unexpected_upstream_type_rejected(monkeypatch):
     runtime.generate.return_value = object()
     monkeypatch.setattr(mlx_align, "_get_runtime", lambda *args: runtime)
     with pytest.raises(GenerationError, match="unexpected result"):
-        mlx_align.align_audio(np.zeros(16000), "Hello", "English", REVISION, model_id=config.ALIGNER_MODEL)
+        mlx_align.align_audio(np.zeros(16000), "Hello", "English", REVISION, model_id=ALIGNER.model_id)
 
 
 def test_malformed_upstream_item_rejected(monkeypatch):
@@ -258,33 +250,33 @@ def test_malformed_upstream_item_rejected(monkeypatch):
     runtime.generate.return_value = ForcedAlignResult([object()])
     monkeypatch.setattr(mlx_align, "_get_runtime", lambda *args: runtime)
     with pytest.raises(GenerationError, match="unexpected word item"):
-        mlx_align.align_audio(np.zeros(16000), "Hello", "English", REVISION, model_id=config.ALIGNER_MODEL)
+        mlx_align.align_audio(np.zeros(16000), "Hello", "English", REVISION, model_id=ALIGNER.model_id)
 
 
 @pytest.mark.parametrize(
     "error,expected",
-    [(RuntimeError("metal failed"), GenerationError), (ImportError("tokenizer"), workflow.MissingDependencyError)],
+    [(RuntimeError("metal failed"), GenerationError), (ImportError("tokenizer"), MissingDependencyError)],
 )
 def test_upstream_errors_normalized(monkeypatch, error, expected):
     runtime = MagicMock()
     runtime.generate.side_effect = error
     monkeypatch.setattr(mlx_align, "_get_runtime", lambda *args: runtime)
     with pytest.raises(expected):
-        mlx_align.align_audio(np.zeros(16000), "Hello", "English", REVISION, model_id=config.ALIGNER_MODEL)
+        mlx_align.align_audio(np.zeros(16000), "Hello", "English", REVISION, model_id=ALIGNER.model_id)
 
 
 @pytest.mark.parametrize("normalized", [np.array([]), np.array([float("inf")]), np.zeros((3, 2))])
 def test_invalid_normalized_audio_never_loads_aligner(inputs, monkeypatch, normalized):
-    audio, text, _, aligner = inputs
+    audio, text, _, aligner, engine = inputs
     monkeypatch.setattr(workflow, "convert_to_reference_audio", lambda *args, **kwargs: normalized)
     with pytest.raises(workflow.AudioConversionError):
-        workflow.align_speech(audio=audio, text_file=text, language="English")
-    aligner.assert_not_called()
+        workflow.align_speech(audio=audio, text_file=text, language="English", engine=engine)
+    assert engine.calls == []
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="FFmpeg not installed")
 def test_real_normalization_preserves_source_and_hashes_model_array(inputs, monkeypatch):
-    audio, text, _, aligner = inputs
+    audio, text, _, aligner, engine = inputs
     with wave.open(str(audio), "wb") as writer:
         writer.setnchannels(2)
         writer.setsampwidth(2)
@@ -292,8 +284,8 @@ def test_real_normalization_preserves_source_and_hashes_model_array(inputs, monk
         writer.writeframes(np.zeros((24000, 2), dtype="<i2").tobytes())
     original = audio.read_bytes()
     monkeypatch.setattr(workflow, "convert_to_reference_audio", convert_to_reference_audio)
-    result = workflow.align_speech(audio=audio, text_file=text, language="English")
-    actual = aligner.call_args.args[0]
+    result = workflow.align_speech(audio=audio, text_file=text, language="English", engine=engine)
+    actual = aligner.call_args.kwargs["audio16k"]
     assert actual.shape == (16000,)
     assert actual.dtype.str == "<f4"
     assert result.audio.normalized_sha256 == hashlib.sha256(actual.tobytes()).hexdigest()
@@ -321,7 +313,7 @@ def test_snapshot_load_generation_and_cache_clear_serialize(monkeypatch, tmp_pat
 
     def resolve(model_id, revision):
         assert locked
-        assert model_id == config.ALIGNER_MODEL
+        assert model_id == ALIGNER.model_id
         events.append(("resolve", revision))
         return snapshot
 
@@ -350,7 +342,7 @@ def test_snapshot_load_generation_and_cache_clear_serialize(monkeypatch, tmp_pat
     monkeypatch.setattr(mlx_align, "_runtime_cache", GuardedCache())
     for revision in [REVISION, REVISION, "c" * 40]:
         assert (
-            mlx_align.align_audio(np.zeros(16000), "Hello", "English", revision, model_id=config.ALIGNER_MODEL)[0].end
+            mlx_align.align_audio(np.zeros(16000), "Hello", "English", revision, model_id=ALIGNER.model_id)[0].end
             == 0.5
         )
     mlx_align.clear_runtime_cache()

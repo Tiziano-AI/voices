@@ -9,6 +9,7 @@ from unittest.mock import patch
 import httpx
 import pytest
 import uvicorn
+from fakes.engine import FakeEngine
 from fastapi.testclient import TestClient
 from starlette.types import Receive, Scope, Send
 
@@ -22,6 +23,7 @@ PUBLIC = "https://studio.example.com"
 def _app(tmp_path: Path, public: str | None = None):
     origin = None if public is None else parse_public_origin(public)
     return create_edge_app(
+        engine=FakeEngine(),
         library=tmp_path / "library",
         out_dir=tmp_path / "outputs",
         public_origin=origin,
@@ -298,7 +300,9 @@ def test_launcher_binds_the_literal_loopback_address_without_proxy_trust(tmp_pat
         patch("voices.edge.app.uvicorn.run") as run,
         patch("voices.edge.app.create_edge_app") as create,
     ):
-        launch_edge_server(library=tmp_path / "library", out_dir=tmp_path / "outputs", launch=launch)
+        launch_edge_server(
+            engine=FakeEngine(), library=tmp_path / "library", out_dir=tmp_path / "outputs", launch=launch
+        )
     assert run.call_args.kwargs["host"] == "127.0.0.1"
     assert run.call_args.kwargs["proxy_headers"] is False
     assert create.call_args.kwargs["public_origin"] == launch.public_origin

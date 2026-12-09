@@ -1,8 +1,6 @@
 import json
-from unittest.mock import patch
 
 import pytest
-from helpers import MOCK_AUDIO
 from rich.text import Text
 from typer.testing import CliRunner
 
@@ -49,8 +47,7 @@ def assert_fits_80_columns_without_cutting(output: str) -> None:
     assert "…" not in output
 
 
-@patch("voices.workflow.design_voice.design_reference_audio", return_value=(MOCK_AUDIO, 24000))
-def test_design_creates_voice(mock_design_audio, tmp_path):
+def test_design_creates_voice(fake_engine, tmp_path):
     lib = tmp_path / "voices"
     result = runner.invoke(
         app,
@@ -70,15 +67,12 @@ def test_design_creates_voice(mock_design_audio, tmp_path):
     assert (lib / "v1" / "reference.wav").exists()
     assert (lib / "v1" / "reference.txt").exists()
     assert (lib / "v1" / "voice.json").exists()
-    mock_design_audio.assert_called_once_with(
-        text="Hello world.",
-        instruct="Low narrator",
-        language="English",
-    )
+    assert fake_engine.arguments("design") == [
+        {"text": "Hello world.", "instruct": "Low narrator", "language": "English"}
+    ]
 
 
-@patch("voices.workflow.design_voice.design_reference_audio", return_value=(MOCK_AUDIO, 24000))
-def test_design_duplicate_exits_2(mock_design_audio, tmp_path):
+def test_design_duplicate_exits_2(fake_engine, tmp_path):
     lib = tmp_path / "voices"
     runner.invoke(
         app,
@@ -89,11 +83,10 @@ def test_design_duplicate_exits_2(mock_design_audio, tmp_path):
         ["design", "--id", "v1", "--instruct", "x", "--text", "y", "--library", str(lib)],
     )
     assert result.exit_code == 2
-    assert mock_design_audio.call_count == 1
+    assert len(fake_engine.arguments("design")) == 1
 
 
-@patch("voices.workflow.design_voice.design_reference_audio", return_value=(MOCK_AUDIO, 24000))
-def test_design_rejects_invalid_voice_id_before_generation(mock_design_audio, tmp_path):
+def test_design_rejects_invalid_voice_id_before_generation(fake_engine, tmp_path):
     lib = tmp_path / "voices"
     result = runner.invoke(
         app,
@@ -111,7 +104,7 @@ def test_design_rejects_invalid_voice_id_before_generation(mock_design_audio, tm
     )
     assert result.exit_code == 2
     assert "voice id must match" in result.output
-    mock_design_audio.assert_not_called()
+    assert fake_engine.calls == []
 
 
 def test_design_rejects_unsupported_language(tmp_path):
@@ -135,8 +128,7 @@ def test_design_rejects_unsupported_language(tmp_path):
     assert "language must be one of" in result.output
 
 
-@patch("voices.workflow.design_voice.design_reference_audio", return_value=(MOCK_AUDIO, 24000))
-def test_design_rejects_blank_prompt_before_generation(mock_design_audio, tmp_path):
+def test_design_rejects_blank_prompt_before_generation(fake_engine, tmp_path):
     lib = tmp_path / "voices"
     result = runner.invoke(
         app,
@@ -154,11 +146,10 @@ def test_design_rejects_blank_prompt_before_generation(mock_design_audio, tmp_pa
     )
 
     assert result.exit_code == 2
-    mock_design_audio.assert_not_called()
+    assert fake_engine.calls == []
 
 
-@patch("voices.workflow.design_voice.design_reference_audio", return_value=(MOCK_AUDIO, 24000))
-def test_design_rejects_blank_name_before_generation(mock_design_audio, tmp_path):
+def test_design_rejects_blank_name_before_generation(fake_engine, tmp_path):
     lib = tmp_path / "voices"
     result = runner.invoke(
         app,
@@ -179,11 +170,10 @@ def test_design_rejects_blank_name_before_generation(mock_design_audio, tmp_path
 
     assert result.exit_code == 2
     assert "voice name must not be empty" in result.output
-    mock_design_audio.assert_not_called()
+    assert fake_engine.calls == []
 
 
-@patch("voices.workflow.design_voice.design_reference_audio")
-def test_design_json_dry_run_does_not_generate(mock_design_audio, tmp_path):
+def test_design_json_dry_run_does_not_generate(fake_engine, tmp_path):
     lib = tmp_path / "voices"
     result = runner.invoke(
         app,
@@ -216,11 +206,10 @@ def test_design_json_dry_run_does_not_generate(mock_design_audio, tmp_path):
         "reference_text": "Hello world.",
     }
     assert not (lib / "v1").exists()
-    mock_design_audio.assert_not_called()
+    assert fake_engine.calls == []
 
 
-@patch("voices.workflow.design_voice.design_reference_audio")
-def test_design_dry_run_table_shows_reference_line_beside_description(mock_design_audio, tmp_path):
+def test_design_dry_run_table_shows_reference_line_beside_description(fake_engine, tmp_path):
     lib = tmp_path / "voices"
     result = runner.invoke(
         app,
@@ -248,11 +237,10 @@ def test_design_dry_run_table_shows_reference_line_beside_description(mock_desig
     assert " ".join(reference_line) == FLOOR_LINE
     assert_fits_80_columns_without_cutting(result.stdout)
     assert not lib.exists()
-    mock_design_audio.assert_not_called()
+    assert fake_engine.calls == []
 
 
-@patch("voices.workflow.design_voice.design_reference_audio", return_value=(MOCK_AUDIO, 24000))
-def test_design_batch_jsonl(mock_design_audio, tmp_path):
+def test_design_batch_jsonl(fake_engine, tmp_path):
     lib = tmp_path / "voices"
     prompts = tmp_path / "prompts.jsonl"
     prompts.write_text('{"id":"a","instruct":"x"}\n{"id":"b","instruct":"y"}\n', encoding="utf-8")
@@ -263,18 +251,21 @@ def test_design_batch_jsonl(mock_design_audio, tmp_path):
     assert result.exit_code == 0, result.output
     assert (lib / "a" / "voice.json").exists()
     assert (lib / "b" / "voice.json").exists()
-    assert mock_design_audio.call_count == 2
+    assert len(fake_engine.arguments("design")) == 2
 
 
-@patch("voices.workflow.design_voice.design_reference_audio")
-def test_design_batch_continues_on_error(mock_design_audio, tmp_path):
+def test_design_batch_continues_on_error(fake_engine, tmp_path):
     from voices.domain.errors import GenerationError
 
-    mock_design_audio.side_effect = [
-        (MOCK_AUDIO, 24000),
-        GenerationError("boom"),
-        (MOCK_AUDIO, 24000),
-    ]
+    outcomes = iter([None, GenerationError("boom"), None])
+
+    def design(**_arguments):
+        failure = next(outcomes)
+        if failure is not None:
+            raise failure
+        return fake_engine.audio()
+
+    fake_engine.handlers["design"] = design
     lib = tmp_path / "voices"
     prompts = tmp_path / "prompts.jsonl"
     prompts.write_text(
@@ -322,8 +313,7 @@ def test_design_batch_json_dry_run(tmp_path):
     assert not lib.exists()
 
 
-@patch("voices.workflow.design_voice.design_reference_audio")
-def test_design_batch_dry_run_table_shows_the_line_each_row_will_use(mock_design_audio, tmp_path):
+def test_design_batch_dry_run_table_shows_the_line_each_row_will_use(fake_engine, tmp_path):
     lib = tmp_path / "voices"
     prompts = tmp_path / "prompts.jsonl"
     rows = [
@@ -352,7 +342,7 @@ def test_design_batch_dry_run_table_shows_the_line_each_row_will_use(mock_design
     assert " ".join(night[2]) == SHARED_LINE
     assert_fits_80_columns_without_cutting(result.stdout)
     assert not lib.exists()
-    mock_design_audio.assert_not_called()
+    assert fake_engine.calls == []
 
 
 def test_design_batch_dry_run_table_marks_a_row_without_a_reference_line(tmp_path):
@@ -372,8 +362,7 @@ def test_design_batch_dry_run_table_marks_a_row_without_a_reference_line(tmp_pat
 
 @pytest.mark.parametrize("shared", ["", "   "])
 @pytest.mark.parametrize("mode", [[], ["--dry-run"], ["--json"], ["--json", "--dry-run"]], ids=str)
-@patch("voices.workflow.design_voice.design_reference_audio")
-def test_design_batch_rejects_a_blank_shared_line_up_front(mock_design_audio, tmp_path, mode, shared):
+def test_design_batch_rejects_a_blank_shared_line_up_front(fake_engine, tmp_path, mode, shared):
     prompts = tmp_path / "prompts.jsonl"
     prompts.write_text('{"id":"a","instruct":"x","text":"Own line."}\n{"id":"b","instruct":"y","text":null}\n')
     lib = tmp_path / "voices"
@@ -389,11 +378,10 @@ def test_design_batch_rejects_a_blank_shared_line_up_front(mock_design_audio, tm
     if json_mode:
         assert json.loads(result.stdout)["error"]["code"] == "invalid_input"
     assert not lib.exists()
-    mock_design_audio.assert_not_called()
+    assert fake_engine.calls == []
 
 
-@patch("voices.workflow.design_voice.design_reference_audio", return_value=(MOCK_AUDIO, 24000))
-def test_design_batch_previews_and_designs_with_the_same_line_row_by_row(mock_design_audio, tmp_path):
+def test_design_batch_previews_and_designs_with_the_same_line_row_by_row(fake_engine, tmp_path):
     """Each row's own text wins over the trimmed shared line, in both previews and in what generation receives."""
     prompts = tmp_path / "prompts.jsonl"
     rows = [
@@ -416,7 +404,7 @@ def test_design_batch_previews_and_designs_with_the_same_line_row_by_row(mock_de
     assert previewed == list(zip(expected, ["English", "English", "Italian"], strict=True))
     assert [" ".join(row[2]) for row in table_rows(table.stdout)[1:]] == expected
     assert designed.exit_code == 0, designed.output
-    generated = [(call.kwargs["text"], call.kwargs["language"]) for call in mock_design_audio.call_args_list]
+    generated = [(call["text"], call["language"]) for call in fake_engine.arguments("design")]
     assert generated == previewed
 
 

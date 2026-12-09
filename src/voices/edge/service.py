@@ -9,6 +9,7 @@ from voices.cli_support import default_display_name
 from voices.compute import LOCAL_COMPUTE, ComputeSelection
 from voices.domain.contracts import DesignPromptInput, OutputRecord, VoiceRecord
 from voices.domain.create_contracts import CloneReviewRequest
+from voices.domain.engine_contracts import Engine
 from voices.domain.errors import InvalidInputError, InvalidPromptFileError, VoicesError
 from voices.domain.speech_contracts import SpeechInput
 from voices.edge.contracts import (
@@ -87,6 +88,7 @@ class StudioContext:
     library: Path
     out_dir: Path
     asset_store: StudioAssetStore
+    engine: Engine
     cancellations: OperationCancellationRegistry = field(default_factory=OperationCancellationRegistry)
     compute: ComputeSelection = LOCAL_COMPUTE
 
@@ -145,6 +147,7 @@ def create_preview_clip(
         expected_reference=request.expected_reference,
         expected_model=request.expected_model,
         expected_language=expected_language,
+        engine=context.engine,
         compute=context.compute,
     )
     asset = context.asset_store.save_preview_audio(generated.audio, generated.sample_rate, generated.output_draft)
@@ -198,6 +201,7 @@ def render_artifact(context: StudioContext, request: RenderRequest) -> RenderArt
         out_dir=context.out_dir,
         expected_reference=request.expected_reference,
         expected_model=request.expected_model,
+        engine=context.engine,
         compute=context.compute,
     )
     return _artifact_from_path(wav_path)
@@ -230,6 +234,7 @@ def prepare_design_voice(context: StudioContext, request: DesignRequest) -> Prep
         language=request.language,
         library=context.library,
         overwrite=request.overwrite,
+        engine=context.engine,
         compute=context.compute,
     )
 
@@ -314,6 +319,7 @@ def prepare_batch_prompt_voice(
         language=_batch_language(loaded, prompt),
         library=context.library,
         overwrite=loaded.form.overwrite,
+        engine=context.engine,
         compute=context.compute,
     )
 
@@ -339,6 +345,7 @@ def prepare_clone_upload(context: StudioContext, upload: UploadFile, form: Clone
         return prepare_upload_clone_review(
             upload=source,
             workdir=attempt,
+            engine=context.engine,
             compute=context.compute,
             library=context.library,
             request=CloneReviewRequest(
@@ -382,6 +389,7 @@ def save_clone_from_review(context: StudioContext, request: CloneSaveRequest) ->
             language=review_session.language,
             library=context.library,
             overwrite=request.overwrite,
+            engine=context.engine,
         )
         claimed_review.retire()
     return detail_from_record(record)

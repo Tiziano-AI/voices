@@ -132,6 +132,7 @@ def design(
             language=resolved_language,
             library=lib,
             overwrite=overwrite,
+            engine=context.engine(),
             compute=context.compute,
         )
         if context.json_output:
@@ -213,6 +214,7 @@ def design_batch(
                 default_language=resolved_language,
                 library=lib,
                 overwrite=overwrite,
+                engine=context.engine(),
                 compute=context.compute,
             )
         if context.json_output:

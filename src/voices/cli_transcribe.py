@@ -32,7 +32,11 @@ def register_transcription_commands(root: typer.Typer) -> None:
 
         def run() -> None:
             result = transcribe_speech(
-                audio=audio, language=language, model_revision=model_revision, compute=context.compute
+                audio=audio,
+                language=language,
+                model_revision=model_revision,
+                engine=context.engine(),
+                compute=context.compute,
             )
             if context.json_output:
                 emit_json(model_object(result))

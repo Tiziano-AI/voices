@@ -75,21 +75,20 @@ def transcribe_audio(
     audio: np.ndarray,
     language: str,
     *,
-    model_revision: str | None = None,
-    model_id: str | None = None,
+    model_id: str,
+    model_revision: str,
 ) -> TranscriptionDraft:
-    """Transcribe normalized mono audio through the canonical STT model."""
+    """Transcribe normalized mono 16 kHz audio through one ASR checkpoint."""
     from mlx_audio.stt.models.base import STTOutput
 
-    revision = require_model_revision(model_revision if model_revision is not None else config.STT_MODEL_REVISION)
-    selected_model = model_id if model_id is not None else config.STT_MODEL
+    revision = require_model_revision(model_revision)
     try:
         with (
             serialized_mlx_runtime(),
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.redirect_stderr(io.StringIO()),
         ):
-            runtime = _get_runtime(selected_model, revision)
+            runtime = _get_runtime(model_id, revision)
             result = runtime.generate(audio, language=language, verbose=False)
     except MLX_RUNTIME_ERRORS as exc:
         raise GenerationError(f"Speech-to-text generation failed: {exc}") from exc

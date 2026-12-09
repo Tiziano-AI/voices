@@ -7,9 +7,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from helpers import MOCK_AUDIO
+from fakes.engine import FakeEngine
 from typer.testing import CliRunner
 
+from voices import cli_json
 from voices.cli import app
 
 WORKBENCH = Path(__file__).resolve().parents[1] / "skills/voices-local-studio/scripts/voice_prompt_workbench.py"
@@ -75,7 +76,7 @@ def _design_batch_voices(pack: Path, default_text: str | None) -> int | None:
     """
     shared = [] if default_text is None else ["--text", default_text]
     library = ["--library", str(pack.parent / "library")]
-    with patch("voices.workflow.design_voice.design_reference_audio", return_value=(MOCK_AUDIO, 24000)):
+    with patch.object(cli_json, "home_engine", FakeEngine):
         result = CliRunner().invoke(app, ["--json", "design-batch", str(pack), *shared, *library])
     assert result.exit_code in (0, 2, 4), result.output
     payload = json.loads(result.stdout_bytes.decode("utf-8"))

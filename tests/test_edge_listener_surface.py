@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from fakes.engine import FakeEngine
 from fastapi.testclient import TestClient
 from starlette.types import Message, Receive, Scope, Send
 from starlette.websockets import WebSocketDisconnect
@@ -23,7 +24,11 @@ def client(tmp_path: Path) -> Iterator[TestClient]:
     (web_dist / "index.html").write_text("<!doctype html><title>Voices</title>", encoding="utf-8")
     (web_dist / "assets" / "app.js").write_text("console.log('studio');", encoding="utf-8")
     app = create_edge_app(
-        library=tmp_path / "library", out_dir=tmp_path / "outputs", web_dist=web_dist, spool_parent=tmp_path / "spool"
+        engine=FakeEngine(),
+        library=tmp_path / "library",
+        out_dir=tmp_path / "outputs",
+        web_dist=web_dist,
+        spool_parent=tmp_path / "spool",
     )
     with TestClient(app, base_url="http://127.0.0.1:8765", raise_server_exceptions=False) as client:
         yield client

@@ -11,10 +11,12 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+from fakes.engine import FakeEngine, repinned
 from helpers import MOCK_AUDIO, make_design_draft, seed_voice
 
-from voices import config
-from voices.adapter import mlx_qwen, mlx_runtime
+from voices.adapter import mlx_engine, mlx_qwen, mlx_runtime
+from voices.adapter.mlx_engine import MlxEngine
+from voices.catalog import MAC
 from voices.domain.errors import InputConflictError, InvalidVoiceEntryError
 from voices.domain.speech_contracts import SpeechModelIdentity, SpeechReferenceIdentity
 from voices.store import library_store
@@ -79,12 +81,13 @@ def test_overwrite_before_all_descriptors_open_fails_without_synthesis(tmp_path,
             overwrite(library)
         return handle
 
-    synthesize = MagicMock(side_effect=AssertionError("must not synthesize an incomplete capture"))
+    engine = FakeEngine.refusing("must not synthesize an incomplete capture")
     monkeypatch.setattr(library_store, "_open_voice_asset", open_then_replace)
-    monkeypatch.setattr(synthesize_voice, "synthesize_reference_voice", synthesize)
     with pytest.raises(InvalidVoiceEntryError, match="changed during capture"):
-        synthesize_voice.prepare_speech(voice_id="test_voice", text="Hello.", language=None, library=library)
-    synthesize.assert_not_called()
+        synthesize_voice.prepare_speech(
+            voice_id="test_voice", text="Hello.", language=None, library=library, engine=engine
+        )
+    assert engine.calls == []
 
 
 @pytest.mark.parametrize("corruption", [None, "digest", "metadata", "transcript", "missing", "fifo", "symlink", "read"])
@@ -184,6 +187,7 @@ def test_capture_survives_lock_wait_overwrite_and_exports_original_bytes(tmp_pat
                 text="  Keep original.  ",
                 language=None,
                 library=library,
+                engine=MlxEngine(),
             )
             assert captured.wait(timeout=5)
             replacement = overwrite(library)
@@ -214,7 +218,7 @@ def test_preconditions_refuse_changed_inputs_before_runtime_observation(tmp_path
         reference_sha256=original.reference_sha256, reference_text_sha256=original.reference_text_sha256
     )
     expected_model = SpeechModelIdentity(
-        base_model_id=config.BASE_MODEL, base_model_revision=config.BASE_MODEL_REVISION
+        base_model_id=MAC.pins["base"].model_id, base_model_revision=MAC.pins["base"].revision
     )
     if change == "audio":
         overwrite(tmp_path, original.reference_text)
@@ -222,11 +226,10 @@ def test_preconditions_refuse_changed_inputs_before_runtime_observation(tmp_path
         library_store.save_voice_record(
             tmp_path, make_design_draft(reference_text="Different words."), MOCK_AUDIO, 24000, overwrite=True
         )
-    else:
-        monkeypatch.setattr(config, "BASE_MODEL_REVISION", "d" * 40)
+    engine = MlxEngine(repinned("base", revision="d" * 40) if change == "model" else MAC)
     observe = MagicMock(side_effect=AssertionError("no runtime admission on conflict"))
-    monkeypatch.setattr(synthesize_voice, "get_runtime_identity", observe)
-    monkeypatch.setattr(synthesize_voice, "synthesize_reference_voice", observe)
+    monkeypatch.setattr(mlx_engine, "get_runtime_identity", observe)
+    monkeypatch.setattr(mlx_engine, "synthesize_reference_voice", observe)
     kwargs = dict(
         voice_id="test_voice",
         text="Hello.",
@@ -234,6 +237,7 @@ def test_preconditions_refuse_changed_inputs_before_runtime_observation(tmp_path
         library=tmp_path,
         expected_reference=expected_reference,
         expected_model=expected_model,
+        engine=engine,
     )
     with pytest.raises(InputConflictError, match="Refresh"):
         if persist:

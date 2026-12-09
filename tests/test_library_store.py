@@ -8,7 +8,7 @@ import pytest
 from helpers import make_clone_draft, make_design_draft
 from pydantic import ValidationError
 
-from voices import config
+from voices.catalog import MAC
 from voices.domain.contracts import VoiceRecord
 from voices.domain.errors import (
     InvalidInputError,
@@ -323,10 +323,10 @@ def test_voice_record_schema_rejects_empty_design_prompt():
             name="Test Voice",
             created_at="2026-04-08T12:00:00Z",
             language="English",
-            base_model_id=config.BASE_MODEL,
+            base_model_id=MAC.pins["base"].model_id,
             reference_text="Hello world.",
             reference_sha256="a" * 64,
-            source={"kind": "design", "model_id": config.VOICE_DESIGN_MODEL, "instruct": " "},
+            source={"kind": "design", "model_id": MAC.pins["design"].model_id, "instruct": " "},
         )
 
 

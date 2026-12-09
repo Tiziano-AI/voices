@@ -5,14 +5,17 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from fakes.engine import repinned
 from helpers import MOCK_AUDIO, seed_voice
 from mlx_audio.tts import utils as tts_utils
 from mlx_audio.tts.models.qwen3_tts.qwen3_tts import Model as Qwen3TtsModel
 from pydantic import ValidationError
 from typer.testing import CliRunner
 
-from voices import config
-from voices.adapter import mlx_qwen, mlx_runtime, model_snapshot
+from voices import cli_json
+from voices.adapter import mlx_engine, mlx_qwen, mlx_runtime, model_snapshot
+from voices.adapter.mlx_engine import MlxEngine
+from voices.catalog import MAC
 from voices.cli import app
 from voices.domain.contracts import OutputDraft
 from voices.runtime_identity import RuntimeIdentity
@@ -67,12 +70,14 @@ def test_exact_loaded_revision_and_pre_generation_identity_survive_configuration
 ):
     library, out = tmp_path / "library", tmp_path / "out"
     seed_voice(library)
-    selected_model = config.BASE_MODEL
+    selected_model = MAC.pins["base"].model_id
     selected_revision = "c" * 40
     snapshot = tmp_path / "cache" / "snapshots" / selected_revision
     snapshot.mkdir(parents=True)
     monkeypatch.setattr(mlx_qwen, "_runtime_cache", {})
-    monkeypatch.setattr(synthesize_voice, "get_runtime_identity", lambda: identity)
+    monkeypatch.setattr(mlx_engine, "get_runtime_identity", lambda: identity)
+    engine = MlxEngine()
+    monkeypatch.setattr(cli_json, "home_engine", lambda: engine)
 
     def resolve(model_id, revision):
         assert mlx_runtime._runtime_lock.locked()
@@ -85,10 +90,9 @@ def test_exact_loaded_revision_and_pre_generation_identity_survive_configuration
 
     def generate(**_kwargs):
         # A post-inference read would now misattribute both model and source.
-        monkeypatch.setattr(config, "BASE_MODEL", "changed/model")
-        monkeypatch.setattr(config, "BASE_MODEL_REVISION", "d" * 40)
+        monkeypatch.setattr(engine, "_catalogue", repinned("base", model_id="changed/model", revision="d" * 40))
         monkeypatch.setattr(
-            synthesize_voice, "get_runtime_identity", lambda: identity.model_copy(update={"source_sha256": "e" * 64})
+            mlx_engine, "get_runtime_identity", lambda: identity.model_copy(update={"source_sha256": "e" * 64})
         )
         yield MagicMock(audio=MOCK_AUDIO)
 
@@ -126,18 +130,19 @@ def test_default_memory_projection_keeps_browser_shape_and_pins_revision(tmp_pat
     library = tmp_path / "library"
     seed_voice(library)
     synthesize = MagicMock(return_value=(MOCK_AUDIO, 24000))
-    monkeypatch.setattr(synthesize_voice, "synthesize_reference_voice", synthesize)
-    monkeypatch.setattr(synthesize_voice, "get_runtime_identity", lambda: identity)
+    monkeypatch.setattr(mlx_engine, "synthesize_reference_voice", synthesize)
+    monkeypatch.setattr(mlx_engine, "get_runtime_identity", lambda: identity)
     audio, sample_rate, voice = synthesize_voice.synthesize_to_memory(
         voice_id="test_voice",
         text="Browser preview.",
         language=None,
         library=library,
+        engine=MlxEngine(),
     )
     assert audio is MOCK_AUDIO
     assert sample_rate == 24000 and voice.id == "test_voice"
-    assert synthesize.call_args.kwargs["model_revision"] == config.BASE_MODEL_REVISION
-    assert synthesize.call_args.kwargs["model_id"] == config.BASE_MODEL
+    assert synthesize.call_args.kwargs["model_revision"] == MAC.pins["base"].revision
+    assert synthesize.call_args.kwargs["model_id"] == MAC.pins["base"].model_id
 
 
 def test_historical_sidecar_reads_without_fabricating_revision_or_runtime(tmp_path):
@@ -151,7 +156,7 @@ def test_historical_sidecar_reads_without_fabricating_revision_or_runtime(tmp_pa
         "voice_id": "test_voice",
         "created_at": "2026-04-08T12:00:00Z",
         "language": "English",
-        "base_model_id": config.BASE_MODEL,
+        "base_model_id": MAC.pins["base"].model_id,
         "text": "Old audio.",
         "output_audio": wav.name,
         "reference_voice_id": "test_voice",
@@ -173,7 +178,7 @@ def test_new_output_draft_requires_revision_and_runtime():
                 "voice_id": "test_voice",
                 "created_at": "2026-04-08T12:00:00Z",
                 "language": "English",
-                "base_model_id": config.BASE_MODEL,
+                "base_model_id": MAC.pins["base"].model_id,
                 "text": "New audio.",
                 "reference_voice_id": "test_voice",
                 "reference_sha256": "a" * 64,

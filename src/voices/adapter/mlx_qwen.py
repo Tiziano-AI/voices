@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from voices import config
 from voices.adapter.mlx_runtime import serialized_mlx_runtime
 from voices.adapter.model_snapshot import resolve_model_snapshot
 from voices.domain.errors import GenerationError
@@ -84,11 +83,15 @@ def design_reference_audio(
     text: str,
     instruct: str,
     language: str,
+    *,
+    model_id: str,
+    model_revision: str,
 ) -> tuple[np.ndarray, int]:
-    """Generate a new reference clip through the VoiceDesign model."""
+    """Generate a new reference clip through one VoiceDesign checkpoint."""
+    revision = require_model_revision(model_revision)
     try:
         with serialized_mlx_runtime():
-            runtime = _get_runtime(config.VOICE_DESIGN_MODEL, config.VOICE_DESIGN_MODEL_REVISION)
+            runtime = _get_runtime(model_id, revision)
             audio = _collect_audio(
                 runtime.generate_voice_design(
                     text=text,
@@ -109,18 +112,17 @@ def synthesize_reference_voice(
     reference_audio: bytes,
     reference_text: str,
     *,
-    model_id: str | None = None,
-    model_revision: str | None = None,
+    model_id: str,
+    model_revision: str,
 ) -> tuple[np.ndarray, int]:
-    """Generate speech from text using a saved reference voice."""
-    selected_model = config.BASE_MODEL if model_id is None else model_id
-    revision = require_model_revision(config.BASE_MODEL_REVISION if model_revision is None else model_revision)
+    """Generate speech from text using a saved reference voice and one Base checkpoint."""
+    revision = require_model_revision(model_revision)
     import mlx.core as mx
     from mlx_audio.audio_io import read as read_audio
 
     try:
         with serialized_mlx_runtime():
-            runtime = _get_runtime(selected_model, revision)
+            runtime = _get_runtime(model_id, revision)
             samples, _ = read_audio(
                 io.BytesIO(reference_audio), dtype="float32", sample_rate=int(runtime.sample_rate), nchannels=1
             )

@@ -8,8 +8,12 @@ import pytest
 from helpers import MOCK_AUDIO
 
 from voices.adapter import mlx_qwen, mlx_runtime
+from voices.catalog import MAC
 from voices.domain.errors import GenerationError
 from voices.store.library_store import write_wav
+
+DESIGN = {"model_id": MAC.pins["design"].model_id, "model_revision": MAC.pins["design"].revision}
+BASE = {"model_id": MAC.pins["base"].model_id, "model_revision": MAC.pins["base"].revision}
 
 
 @pytest.fixture
@@ -23,12 +27,14 @@ def test_design_reference_audio_calls_voice_design(monkeypatch):
     runtime = MagicMock()
     runtime.sample_rate = 22050
     runtime.generate_voice_design.return_value = [MagicMock(audio=MOCK_AUDIO)]
-    monkeypatch.setattr(mlx_qwen, "_get_runtime", lambda cache_key, model_id: runtime)
+    loaded = []
+    monkeypatch.setattr(mlx_qwen, "_get_runtime", lambda *checkpoint: loaded.append(checkpoint) or runtime)
 
     audio, sample_rate = mlx_qwen.design_reference_audio(
         text="Hello world.",
         instruct="Low narrator",
         language="English",
+        **DESIGN,
     )
 
     assert sample_rate == 22050
@@ -39,19 +45,22 @@ def test_design_reference_audio_calls_voice_design(monkeypatch):
         language="English",
         verbose=False,
     )
+    assert loaded == [MAC.pins["design"]]
 
 
 def test_synthesize_reference_voice_uses_lang_code(monkeypatch, reference_audio):
     runtime = MagicMock()
     runtime.sample_rate = 24000
     runtime.generate.return_value = [MagicMock(audio=MOCK_AUDIO)]
-    monkeypatch.setattr(mlx_qwen, "_get_runtime", lambda cache_key, model_id: runtime)
+    loaded = []
+    monkeypatch.setattr(mlx_qwen, "_get_runtime", lambda *checkpoint: loaded.append(checkpoint) or runtime)
 
     mlx_qwen.synthesize_reference_voice(
         text="Hello world.",
         language="Italian",
         reference_audio=reference_audio,
         reference_text="Ciao mondo.",
+        **BASE,
     )
 
     runtime.generate.assert_called_once_with(
@@ -63,6 +72,7 @@ def test_synthesize_reference_voice_uses_lang_code(monkeypatch, reference_audio)
     )
     np.testing.assert_array_equal(np.array(runtime.generate.call_args.kwargs["ref_audio"]), MOCK_AUDIO)
     runtime._icl_cache.clear.assert_called_once_with()
+    assert loaded == [MAC.pins["base"]]
 
 
 def test_synthesize_reference_voice_serializes_runtime_generate(monkeypatch, reference_audio):
@@ -95,6 +105,7 @@ def test_synthesize_reference_voice_serializes_runtime_generate(monkeypatch, ref
             language="English",
             reference_audio=reference_audio,
             reference_text="Reference.",
+            **BASE,
         )
         assert entered_generate.wait(timeout=1)
         second = pool.submit(
@@ -103,6 +114,7 @@ def test_synthesize_reference_voice_serializes_runtime_generate(monkeypatch, ref
             language="English",
             reference_audio=reference_audio,
             reference_text="Reference.",
+            **BASE,
         )
         time.sleep(0.05)
         assert not overlap_detected
@@ -125,6 +137,7 @@ def test_design_reference_audio_raises_on_empty_result(monkeypatch):
             text="Hello world.",
             instruct="Low narrator",
             language="English",
+            **DESIGN,
         )
 
 
@@ -138,6 +151,7 @@ def test_design_reference_audio_wraps_runtime_error(monkeypatch):
             text="Hello world.",
             instruct="Low narrator",
             language="English",
+            **DESIGN,
         )
 
 
@@ -153,6 +167,7 @@ def test_synthesize_reference_voice_wraps_runtime_error(monkeypatch, reference_a
             language="English",
             reference_audio=reference_audio,
             reference_text="Hello world.",
+            **BASE,
         )
 
 
@@ -166,9 +181,9 @@ def generate_audio(request, monkeypatch, reference_audio):
     def run(chunks):
         if request.param == "design":
             runtime.generate_voice_design.return_value = chunks
-            return mlx_qwen.design_reference_audio("Hello.", "Warm narrator", "English")
+            return mlx_qwen.design_reference_audio("Hello.", "Warm narrator", "English", **DESIGN)
         runtime.generate.return_value = chunks
-        return mlx_qwen.synthesize_reference_voice("Hello.", "English", reference_audio, "Reference.")
+        return mlx_qwen.synthesize_reference_voice("Hello.", "English", reference_audio, "Reference.", **BASE)
 
     return run
 

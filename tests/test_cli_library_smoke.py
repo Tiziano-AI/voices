@@ -6,7 +6,7 @@ from unittest.mock import patch
 from helpers import MOCK_AUDIO, make_design_draft, make_design_record, seed_voice
 from typer.testing import CliRunner
 
-from voices import config
+from voices.catalog import MAC
 from voices.cli import app
 from voices.cli_diagnostics import _readiness_value
 from voices.cli_support import select_voice_id
@@ -237,8 +237,7 @@ def test_resolve_json_returns_stable_id(tmp_path):
     assert payload["match"] == "name"
 
 
-@patch("voices.workflow.synthesize_voice.synthesize_reference_voice", return_value=(MOCK_AUDIO, 24000))
-def test_render_creates_output(mock_synthesize, tmp_path):
+def test_render_creates_output(fake_engine, tmp_path):
     lib = tmp_path / "voices"
     out_dir = tmp_path / "outputs"
     seed_voice(lib)
@@ -254,16 +253,18 @@ def test_render_creates_output(mock_synthesize, tmp_path):
     payload = sidecars[0].read_text(encoding="utf-8")
     assert '"reference_voice_id": "test_voice"' in payload
     assert '"source_reference_audio"' not in payload
-    mock_synthesize.assert_called_once()
-    call_kwargs = mock_synthesize.call_args.kwargs
-    assert call_kwargs["text"] == "New line."
-    assert call_kwargs["reference_text"] == "Hello world."
-    assert call_kwargs["language"] == "English"
-    assert call_kwargs["reference_audio"] == (tmp_path / "voices" / "test_voice" / "reference.wav").read_bytes()
+    assert fake_engine.arguments("speak") == [
+        {
+            "text": "New line.",
+            "language": "English",
+            "reference_audio": (tmp_path / "voices" / "test_voice" / "reference.wav").read_bytes(),
+            "reference_text": "Hello world.",
+            "revision": MAC.pins["base"].revision,
+        }
+    ]
 
 
-@patch("voices.workflow.synthesize_voice.synthesize_reference_voice", return_value=(MOCK_AUDIO, 24000))
-def test_render_json_and_outputs_inspection(mock_synthesize, tmp_path):
+def test_render_json_and_outputs_inspection(fake_engine, tmp_path):
     lib = tmp_path / "voices"
     out_dir = tmp_path / "outputs"
     seed_voice(lib)
@@ -291,7 +292,7 @@ def test_render_json_and_outputs_inspection(mock_synthesize, tmp_path):
     assert json.loads(list_result.output)["items"][0]["output_audio"] == wav_path.name
     assert show_result.exit_code == 0, show_result.output
     assert json.loads(show_result.output)["artifact"]["output_audio"] == wav_path.name
-    mock_synthesize.assert_called_once()
+    assert len(fake_engine.calls) == 1
 
 
 def test_outputs_list_rejects_invalid_sidecar_contract(tmp_path):
@@ -305,7 +306,7 @@ def test_outputs_list_rejects_invalid_sidecar_contract(tmp_path):
         "voice_id": "test_voice",
         "created_at": "2026-04-08T12:00:00Z",
         "language": "English",
-        "base_model_id": config.BASE_MODEL,
+        "base_model_id": MAC.pins["base"].model_id,
         "text": "Hello world.",
         "output_audio": wav_name,
         "reference_voice_id": "test_voice",

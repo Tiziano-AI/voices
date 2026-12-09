@@ -27,6 +27,7 @@ import numpy as np
 
 from voices import config
 from voices.domain.create_contracts import CloneReviewRequest
+from voices.engines import home_engine
 from voices.util.timestamps import utc_now
 from voices.workflow.clone_voice import clone_reference_voice, prepare_clone_review, transcribe_clone_audio
 from voices.workflow.design_voice import create_designed_voice
@@ -167,6 +168,7 @@ class Qualification:
         self.out.mkdir(parents=True, exist_ok=False)
         self.library = self.out / "library"
         self.library.mkdir()
+        self.engine = home_engine()
         self.events: list[dict[str, object]] = []
         self.lock = Lock()
         self.record(
@@ -175,7 +177,11 @@ class Qualification:
             python=sys.version,
             platform=platform.platform(),
             packages={name: version(name) for name in ("mlx-audio", "mlx", "transformers")},
-            models={"design": config.VOICE_DESIGN_MODEL, "base": config.BASE_MODEL, "stt": config.STT_MODEL},
+            models={
+                "design": self.engine.model("design").model_id,
+                "base": self.engine.model("base").model_id,
+                "stt": self.engine.model("asr").model_id,
+            },
             library=str(self.library),
             listening_acceptance="not performed",
             clone_policy="synthetic non-person voice; machine comparison only, no human approval",
@@ -220,7 +226,7 @@ class Qualification:
         """Persist metrics before independent audio-only ASR so ASR failure loses neither."""
         self.record(case, "audio_measured", wav=str(path), **audio_metrics(path))
         with self.step(case + ":asr", wav=str(path), language=language):
-            draft = transcribe_clone_audio(audio_path=path, language=language)
+            draft = transcribe_clone_audio(audio_path=path, language=language, engine=self.engine)
             self.record(
                 case,
                 "transcribed",
@@ -249,6 +255,7 @@ class Qualification:
                 language=language,
                 library=self.library,
                 overwrite=False,
+                engine=self.engine,
             )
             self.record(
                 voice_id,
@@ -268,6 +275,7 @@ class Qualification:
                 audio_path=source,
                 library=self.library,
                 request=CloneReviewRequest(language="English", fallback_name=voice_id),
+                engine=self.engine,
             )
             self.record(
                 "clone-review",
@@ -289,6 +297,7 @@ class Qualification:
                 language="English",
                 library=self.library,
                 overwrite=False,
+                engine=self.engine,
             )
             self.record("clone-save", "voice_persisted", voice=record.model_dump(mode="json"))
         return voice_id
@@ -298,7 +307,12 @@ class Qualification:
         with self.step(case, voice_id=voice_id, input=text, language=language, output_directory=str(destination)):
             start = time.monotonic()
             wav = render_speech(
-                voice_id=voice_id, text=text, language=language, library=self.library, out_dir=destination
+                voice_id=voice_id,
+                text=text,
+                language=language,
+                library=self.library,
+                out_dir=destination,
+                engine=self.engine,
             )
             self.record(
                 case,

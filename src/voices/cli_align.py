@@ -30,6 +30,7 @@ def register_alignment_commands(root: typer.Typer) -> None:
                 text_file=text_file,
                 language=language,
                 model_revision=model_revision,
+                engine=context.engine(),
                 compute=context.compute,
             )
             if context.json_output:

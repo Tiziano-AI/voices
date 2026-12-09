@@ -35,8 +35,8 @@ class UiConfigResponse(BaseModel):
 
     supported_languages: tuple[str, ...] = SUPPORTED_LANGUAGE_LABELS
     default_language: str = DEFAULT_LANGUAGE_LABEL
-    base_model_id: str = config.BASE_MODEL
-    base_model_revision: str = config.BASE_MODEL_REVISION
+    base_model_id: str
+    base_model_revision: str
     compute_backend: Literal["mlx", "dgx"] = "mlx"
     guided_record_target_seconds: float = config.GUIDED_RECORD_TARGET_SECONDS
     free_record_minimum_seconds: float = config.FREE_RECORD_MINIMUM_SECONDS

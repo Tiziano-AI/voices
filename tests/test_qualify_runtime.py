@@ -89,10 +89,11 @@ def test_clone_review_receives_audio_only_and_save_uses_actual_asr_draft(tmp_pat
     run = qualification.Qualification(tmp_path / "new-run")
     draft = TranscriptionDraft(transcript="Observed audio words.", language="English", duration_seconds=3, segments=[])
 
-    def review(*, audio_path, library, request):
+    def review(*, audio_path, library, request, engine):
         assert audio_path == run.library / "design-english" / "reference.wav"
         assert library == run.library
         assert request.transcript is None
+        assert engine is run.engine
         return MagicMock(draft=draft)
 
     save = MagicMock(return_value=MagicMock(model_dump=lambda **_kwargs: {"id": "clone-english"}))
@@ -102,3 +103,4 @@ def test_clone_review_receives_audio_only_and_save_uses_actual_asr_draft(tmp_pat
     assert save.call_args.kwargs["transcript"] == "Observed audio words."
     assert save.call_args.kwargs["overwrite"] is False
     assert save.call_args.kwargs["library"] == run.library
+    assert save.call_args.kwargs["engine"] is run.engine

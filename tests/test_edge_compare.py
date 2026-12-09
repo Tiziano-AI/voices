@@ -2,11 +2,11 @@
 
 import errno
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
+from fakes.engine import FakeEngine
 from fastapi.testclient import TestClient
-from helpers import MOCK_AUDIO, seed_voice
+from helpers import seed_voice
 
 from voices.domain.errors import GenerationError
 from voices.edge import storage
@@ -16,17 +16,19 @@ from voices.edge.service import StudioContext, create_preview_clip
 from voices.store import library_store
 
 
-@patch("voices.workflow.synthesize_voice.synthesize_reference_voice")
-def test_compare_keeps_successful_audio_and_export_when_another_voice_fails(mock_synthesize, tmp_path: Path):
+def test_compare_keeps_successful_audio_and_export_when_another_voice_fails(tmp_path: Path):
     library = tmp_path / "voices"
     for voice_id in ("alpha_voice", "beta_voice", "gamma_voice"):
         seed_voice(library, voice_id)
-    app = create_edge_app(library=library, out_dir=tmp_path / "outputs", web_dist=None)
-    mock_synthesize.side_effect = [
-        (MOCK_AUDIO, 24000),
-        GenerationError("Synthetic generation failure."),
-        (MOCK_AUDIO, 24000),
-    ]
+
+    def speak(**_arguments):
+        # Calls are recorded before they run: the second voice's generation fails.
+        if len(engine.calls) == 2:
+            raise GenerationError("Synthetic generation failure.")
+        return engine.audio()
+
+    engine = FakeEngine(speak=speak)
+    app = create_edge_app(library=library, out_dir=tmp_path / "outputs", engine=engine, web_dist=None)
 
     with TestClient(app, base_url="http://127.0.0.1:8765") as client:
         response = client.post(
@@ -49,16 +51,16 @@ def test_compare_keeps_successful_audio_and_export_when_another_voice_fails(mock
             assert audio.status_code == export.status_code == 200
             assert client.get(export.json()["audio_url"]).content == audio.content
             assert export.json()["record"]["voice_id"] == result["voice_id"]
-    assert mock_synthesize.call_count == 3
+    assert len(engine.calls) == 3
 
 
 @pytest.mark.parametrize("failure", ["preview-write", "reference-directory", "reference-read"])
-@patch("voices.workflow.synthesize_voice.synthesize_reference_voice", return_value=(MOCK_AUDIO, 24000))
-def test_compare_keeps_successful_tokens_through_voice_io_failure(mock_synthesize, tmp_path, monkeypatch, failure):
+def test_compare_keeps_successful_tokens_through_voice_io_failure(tmp_path, monkeypatch, failure):
     library = tmp_path / "voices"
     for voice_id in ("alpha_voice", "beta_voice", "gamma_voice"):
         seed_voice(library, voice_id)
-    app = create_edge_app(library=library, out_dir=tmp_path / "outputs", web_dist=None)
+    engine = FakeEngine()
+    app = create_edge_app(library=library, out_dir=tmp_path / "outputs", engine=engine, web_dist=None)
     failing = True
     write_count = 0
     write_wav = storage.write_wav
@@ -120,7 +122,7 @@ def test_compare_keeps_successful_tokens_through_voice_io_failure(mock_synthesiz
         assert str(library) not in beta["error"]["detail"]
         assert "Check" in beta["error"]["detail"]
         assert len(list(app.state.context.asset_store.root.glob("*.wav"))) == 2
-        generation_count = mock_synthesize.call_count
+        generation_count = len(engine.calls)
         assert generation_count == (3 if failure == "preview-write" else 2)
         for result in (alpha, gamma):
             assert result["error"] is None
@@ -129,31 +131,31 @@ def test_compare_keeps_successful_tokens_through_voice_io_failure(mock_synthesiz
             export = client.post(f"/api/previews/{clip['token']}/export")
             assert audio.status_code == export.status_code == 200
             assert client.get(export.json()["audio_url"]).content == audio.content
-        assert mock_synthesize.call_count == generation_count
+        assert len(engine.calls) == generation_count
         if failure == "preview-write":
             write_count = 1
         preview = client.post("/api/preview", json={"voice_id": "beta_voice", "text": "Still unavailable."})
         assert preview.status_code == (503 if failure == "preview-write" else 409)
         assert preview.json()["error_code"] == expected_error
-        calls_before_retry = mock_synthesize.call_count
+        calls_before_retry = len(engine.calls)
         failing = False
         retried = client.post("/api/compare", json={"voice_ids": ["beta_voice"], "text": "Keep the successful audio."})
         assert retried.status_code == 200
         assert retried.json()[0]["voice_id"] == "beta_voice" and retried.json()[0]["error"] is None
-        assert mock_synthesize.call_count == calls_before_retry + 1
+        assert len(engine.calls) == calls_before_retry + 1
         assert client.get(alpha["clip"]["audio_url"]).status_code == 200
 
 
 @pytest.mark.parametrize("boundary", ["reference", "preview"])
 @pytest.mark.parametrize("error_type", [TypeError, KeyboardInterrupt])
-@patch("voices.workflow.synthesize_voice.synthesize_reference_voice", return_value=(MOCK_AUDIO, 24000))
-def test_voice_io_boundaries_do_not_hide_programming_errors_or_interrupts(
-    _mock_synthesize, tmp_path, monkeypatch, boundary, error_type
-):
+def test_voice_io_boundaries_do_not_hide_programming_errors_or_interrupts(tmp_path, monkeypatch, boundary, error_type):
     library = tmp_path / "voices"
     seed_voice(library, "alpha_voice")
     context = StudioContext(
-        library=library, out_dir=tmp_path / "outputs", asset_store=storage.StudioAssetStore(tmp_path / "studio")
+        library=library,
+        out_dir=tmp_path / "outputs",
+        asset_store=storage.StudioAssetStore(tmp_path / "studio"),
+        engine=FakeEngine(),
     )
     open_directory = library_store.os.open
 

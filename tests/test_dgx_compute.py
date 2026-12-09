@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+from fakes.engine import FakeEngine
 from fastapi.testclient import TestClient
 from helpers import seed_voice
 
@@ -249,10 +250,13 @@ def test_studio_dgx_preview_binds_reference_and_saves_exact_preview_once(tmp_pat
         return_value=dgx_compute.ComputeResult({}, runtime, np.ones(2400, dtype=np.float32) * 0.1, 24000)
     )
     monkeypatch.setattr(synthesize_voice, "execute", execute)
-    monkeypatch.setattr(
-        synthesize_voice, "synthesize_reference_voice", MagicMock(side_effect=AssertionError("MLX fallback"))
+    app = create_edge_app(
+        library=library,
+        out_dir=outputs,
+        engine=FakeEngine.refusing("MLX fallback"),
+        web_dist=None,
+        compute=ComputeSelection("dgx", "dgx-b"),
     )
-    app = create_edge_app(library=library, out_dir=outputs, web_dist=None, compute=ComputeSelection("dgx", "dgx-b"))
     with TestClient(app, base_url="http://127.0.0.1:8765") as client:
         assert client.get("/api/ui-config").json()["compute_backend"] == "dgx"
         clip = client.post("/api/preview", json={"voice_id": "test_voice", "text": "Una nuova frase."}).json()

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from voices import config
+from voices import catalog
 from voices.domain.errors import InvalidInputError
 
 Operation = Literal["design", "base", "asr", "align"]
@@ -42,12 +42,7 @@ class ComputeSelection:
         if self.backend == "dgx":
             model, pinned = DGX_MODELS[operation]
         else:
-            model, pinned = {
-                "design": (config.VOICE_DESIGN_MODEL, config.VOICE_DESIGN_MODEL_REVISION),
-                "base": (config.BASE_MODEL, config.BASE_MODEL_REVISION),
-                "asr": (config.STT_MODEL, config.STT_MODEL_REVISION),
-                "align": (config.ALIGNER_MODEL, config.ALIGNER_MODEL_REVISION),
-            }[operation]
+            model, pinned = catalog.MAC.pins[operation]
         if revision is not None:
             if self.backend == "dgx" and revision != pinned:
                 raise InvalidInputError("DGX compute uses only its retained pinned checkpoint revision.")

@@ -98,6 +98,13 @@ class GenerationError(VoicesError):
     exit_code = EXIT_GENERATION
 
 
+class EngineStoppedError(VoicesError):
+    """An engine call was ended before it completed and returned no result."""
+
+    code = "engine_stopped"
+    exit_code = EXIT_GENERATION
+
+
 class PreviewStorageError(VoicesError):
     """Generated preview audio could not be written to the process-local store."""
 

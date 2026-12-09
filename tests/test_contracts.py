@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from voices import config
+from voices.catalog import MAC
 from voices.domain.contracts import (
     DesignPromptInput,
     OutputDraft,
@@ -60,7 +60,7 @@ def test_voice_draft_rejects_unsupported_language():
             name="Test Voice",
             created_at="2026-04-08T12:00:00Z",
             language="Auto",
-            base_model_id=config.BASE_MODEL,
+            base_model_id=MAC.pins["base"].model_id,
             reference_text="Hello world.",
             source={"kind": "clone"},
         )
@@ -72,7 +72,7 @@ def test_output_draft_rejects_invalid_reference_voice_id():
             voice_id="test_voice",
             created_at="2026-04-08T12:00:00Z",
             language="English",
-            base_model_id=config.BASE_MODEL,
+            base_model_id=MAC.pins["base"].model_id,
             text="Hello world.",
             reference_voice_id="foo/bar",
             reference_sha256="a" * 64,

@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 from packaging.markers import Marker
 
-from voices import config
+from voices.catalog import MAC
 from voices.domain.contracts import (
     ClonedVoiceSource,
     DesignVoiceSource,
@@ -67,11 +67,11 @@ def make_design_draft(
         name=name,
         created_at=created_at,
         language=language,
-        base_model_id=config.BASE_MODEL,
+        base_model_id=MAC.pins["base"].model_id,
         reference_text=reference_text,
         source=DesignVoiceSource(
             kind="design",
-            model_id=config.VOICE_DESIGN_MODEL,
+            model_id=MAC.pins["design"].model_id,
             instruct=instruct,
         ),
     )
@@ -90,7 +90,7 @@ def make_clone_draft(
         name=name,
         created_at=created_at,
         language=language,
-        base_model_id=config.BASE_MODEL,
+        base_model_id=MAC.pins["base"].model_id,
         reference_text=reference_text,
         source=ClonedVoiceSource(kind="clone"),
     )
@@ -103,12 +103,12 @@ def make_design_record(voice_id: str = "test_voice") -> VoiceRecord:
         name="Test Voice",
         created_at="2026-04-08T12:00:00Z",
         language="English",
-        base_model_id=config.BASE_MODEL,
+        base_model_id=MAC.pins["base"].model_id,
         reference_text="Hello world.",
         reference_sha256="a" * 64,
         source=DesignVoiceSource(
             kind="design",
-            model_id=config.VOICE_DESIGN_MODEL,
+            model_id=MAC.pins["design"].model_id,
             instruct="Low narrator",
         ),
     )

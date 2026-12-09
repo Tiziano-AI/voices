@@ -12,6 +12,7 @@ from unittest.mock import patch
 import httpx
 import httpx2
 import pytest
+from fakes.engine import FakeEngine
 from fastapi.testclient import TestClient
 from helpers import LONG_MOCK_AUDIO, MOCK_AUDIO
 from starlette.types import Message, Receive, Scope, Send
@@ -37,7 +38,9 @@ def studio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClie
     """A studio whose upload body cap is 4 KiB plus a 1 KiB form allowance; nothing downstream may run."""
     monkeypatch.setattr(config, "MAX_UPLOAD_BYTES", 4096)
     monkeypatch.setattr(edge_app, "UPLOAD_FORM_ALLOWANCE_BYTES", 1024)
-    app = create_edge_app(library=tmp_path / "voices", out_dir=tmp_path / "outputs", spool_parent=tmp_path / "spool")
+    app = create_edge_app(
+        engine=FakeEngine(), library=tmp_path / "voices", out_dir=tmp_path / "outputs", spool_parent=tmp_path / "spool"
+    )
     with TestClient(app, base_url="http://127.0.0.1:8765") as client:
         yield client
 
@@ -51,7 +54,9 @@ def untouched(studio: TestClient, tmp_path: Path) -> Iterator[TestClient]:
 @pytest.fixture
 def untouched_default(tmp_path: Path) -> Iterator[TestClient]:
     """A studio with the shipped caps, under the same proof."""
-    app = create_edge_app(library=tmp_path / "voices", out_dir=tmp_path / "outputs", spool_parent=tmp_path / "spool")
+    app = create_edge_app(
+        engine=FakeEngine(), library=tmp_path / "voices", out_dir=tmp_path / "outputs", spool_parent=tmp_path / "spool"
+    )
     with TestClient(app, base_url="http://127.0.0.1:8765") as client:
         yield from _untouched(client, tmp_path)
 
@@ -218,7 +223,9 @@ def test_each_upload_reserves_its_worst_case_spool_share_before_its_body_is_read
     body, content_type = form.read(), form.headers["content-type"]
     held_share, second_share = 2 * (4096 + 1024) + decoded, 2 * len(body) + decoded
     monkeypatch.setattr(config, "MAX_UPLOAD_SPOOL_BYTES", held_share + second_share + spare)
-    app = create_edge_app(library=tmp_path / "voices", out_dir=tmp_path / "outputs", spool_parent=tmp_path / "spool")
+    app = create_edge_app(
+        engine=FakeEngine(), library=tmp_path / "voices", out_dir=tmp_path / "outputs", spool_parent=tmp_path / "spool"
+    )
     entered, release, bodies_read = threading.Event(), threading.Event(), set[bytes]()
 
     def review(**_kwargs: object) -> PreparedCloneReview:
@@ -281,7 +288,12 @@ def test_a_spool_budget_that_cannot_hold_one_full_upload_refuses_to_start(
         config, "MAX_UPLOAD_SPOOL_BYTES", 2 * (config.MAX_UPLOAD_BYTES + edge_app.UPLOAD_FORM_ALLOWANCE_BYTES)
     )
     with pytest.raises(ValueError, match="cannot hold one full upload to /api/clone/review"):
-        create_edge_app(library=tmp_path / "voices", out_dir=tmp_path / "outputs", spool_parent=tmp_path / "spool")
+        create_edge_app(
+            engine=FakeEngine(),
+            library=tmp_path / "voices",
+            out_dir=tmp_path / "outputs",
+            spool_parent=tmp_path / "spool",
+        )
     assert not (tmp_path / "spool").exists()
 
 

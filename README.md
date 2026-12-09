@@ -396,7 +396,7 @@ see [development guidance](devtools/README.md#packaging-and-deterministic-gate).
 
 Original code/docs are [MIT licensed](LICENSE); [notices](NOTICE.md) identify separate terms. The UI build includes `THIRD-PARTY-LICENSES.md` for bundled dependencies. Python dependencies retain their own terms.
 
-Model weights are separate downloads with their own licenses and model cards, selected by immutable revisions in `voices.config`. The source license grants no additional model, recording, voice-identity or likeness rights. Your saved voice library, recordings, reviews and generated audio are not distribution inputs.
+Model weights are separate downloads with their own licenses and model cards, selected by immutable revisions in `voices.catalog`. The source license grants no additional model, recording, voice-identity or likeness rights. Your saved voice library, recordings, reviews and generated audio are not distribution inputs.
 
 For reproducible source or skills-only ZIPs, see
 [distribution archives](devtools/README.md#distribution-archives).

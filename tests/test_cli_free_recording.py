@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import typer
+from fakes.engine import FakeEngine
 from typer.testing import CliRunner
 
 from voices.cli import app
@@ -37,7 +38,7 @@ def test_cli_failed_input_retires_capture_without_review(capture_process, tmp_pa
         patch("voices.cli_review.prepare_clone_review") as review,
         pytest.raises(expected) as raised,
     ):
-        record_and_review(tmp_path / "take.wav", "free", "English", None, tmp_path / "library")
+        record_and_review(tmp_path / "take.wav", "free", "English", None, tmp_path / "library", engine=FakeEngine())
 
     if expected is typer.Abort:
         assert raised.value.__cause__ is error
@@ -86,7 +87,7 @@ def test_cli_forced_stop_never_enters_review(capture_process, tmp_path):
         patch("voices.cli_review.prepare_clone_review") as review,
         pytest.raises(RecordingError, match="did not stop cleanly"),
     ):
-        record_and_review(tmp_path / "take.wav", "free", "English", None, tmp_path / "library")
+        record_and_review(tmp_path / "take.wav", "free", "English", None, tmp_path / "library", engine=FakeEngine())
 
     capture_process.kill.assert_called_once_with()
     capture_process.wait.assert_called_once_with()
@@ -120,7 +121,7 @@ def test_review_failure_cannot_leave_real_capture_running_or_stop_it_twice(tmp_p
         patch("voices.cli_review.prepare_clone_review", side_effect=fail_review) as review,
         pytest.raises(RuntimeError, match="review failed after capture"),
     ):
-        record_and_review(tmp_path / "take.wav", "free", "English", None, tmp_path / "library")
+        record_and_review(tmp_path / "take.wav", "free", "English", None, tmp_path / "library", engine=FakeEngine())
 
     assert len(children) == 1
     review.assert_called_once()

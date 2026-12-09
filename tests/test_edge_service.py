@@ -2,6 +2,7 @@ from threading import Event, Thread
 from unittest.mock import patch
 
 import pytest
+from fakes.engine import FakeEngine
 from helpers import MOCK_AUDIO, seed_clone_voice
 
 from voices.domain.contracts import DesignPromptInput
@@ -13,10 +14,12 @@ from voices.edge.storage import StudioAssetStore
 
 def test_review_token_allows_only_one_concurrent_save(tmp_path):
     library = tmp_path / "voices"
+    engine = FakeEngine()
     context = StudioContext(
         library=library,
         out_dir=tmp_path / "outputs",
         asset_store=StudioAssetStore(tmp_path / "studio"),
+        engine=engine,
     )
     review_session = context.asset_store.save_review_audio(MOCK_AUDIO, "English", "stage-voice")
     clone_started = Event()
@@ -32,7 +35,9 @@ def test_review_token_allows_only_one_concurrent_save(tmp_path):
         language: str,
         library,
         overwrite: bool,
+        engine,
     ):
+        assert engine is context.engine
         del name, audio_path, transcript, language, overwrite
         clone_started.set()
         assert release_clone.wait(5)
@@ -80,10 +85,12 @@ def test_review_token_allows_only_one_concurrent_save(tmp_path):
 
 def test_failed_clone_save_releases_review_claim(tmp_path):
     library = tmp_path / "voices"
+    engine = FakeEngine()
     context = StudioContext(
         library=library,
         out_dir=tmp_path / "outputs",
         asset_store=StudioAssetStore(tmp_path / "studio"),
+        engine=engine,
     )
     review_session = context.asset_store.save_review_audio(MOCK_AUDIO, "English", "stage-voice")
     call_count = 0
@@ -97,7 +104,9 @@ def test_failed_clone_save_releases_review_claim(tmp_path):
         language: str,
         library,
         overwrite: bool,
+        engine,
     ):
+        assert engine is context.engine
         nonlocal call_count
         del name, audio_path, transcript, language, overwrite
         call_count += 1
@@ -140,7 +149,10 @@ def test_batch_dry_run_shows_the_reference_line_each_row_would_design_with(tmp_p
     ]
 
     context = StudioContext(
-        library=tmp_path / "voices", out_dir=tmp_path / "outputs", asset_store=StudioAssetStore(tmp_path / "studio")
+        library=tmp_path / "voices",
+        out_dir=tmp_path / "outputs",
+        asset_store=StudioAssetStore(tmp_path / "studio"),
+        engine=FakeEngine.refusing("a dry run generates nothing"),
     )
 
     shared_form = BatchDesignForm(text="Shared line.")
@@ -161,7 +173,10 @@ def test_batch_dry_run_shows_the_language_each_row_would_design_in(tmp_path):
     ]
 
     context = StudioContext(
-        library=tmp_path / "voices", out_dir=tmp_path / "outputs", asset_store=StudioAssetStore(tmp_path / "studio")
+        library=tmp_path / "voices",
+        out_dir=tmp_path / "outputs",
+        asset_store=StudioAssetStore(tmp_path / "studio"),
+        engine=FakeEngine.refusing("a dry run generates nothing"),
     )
 
     result = dry_run_batch_design(context, LoadedBatchDesign(prompts=prompts, form=BatchDesignForm(language="German")))

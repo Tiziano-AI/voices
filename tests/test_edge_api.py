@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+from fakes.engine import FakeEngine
 from fastapi.testclient import TestClient
 from helpers import MOCK_AUDIO, seed_voice
 
@@ -13,10 +14,10 @@ from voices.edge.app import create_edge_app
 from voices.workflow.clone_voice import PreparedCloneReview
 
 
-def _client(tmp_path: Path) -> tuple[TestClient, Path, Path]:
+def _client(tmp_path: Path, engine: FakeEngine | None = None) -> tuple[TestClient, Path, Path]:
     library = tmp_path / "voices"
     out_dir = tmp_path / "outputs"
-    app = create_edge_app(library=library, out_dir=out_dir, web_dist=None)
+    app = create_edge_app(library=library, out_dir=out_dir, engine=engine or FakeEngine(), web_dist=None)
     return TestClient(app, base_url="http://127.0.0.1:8765"), library, out_dir
 
 
@@ -50,9 +51,9 @@ def test_list_and_detail_project_saved_voice(tmp_path: Path):
     assert audio_response.headers["content-type"] == "audio/wav"
 
 
-@patch("voices.workflow.synthesize_voice.synthesize_reference_voice", return_value=(MOCK_AUDIO, 24000))
-def test_preview_is_ephemeral(mock_synthesize, tmp_path: Path):
-    client, library, out_dir = _client(tmp_path)
+def test_preview_is_ephemeral(tmp_path: Path):
+    engine = FakeEngine()
+    client, library, out_dir = _client(tmp_path, engine)
     seed_voice(library, "deep_voice")
 
     with client:
@@ -67,12 +68,12 @@ def test_preview_is_ephemeral(mock_synthesize, tmp_path: Path):
     assert clip["kind"] == "generated"
     assert audio_response.status_code == 200
     assert not out_dir.exists()
-    mock_synthesize.assert_called_once()
+    assert len(engine.arguments("speak")) == 1
 
 
-@patch("voices.workflow.synthesize_voice.synthesize_reference_voice", return_value=(MOCK_AUDIO, 24000))
-def test_compare_returns_ordered_ephemeral_clips(mock_synthesize, tmp_path: Path):
-    client, library, out_dir = _client(tmp_path)
+def test_compare_returns_ordered_ephemeral_clips(tmp_path: Path):
+    engine = FakeEngine()
+    client, library, out_dir = _client(tmp_path, engine)
     seed_voice(library, "alpha_voice")
     seed_voice(library, "beta_voice")
 
@@ -87,12 +88,12 @@ def test_compare_returns_ordered_ephemeral_clips(mock_synthesize, tmp_path: Path
     assert [row["voice_id"] for row in payload] == ["alpha_voice", "beta_voice"]
     assert all(row["clip"]["audio_url"].startswith("/api/assets/") and row["error"] is None for row in payload)
     assert not out_dir.exists()
-    assert mock_synthesize.call_count == 2
+    assert len(engine.arguments("speak")) == 2
 
 
-@patch("voices.workflow.synthesize_voice.synthesize_reference_voice", return_value=(MOCK_AUDIO, 24000))
-def test_render_persists_and_exposes_downloads(mock_synthesize, tmp_path: Path):
-    client, library, out_dir = _client(tmp_path)
+def test_render_persists_and_exposes_downloads(tmp_path: Path):
+    engine = FakeEngine()
+    client, library, out_dir = _client(tmp_path, engine)
     seed_voice(library, "deep_voice")
 
     with client:
@@ -109,7 +110,7 @@ def test_render_persists_and_exposes_downloads(mock_synthesize, tmp_path: Path):
     assert wav_response.status_code == 200
     assert sidecar_response.status_code == 200
     assert (out_dir / "deep_voice").exists()
-    mock_synthesize.assert_called_once()
+    assert len(engine.arguments("speak")) == 1
 
 
 def test_output_download_rejects_symlinked_file(tmp_path: Path):
@@ -149,7 +150,7 @@ def test_output_download_rejects_symlinked_output_root(tmp_path: Path):
     voice_out_dir = real_out_dir / "deep_voice"
     voice_out_dir.mkdir()
     (voice_out_dir / "20260408T120000Z__clip.wav").write_bytes(b"RIFF")
-    app = create_edge_app(library=tmp_path / "voices", out_dir=out_dir, web_dist=None)
+    app = create_edge_app(library=tmp_path / "voices", out_dir=out_dir, engine=FakeEngine(), web_dist=None)
     client = TestClient(app, base_url="http://127.0.0.1:8765")
 
     with client:
@@ -172,9 +173,9 @@ def test_output_download_rejects_non_artifact_filename(tmp_path: Path):
     assert response.json()["error_code"] == "RequestValidationError"
 
 
-@patch("voices.workflow.design_voice.design_reference_audio", return_value=(MOCK_AUDIO, 24000))
-def test_mutating_request_rejects_cross_origin(mock_design_audio, tmp_path: Path):
-    client, library, _out_dir = _client(tmp_path)
+def test_mutating_request_rejects_cross_origin(tmp_path: Path):
+    engine = FakeEngine()
+    client, library, _out_dir = _client(tmp_path, engine)
     prompt_pack = b'{"id":"evil_voice","name":"Evil Voice","instruct":"Warm narrator","text":"Hello."}\n'
 
     with client:
@@ -188,12 +189,12 @@ def test_mutating_request_rejects_cross_origin(mock_design_audio, tmp_path: Path
     assert response.status_code == 403
     assert response.json()["error_code"] == "RequestNotAdmitted"
     assert not (library / "evil_voice").exists()
-    mock_design_audio.assert_not_called()
+    assert engine.calls == []
 
 
-@patch("voices.workflow.design_voice.design_reference_audio", return_value=(MOCK_AUDIO, 24000))
-def test_mutating_request_rejects_malformed_loopback_origin(mock_design_audio, tmp_path: Path):
-    client, _library, _out_dir = _client(tmp_path)
+def test_mutating_request_rejects_malformed_loopback_origin(tmp_path: Path):
+    engine = FakeEngine()
+    client, _library, _out_dir = _client(tmp_path, engine)
 
     with client:
         response = client.post(
@@ -211,12 +212,12 @@ def test_mutating_request_rejects_malformed_loopback_origin(mock_design_audio, t
 
     assert response.status_code == 403
     assert response.json()["error_code"] == "RequestNotAdmitted"
-    mock_design_audio.assert_not_called()
+    assert engine.calls == []
 
 
-@patch("voices.workflow.design_voice.design_reference_audio", return_value=(MOCK_AUDIO, 24000))
-def test_design_creates_voice_through_api(mock_design_audio, tmp_path: Path):
-    client, library, _out_dir = _client(tmp_path)
+def test_design_creates_voice_through_api(tmp_path: Path):
+    engine = FakeEngine()
+    client, library, _out_dir = _client(tmp_path, engine)
 
     with client:
         response = client.post(
@@ -234,33 +235,35 @@ def test_design_creates_voice_through_api(mock_design_audio, tmp_path: Path):
     assert response.status_code == 200
     assert response.json()["record"]["id"] == "noir_narrator"
     assert (library / "noir_narrator" / "voice.json").exists()
-    mock_design_audio.assert_called_once()
+    assert len(engine.arguments("design")) == 1
 
 
 def test_preview_generation_does_not_block_ui_config(tmp_path: Path):
     library = tmp_path / "voices"
     seed_voice(library, "deep_voice")
-    app = create_edge_app(library=library, out_dir=tmp_path / "outputs", web_dist=None)
+    engine = FakeEngine()
 
-    def slow_synthesis(*_args: object, **_kwargs: object):
+    def slow_synthesis(**_arguments: object):
         time.sleep(0.35)
-        return MOCK_AUDIO, 24000
+        return engine.audio()
+
+    engine.handlers["speak"] = slow_synthesis
+    app = create_edge_app(library=library, out_dir=tmp_path / "outputs", engine=engine, web_dist=None)
 
     async def run_probe() -> None:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as async_client:
-            with patch("voices.workflow.synthesize_voice.synthesize_reference_voice", side_effect=slow_synthesis):
-                preview_task = asyncio.create_task(
-                    async_client.post(
-                        "/api/preview",
-                        json={"voice_id": "deep_voice", "text": "We proceed at dawn.", "language": "English"},
-                    )
+            preview_task = asyncio.create_task(
+                async_client.post(
+                    "/api/preview",
+                    json={"voice_id": "deep_voice", "text": "We proceed at dawn.", "language": "English"},
                 )
-                await asyncio.sleep(0.05)
-                started_at = time.perf_counter()
-                config_response = await async_client.get("/api/ui-config")
-                elapsed = time.perf_counter() - started_at
-                preview_response = await preview_task
+            )
+            await asyncio.sleep(0.05)
+            started_at = time.perf_counter()
+            config_response = await async_client.get("/api/ui-config")
+            elapsed = time.perf_counter() - started_at
+            preview_response = await preview_task
         assert config_response.status_code == 200
         assert preview_response.status_code == 200
         assert elapsed < 0.2
@@ -289,7 +292,8 @@ def test_clone_review_and_save_workflow(
     mock_prepare_review,
     tmp_path: Path,
 ):
-    client, library, _out_dir = _client(tmp_path)
+    engine = FakeEngine()
+    client, library, _out_dir = _client(tmp_path, engine)
     source_audio = tmp_path / "source.wav"
     source_audio.write_bytes(b"RIFF" + b"\x00" * 200)
 
@@ -321,6 +325,7 @@ def test_clone_review_and_save_workflow(
     mock_prepare_review.assert_called_once()
     normalized_path = mock_normalize.call_args.args[1]
     assert mock_prepare_review.call_args.kwargs["audio_path"] == normalized_path
+    assert mock_prepare_review.call_args.kwargs["engine"] is engine
     assert not normalized_path.parent.exists(), "The upload attempt is reclaimed once review is prepared."
     mock_clone_convert.assert_called_once()
 

@@ -9,7 +9,7 @@ import typer
 from huggingface_hub.constants import HF_HUB_CACHE
 from rich.table import Table
 
-from voices import config
+from voices.catalog import MAC
 from voices.cli_json import collection_payload, context_from_typer, emit_json, run_cli_action
 from voices.cli_support import LibraryOption, console
 from voices.config import DEFAULT_OUTPUT_DIR, get_library_path
@@ -49,6 +49,7 @@ def register_diagnostic_commands(root: typer.Typer) -> None:
                 raise InvalidInputError("JSON mode does not launch the browser studio.")
             lib = get_library_path(library)
             origin = None if public_origin is None else parse_public_origin(public_origin)
+            engine = context.engine()
             console.print(f"[cyan]Studio:[/] {studio_url(port)}")
             if origin is not None:
                 console.print(f"[cyan]Public origin:[/] {origin.origin}")
@@ -56,6 +57,7 @@ def register_diagnostic_commands(root: typer.Typer) -> None:
                 library=lib,
                 out_dir=DEFAULT_OUTPUT_DIR,
                 launch=LaunchOptions(port=port, open_browser=not no_open, public_origin=origin),
+                engine=engine,
                 compute=context.compute,
             )
 
@@ -155,6 +157,8 @@ def _doctor_payload(library: Path | None) -> dict[str, object]:
     web_dist = studio_bundle_path()
     web_index = web_dist / "index.html"
     ffmpeg_path = shutil.which("ffmpeg")
+    # The local MLX checkpoints, reported alike on either home.
+    pins = MAC.pins
     return {
         "auth_required": False,
         "library": {
@@ -179,15 +183,15 @@ def _doctor_payload(library: Path | None) -> dict[str, object]:
         "runtime": get_runtime_identity().model_dump(mode="json"),
         "model_cache": str(Path(HF_HUB_CACHE).expanduser().resolve()),
         "models": {
-            "base": config.BASE_MODEL,
-            "voice_design": config.VOICE_DESIGN_MODEL,
-            "stt": config.STT_MODEL,
-            "aligner": config.ALIGNER_MODEL,
+            "base": pins["base"].model_id,
+            "voice_design": pins["design"].model_id,
+            "stt": pins["asr"].model_id,
+            "aligner": pins["align"].model_id,
         },
         "model_revisions": {
-            "base": config.BASE_MODEL_REVISION,
-            "voice_design": config.VOICE_DESIGN_MODEL_REVISION,
-            "stt": config.STT_MODEL_REVISION,
-            "aligner": config.ALIGNER_MODEL_REVISION,
+            "base": pins["base"].revision,
+            "voice_design": pins["design"].revision,
+            "stt": pins["asr"].revision,
+            "aligner": pins["align"].revision,
         },
     }

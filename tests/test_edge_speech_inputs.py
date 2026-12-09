@@ -1,26 +1,22 @@
 """Effective performance identity and preconditions through the real HTTP surface."""
 
-from unittest.mock import MagicMock
-
 import pytest
+from fakes.engine import FakeEngine, repinned
 from fastapi.testclient import TestClient
 from helpers import MOCK_AUDIO, make_design_draft, seed_voice
 
-from voices import config
 from voices.edge.app import create_edge_app
 from voices.store.library_store import save_voice_record
-from voices.workflow import synthesize_voice
 
 
 @pytest.fixture
-def studio(tmp_path, monkeypatch):
+def studio(tmp_path):
     library = tmp_path / "library"
     seed_voice(library)
-    synthesize = MagicMock(return_value=(MOCK_AUDIO, 24000))
-    monkeypatch.setattr(synthesize_voice, "synthesize_reference_voice", synthesize)
-    app = create_edge_app(library=library, out_dir=tmp_path / "outputs", web_dist=None)
+    engine = FakeEngine()
+    app = create_edge_app(library=library, out_dir=tmp_path / "outputs", engine=engine, web_dist=None)
     with TestClient(app, base_url="http://127.0.0.1:8765") as client:
-        yield client, library, synthesize
+        yield client, library, engine
 
 
 def selected_input(client):
@@ -36,7 +32,7 @@ def selected_input(client):
 
 
 def test_preview_returns_effective_input_and_export_keeps_it(studio):
-    client, _library, synthesize = studio
+    client, _library, engine = studio
     request = selected_input(client)
     response = client.post("/api/preview", json=request)
     assert response.status_code == 200, response.text
@@ -48,7 +44,8 @@ def test_preview_returns_effective_input_and_export_keeps_it(studio):
         **request["expected_reference"],
         **request["expected_model"],
     }
-    assert synthesize.call_args.kwargs["text"] == clip["input"]["text"]
+    [speak] = engine.arguments("speak")
+    assert (speak["text"], speak["revision"]) == (clip["input"]["text"], clip["input"]["base_model_revision"])
     artifact = client.post(f"/api/previews/{clip['token']}/export").json()["record"]
     for key, value in clip["input"].items():
         assert artifact[key] == value
@@ -56,11 +53,11 @@ def test_preview_returns_effective_input_and_export_keeps_it(studio):
 
 @pytest.mark.parametrize("route", ["preview", "render", "compare"])
 @pytest.mark.parametrize("changed", ["audio", "transcript", "model"])
-def test_changed_selection_fails_before_inference(studio, monkeypatch, route, changed):
-    client, library, synthesize = studio
+def test_changed_selection_fails_before_inference(studio, route, changed):
+    client, library, engine = studio
     request = selected_input(client)
     if changed == "model":
-        monkeypatch.setattr(config, "BASE_MODEL_REVISION", "f" * 40)
+        engine.catalogue = repinned("base", revision="f" * 40)
     else:
         save_voice_record(
             library,
@@ -77,20 +74,20 @@ def test_changed_selection_fails_before_inference(studio, monkeypatch, route, ch
     error = response.json()[0]["error"] if route == "compare" else response.json()
     assert error["error_code"] == "InputConflictError"
     assert "Refresh" in error["detail"]
-    synthesize.assert_not_called()
+    assert engine.calls == []
 
 
 def test_display_name_change_does_not_invalidate_selection(studio):
-    client, library, synthesize = studio
+    client, library, engine = studio
     request = selected_input(client)
     save_voice_record(library, make_design_draft(name="Renamed narrator"), MOCK_AUDIO, 24000, overwrite=True)
     response = client.post("/api/preview", json=request)
     assert response.status_code == 200, response.text
-    synthesize.assert_called_once()
+    assert len(engine.calls) == 1
 
 
 def test_compare_resolves_saved_languages_and_carries_each_reference(studio):
-    client, library, synthesize = studio
+    client, library, engine = studio
     save_voice_record(library, make_design_draft("second", language="Italian"), MOCK_AUDIO, 24000)
     voices = client.get("/api/voices").json()
     response = client.post(
@@ -108,15 +105,13 @@ def test_compare_resolves_saved_languages_and_carries_each_reference(studio):
     )
     assert response.status_code == 200, response.text
     assert [result["clip"]["input"]["language"] for result in response.json()] == ["English", "Italian"]
-    assert synthesize.call_count == 2
+    assert [speak["language"] for speak in engine.arguments("speak")] == ["English", "Italian"]
 
 
-def test_compare_rejects_changed_saved_language_before_runtime_admission(studio, monkeypatch):
-    client, library, synthesize = studio
+def test_compare_rejects_changed_saved_language_before_runtime_admission(studio):
+    client, library, engine = studio
     selected = selected_input(client)
     save_voice_record(library, make_design_draft(language="Italian"), MOCK_AUDIO, 24000, overwrite=True)
-    runtime = MagicMock(side_effect=AssertionError("Runtime admission must follow input validation"))
-    monkeypatch.setattr(synthesize_voice, "get_runtime_identity", runtime)
     response = client.post(
         "/api/compare",
         json={
@@ -132,16 +127,15 @@ def test_compare_rejects_changed_saved_language_before_runtime_admission(studio,
     assert result["clip"] is None
     assert result["error"]["error_code"] == "InputConflictError"
     assert "language changed" in result["error"]["detail"]
-    runtime.assert_not_called()
-    synthesize.assert_not_called()
+    assert engine.calls == []
 
 
 def test_compare_rejects_invalid_expected_language_without_inference(studio):
-    client, _library, synthesize = studio
+    client, _library, engine = studio
     response = client.post(
         "/api/compare",
         json={"voice_ids": ["test_voice"], "text": "Say this.", "expected_languages": {"test_voice": "not-a-language"}},
     )
     assert response.status_code == 400
     assert response.json()["error_code"] == "InvalidInputError"
-    synthesize.assert_not_called()
+    assert engine.calls == []

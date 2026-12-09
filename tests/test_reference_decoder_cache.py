@@ -14,7 +14,10 @@ from mlx_audio.tts.models.qwen3_tts.qwen3_tts import Model as Qwen3TtsModel
 from mlx_audio.utils import load_audio
 
 from voices.adapter import mlx_qwen, mlx_runtime
+from voices.catalog import MAC
 from voices.domain.errors import GenerationError
+
+BASE = {"model_id": MAC.pins["base"].model_id, "model_revision": MAC.pins["base"].revision}
 
 
 @pytest.mark.parametrize("source_rate", [16000, 24000, 48000])
@@ -39,7 +42,7 @@ def test_owned_bytes_decode_matches_native_path_loader_for_stereo_resampling(tmp
 
     runtime.generate.side_effect = generate
     monkeypatch.setattr(mlx_qwen, "_get_runtime", lambda *_args: runtime)
-    audio, rate = mlx_qwen.synthesize_reference_voice("Hello.", "English", path.read_bytes(), "Reference.")
+    audio, rate = mlx_qwen.synthesize_reference_voice("Hello.", "English", path.read_bytes(), "Reference.", **BASE)
     np.testing.assert_array_equal(audio, native)
     assert rate == 24000
 
@@ -117,8 +120,8 @@ def test_adapter_prevents_adopted_equal_size_sum_cache_collision_without_discard
     monkeypatch.setattr(
         audio_io, "read", lambda data, **_kwargs: (first if data.getvalue() == b"first" else second, 24000)
     )
-    one = mlx_qwen.synthesize_reference_voice("One.", "English", b"first", "Same transcript.")[0]
-    two = mlx_qwen.synthesize_reference_voice("Two.", "English", b"second", "Same transcript.")[0]
+    one = mlx_qwen.synthesize_reference_voice("One.", "English", b"first", "Same transcript.", **BASE)[0]
+    two = mlx_qwen.synthesize_reference_voice("Two.", "English", b"second", "Same transcript.", **BASE)[0]
     np.testing.assert_array_equal(one, first)
     np.testing.assert_array_equal(two, second)
     assert len(encoded) == 2 and len(loads) == 1
@@ -131,6 +134,6 @@ def test_decoder_failure_releases_runtime_and_never_generates(monkeypatch):
     runtime.sample_rate = 24000
     monkeypatch.setattr(mlx_qwen, "_get_runtime", lambda *_args: runtime)
     with pytest.raises(GenerationError, match="Base generation failed"):
-        mlx_qwen.synthesize_reference_voice("One.", "English", b"not a WAV", "Reference.")
+        mlx_qwen.synthesize_reference_voice("One.", "English", b"not a WAV", "Reference.", **BASE)
     runtime.generate.assert_not_called()
     assert not mlx_runtime._runtime_lock.locked()

@@ -9,14 +9,13 @@ from pydantic import ValidationError
 from voices import config
 from voices.adapter.dgx_compute import execute
 from voices.adapter.ffmpeg_audio import convert_to_reference_audio
-from voices.adapter.mlx_stt import transcribe_audio
 from voices.compute import LOCAL_COMPUTE, ComputeSelection
 from voices.domain.audio_contracts import AudioIdentity
 from voices.domain.contracts import require_supported_language
+from voices.domain.engine_contracts import Engine
 from voices.domain.errors import AudioConversionError, GenerationError, InvalidInputError
 from voices.domain.revisions import require_model_revision
 from voices.domain.transcription_contracts import TranscriptionResult
-from voices.runtime_identity import get_runtime_identity
 
 
 def _read_wav(path: Path) -> bytes:
@@ -33,10 +32,12 @@ def _read_wav(path: Path) -> bytes:
 
 
 def transcribe_speech(
-    *, audio: Path, language: str, model_revision: str, compute: ComputeSelection = LOCAL_COMPUTE
+    *, audio: Path, language: str, model_revision: str, engine: Engine, compute: ComputeSelection = LOCAL_COMPUTE
 ) -> TranscriptionResult:
     """Recognize audio only; return provenance and leave source files untouched."""
-    model_id, selected_revision = compute.model("asr", model_revision)
+    # The legacy SSH lane keeps its own pins; everything else is this home's engine.
+    checkpoints = compute if compute.backend == "dgx" else engine
+    model_id, selected_revision = checkpoints.model("asr", model_revision)
     revision = require_model_revision(selected_revision)
     language = require_supported_language(language)
     try:
@@ -63,9 +64,8 @@ def transcribe_speech(
         )
         runtime, transcript = result.runtime, result.payload["transcript"]
     else:
-        runtime = get_runtime_identity()
-        draft = transcribe_audio(normalized, language, model_revision=revision, model_id=model_id)
-        transcript = draft.transcript
+        recognized = engine.recognize(audio16k=normalized, language=language, revision=revision)
+        runtime, transcript = recognized.runtime, recognized.draft.transcript
     try:
         return TranscriptionResult(
             transcript=transcript,

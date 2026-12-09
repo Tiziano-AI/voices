@@ -4,7 +4,7 @@
 
 Use when the user wants the agent to read a line, narrate a summary, or speak text with the local product.
 
-Sequence: run `voices --json doctor`, inspect saved voices with `voices --json list`, resolve a suitable existing voice with `voices --json resolve`, then use `voices say` for local playback or `voices --json render` for a saved artifact. If none fits, surface the actual choice: use the closest available voice or create a new reusable one. An empty library requires creation before speech, not silent permission to create. Return transcript, voice id, and output path when a file is rendered.
+Sequence: run `voices --json doctor`, inspect saved voices with `voices --json list` (filtered by `--language`, `--source` or `--query`), resolve a suitable existing voice with `voices --json resolve`, read its reference line with `voices --json show <voice_id>`, then use `voices say "<text>" --voice <voice_id>` for local playback or `voices --json render <voice_id>` for a saved artifact. [Direct local playback](operator-recipes.md#direct-local-playback) has the exact commands. If none fits, surface the actual choice: use the closest available voice or create a new reusable one. An empty library requires creation before speech, not silent permission to create. Return transcript, voice id, and output path when a file is rendered.
 
 ## Design one voice
 

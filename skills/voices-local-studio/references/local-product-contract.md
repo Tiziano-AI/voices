@@ -26,7 +26,9 @@ Saved voices are reference assets, not trained models.
 - global `--json`: machine-readable CLI mode; JSON goes to stdout and product-domain errors use the `error.code`, `error.message`, and `error.exit_code` envelope
 - `doctor`: inspect local readiness, library source precedence, output root, studio bundle, FFmpeg, platform/runtime, configured model IDs/revisions and observed runtime identity without loading models
 - `languages`: list supported language labels
-- `list`, `resolve`, `show`: inspect, filter, resolve, and read saved voices
+- `list`: saved voices, filtered by `--language`, `--source`, `--query` and `--limit`
+- `resolve`: turn an id, display name or unambiguous search text into one voice id
+- `show`: one voice's full record, including its reference line
 - `outputs list`, `outputs show`: inspect persisted render sidecars and WAV paths
 - `design`: create one reference voice from a VoiceDesign description
 - `design-batch`: create multiple design voices from `.jsonl` or `.txt` prompt files
@@ -63,8 +65,8 @@ provenance; a completed result does not establish audible quality.
 For direct spoken-output tasks:
 
 - start with `doctor` to verify local readiness without loading models
-- inspect the existing library with `list` and choose a suitable saved voice with `resolve`
-- use `say` for ephemeral local playback or fast audition
+- inspect the existing library with `list`, read a candidate's reference line with `show`, and choose a suitable saved voice with `resolve`
+- use `say "<text>" --voice <voice_id>` for ephemeral local playback or fast audition; without `--voice` it speaks the most recently created voice
 - if the library is empty or no voice is suitable, explain that creation is needed or offer the closest available voice; a speech-only request does not itself cover saving a new library voice
 - use `render` for persisted output with provenance or when you need a file artifact to hand back
 

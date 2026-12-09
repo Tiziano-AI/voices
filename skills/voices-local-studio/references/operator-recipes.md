@@ -35,11 +35,31 @@ Unknown transport/cancellation outcomes require
 When the user wants to hear something now:
 
 1. verify readiness with `voices --json doctor`
-2. inspect the saved library with `voices --json list`
+2. inspect the saved library with `voices --json list`, narrowed to the text's language and, when useful, to a source or a word from the id, name or description
 3. resolve a likely candidate with `voices --json resolve <id-or-name>` when the choice is not exact
-4. choose a suitable existing voice; if none fits and creation was not requested, offer the closest available voice or explain the need to create one before proceeding
-5. use `voices say ... --voice <voice_id>` for immediate playback
-6. use `voices --json render <voice_id> --text-file <path>` when a file artifact also matters
+4. read a candidate with `voices --json show <voice_id>`: `voice.reference_text` is the line the voice was saved with, and every later line continues from it. `list` cannot tell clone voices apart, because their description is only "Imported reference voice"
+5. choose a suitable existing voice; if none fits and creation was not requested, offer the closest available voice or explain the need to create one before proceeding
+6. use `voices say "<text>" --voice <voice_id>` for immediate playback
+7. use `voices --json render <voice_id> --text-file <path>` when a file artifact also matters
+
+```bash
+voices --json list --language Italian --source design --query <word> --limit 20
+voices --json resolve <id-or-name>
+voices --json show <voice_id>
+voices say "<text>" --voice <voice_id>
+```
+
+`list` returns `items` oldest first, each with `id`, `name`, `language`,
+`source_kind`, `description` and `created_at`. `say` takes the text as its one
+positional argument and `--voice` takes a voice id, not a name. Without
+`--voice`, `say` speaks the most recently created voice in the library, which
+is rarely the one meant: always name the voice.
+
+A saved voice speaks its own `language` unless `say` or `render` is given
+`--language`. That option changes only the language passed for this text: the
+voice still continues from its saved reference line, in the language it was
+saved in. Prefer a voice saved in the text's language and leave `--language`
+unset; when an override is the request, listen before relying on the result.
 
 ## Persisted render and supplied-text alignment
 

@@ -121,6 +121,7 @@ tests/test_alignment.py
 tests/test_alignment_model_selection.py
 tests/test_audio_io.py
 tests/test_cli_clone_record_smoke.py
+tests/test_cli_design_existing.py
 tests/test_cli_design_smoke.py
 tests/test_cli_entrypoint.py
 tests/test_cli_free_recording.py
@@ -217,6 +218,7 @@ web/src/styles/themes.css
 web/src/styles/voice-rack.css
 web/tests/empty-launchpad.spec.ts
 web/tests/run-e2e.mjs
+web/tests/studio-batch.spec.ts
 web/tests/studio-board-large.spec.ts
 web/tests/studio-board-identity.spec.ts
 web/tests/studio-board.spec.ts

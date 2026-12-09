@@ -16,10 +16,10 @@ preview you heard rather than generating it again.
 [Commands](#command-reference) · [Agent plugin](PLUGIN.md) ·
 [Development](devtools/README.md)
 
-## Release 0.3.0
+## Release 0.4.0
 
-Adds DGX compute and recovery without replay or fallback. Microphone behavior,
-quality and recognition accuracy need separate acceptance.
+Designs voices from who speaks and a typical line; dry runs say what a real
+run would save. Needs Python 3.15. Voice quality needs your own listening.
 
 ## Requirements
 

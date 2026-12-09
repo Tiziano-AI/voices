@@ -24,7 +24,7 @@ quality and recognition accuracy need separate acceptance.
 ## Requirements
 
 - Apple Silicon Mac
-- Python `>=3.14.10,<3.15` ([security fixes](https://www.python.org/downloads/release/python-31410/)); `.python-version` selects `3.14.10`
+- Python `>=3.15.2,<3.16` ([security fixes](https://www.python.org/downloads/release/python-3152/)); `.python-version` selects `3.15.2`
 - [uv](https://docs.astral.sh/uv/getting-started/installation/)
 - [pnpm](https://pnpm.io/installation) and Node.js for source builds; `web/package.json` selects their versions
 - FFmpeg on `PATH` for audio import/review, recording, `transcribe` and `align`

@@ -351,6 +351,10 @@ def test_startup_unreadable_job_folder_reserves_capacity_until_recovered(base, m
     assert any(first.id in str(problem.folder) for problem in jobs2.problems)
     with pytest.raises(JobQueueFullError):
         jobs2.submit(SECOND, client_key="two")
+    # Byte-bounded limits also reserve conservative failure headroom for unreadable job folders.
+    tight_bytes = runner(base, FakeEngine(), limits=JobLimits(open_jobs=4, takes=4, take_bytes=42_174))
+    with pytest.raises(JobQueueFullError):
+        tight_bytes.submit(SECOND, client_key="two")
     assert [path.name for path in (base / "jobs").iterdir()] == [first.id]
 
     monkeypatch.undo()

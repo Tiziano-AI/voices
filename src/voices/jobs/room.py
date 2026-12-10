@@ -186,17 +186,17 @@ class TakeRoom:
             raise JobQueueFullError(f"{refusal} {RECEIPTS_HELD}" if receipts_full else refusal)
 
     def _unreadable_sizes(self, counted: set[str] | frozenset[str]) -> dict[str, int]:
-        """Count unreadable job folders still on disk so they reserve room until removed or reloaded."""
+        """Count unreadable job folders with conservative failure headroom until removed or reloaded."""
         found: dict[str, int] = {}
         for name in sorted(self._book.unreadable_jobs() - counted):
             try:
                 with self._book.recording():
-                    found[name] = self._book.store.size(name)
+                    found[name] = self._book.store.size(name) + MAX_RECEIPT_BYTES
             except JobNotFoundError:
                 continue
             except Exception as error:
                 if isinstance(error.__cause__, OSError) and error.__cause__.errno in (errno.ENOTDIR, errno.ELOOP):
-                    found[name] = 0
+                    found[name] = MAX_RECEIPT_BYTES
                     continue
                 raise
         return found

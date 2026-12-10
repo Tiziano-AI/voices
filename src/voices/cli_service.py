@@ -52,7 +52,7 @@ _monotonic = time.monotonic  # The watch's clock and pause, which tests replace.
 _sleep = time.sleep
 _kernel: Callable[[], Kernel] = Kernel  # The service's place and the kernel's records of it, which tests replace.
 _ENDED: Final = frozenset(("failed", "stopped", "restarting"))
-_ACTIVE_UNIT: Final = frozenset(("active", "activating", "deactivating", "reloading"))
+_STOPPED_UNIT: Final = frozenset(("inactive", "failed"))
 _JOURNAL: Final = f"`journalctl --user -u {UNIT}` says why."
 
 service_app = typer.Typer(help="Install, start, stop and look after the Voices service of a DGX Spark.")
@@ -281,9 +281,10 @@ def _unit_lock(unit: UserUnit, *, action: str) -> Iterator[None]:
         )
     try:
         shown = unit.show()
-        if shown.active in _ACTIVE_UNIT:
+        if shown.active not in _STOPPED_UNIT:
+            state_label = shown.active or "in an unknown state"
             raise ServiceRunningError(
-                f"{UNIT} is {shown.active}, so it stays as it is: stop it with `voices service stop` before {action}."
+                f"{UNIT} is {state_label}, so it stays as it is: stop it with `voices service stop` before {action}."
             )
         recorded = peek(state)
         if recorded is not None:

@@ -211,3 +211,25 @@ def test_stop_time_settle_bounds_manager_lookup_and_counts_it_against_budget(
     assert isinstance(expired, Kept) and seen_timeouts == [25.0]
     assert systemctl.run_systemctl(["show", "voices.service"], timeout=0.0).status is None
     assert unit_facts(timeout=0.0).reason.startswith("systemd cannot be asked")
+
+
+def test_delayed_retry_wake_past_budget_sends_no_late_release(tmp_path: Path, state: SparkState) -> None:
+    from fakes.slot_host import wait
+
+    tree, host = Tree(tmp_path), FakeSlotHost(tmp_path / "home")
+    mine = _record(state)
+    host.claim("voices", mine.grant)
+    host.inject("release", wait("host_changing", "restoring"))
+    who = _control(tree)
+    clock = Clock()
+
+    def oversleep(_seconds: float) -> None:
+        clock.now += 26.0  # Wake past the 25 s deadline after a host wait.
+
+    outcome = settle_after_stop(
+        tree.kernel, state, host.cli(timeout=1.0), within=25.0, clock=clock, sleep=oversleep, **who
+    )
+    assert isinstance(outcome, Kept) and outcome.grant == mine.grant
+    assert [c["operation"] for c in host.calls()] == ["release"]  # Only the t=0 attempt; never a t=26 s release.
+    note = last_settle(state)
+    assert note is not None and note.pending and not note.released and peek(state) == mine

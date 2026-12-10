@@ -1,15 +1,13 @@
-"""The DGX Spark service's seam to the kernel: its place ``C``, the kernel's records of each process, the boot it is
-in, and the one way the service dies on purpose.
+"""The DGX Spark service's seam to the kernel: its place ``C``, process records, boot id and deliberate exit.
 
-``C`` is ``user.slice/user-<uid>.slice/user@<uid>.service/app.slice/voices.service`` on the cgroup2 mount at
-``/sys/fs/cgroup``. ``C/service`` holds the service and every helper it starts, ``C/worker-<G>`` the worker of grant
-``G`` and all it starts, ``C/.control`` systemd's stop-time command. Every read and write goes from the mount's root
-down one name at a time, never through a link and never off that mount. A record that cannot be read whole, or does
-not read as the kernel writes it, is :class:`Unreadable`, never an empty answer. A cgroup is :class:`Absent` only
-when the kernel says its name is missing from a parent that was opened on the mount. Tests point the mount and
-``/proc`` at made-up trees.
+``C`` is ``user.slice/user-<uid>.slice/user@<uid>.service/app.slice/voices.service`` on ``/sys/fs/cgroup``.
+``C/service`` holds the service and helpers, ``C/worker-<G>`` grant ``G``'s worker, ``C/.control`` stop-post.
+Every read and write walks from the mount root without following symlinks or crossing mounts. Unreadable or
+malformed records return :class:`Unreadable` (``transient=True`` for retryable OS errors); :class:`Absent` means
+the kernel reported ENOENT inside a verified parent on the mount.
 """
 
+import errno
 import os
 import re
 import stat
@@ -21,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, NoReturn
 
+from voices.spark.grant import lasting
 from voices.spark.slot_cli import GRANT
 
 CGROUP_ROOT: Final = Path("/sys/fs/cgroup")
@@ -61,8 +60,7 @@ def boottime() -> float:
 
 
 def die(reason: str) -> NoReturn:
-    """End the service at once with exit status 70, never through an exception (the queue maps exceptions to a failed
-    job): its custody can no longer be told for certain. systemd runs the stop-time settle, then starts it again."""
+    """Exit 70 at once via ``os._exit`` so systemd settles and restarts."""
     try:
         os.write(2, f"voices: {reason}. The service ends so that systemd settles its grant.\n".encode())
     finally:
@@ -74,6 +72,7 @@ class Unreadable:
     """A kernel record that could not be read whole, or does not read as the kernel writes it. Never empty."""
 
     reason: str
+    transient: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,7 +155,7 @@ class Kernel:
                         if entry.is_dir(follow_symlinks=False):
                             found.append(entry.name)
             except OSError as error:
-                return Unreadable(f"{self.path(branch)} cannot be listed: {_said(error)}")
+                return Unreadable(f"{self.path(branch)} cannot be listed: {_said(error)}", transient=_transient(error))
             return tuple(sorted(found))
 
     def kill(self, branch: str) -> Absent | Unreadable | None:
@@ -254,7 +253,9 @@ class Kernel:
         try:
             fd = os.open(self.root, _DIRECTORY)
         except OSError as error:
-            return Unreadable(f"the cgroup2 mount at {self.root} cannot be checked: {_said(error)}")
+            return Unreadable(
+                f"the cgroup2 mount at {self.root} cannot be checked: {_said(error)}", transient=_transient(error)
+            )
         try:
             table = (self.proc / "self" / "mountinfo").read_text(encoding="utf-8")
             device = os.fstat(fd).st_dev
@@ -280,7 +281,10 @@ class Kernel:
             opened, fd = fd, -1
             return opened, device, mnt_id
         except (OSError, UnicodeDecodeError) as error:
-            return Unreadable(f"the cgroup2 mount at {self.root} cannot be checked: {_said(error)}")
+            return Unreadable(
+                f"the cgroup2 mount at {self.root} cannot be checked: {_said(error)}",
+                transient=isinstance(error, OSError) and _transient(error),
+            )
         finally:
             if fd >= 0:
                 os.close(fd)
@@ -310,7 +314,7 @@ class Kernel:
             opened, fd = fd, None
             return opened, root_mnt
         except OSError as error:
-            return Unreadable(f"{where} cannot be opened as a directory: {_said(error)}")
+            return Unreadable(f"{where} cannot be opened as a directory: {_said(error)}", transient=_transient(error))
         finally:
             if fd is not None:
                 os.close(fd)
@@ -324,13 +328,13 @@ class Kernel:
             try:
                 fd = os.open(name, _READ, dir_fd=directory)
             except OSError as error:
-                return Unreadable(f"{where} cannot be opened: {_said(error)}")
+                return Unreadable(f"{where} cannot be opened: {_said(error)}", transient=_transient(error))
             try:
                 if not _on_mount(fd, directory, self.proc, root_mnt):
                     return Unreadable(f"{where} is not a cgroup file")
                 return _whole(fd, where)
             except OSError as error:
-                return Unreadable(f"{where} could not be read whole: {_said(error)}")
+                return Unreadable(f"{where} could not be read whole: {_said(error)}", transient=_transient(error))
             finally:
                 os.close(fd)
 
@@ -339,11 +343,11 @@ class Kernel:
         try:
             fd = os.open(where, _READ)
         except OSError as error:
-            return Unreadable(f"{where} cannot be opened: {_said(error)}")
+            return Unreadable(f"{where} cannot be opened: {_said(error)}", transient=_transient(error))
         try:
             return _whole(fd, str(where))
         except OSError as error:
-            return Unreadable(f"{where} could not be read whole: {_said(error)}")
+            return Unreadable(f"{where} could not be read whole: {_said(error)}", transient=_transient(error))
         finally:
             os.close(fd)
 
@@ -391,6 +395,10 @@ def _lines(data: bytes) -> list[bytes] | None:
     if not data:
         return []
     return data[:-1].split(b"\n") if data.endswith(b"\n") else None
+
+
+def _transient(error: OSError) -> bool:
+    return error.errno != errno.ENOENT and not lasting(error)
 
 
 def _said(error: BaseException) -> str:

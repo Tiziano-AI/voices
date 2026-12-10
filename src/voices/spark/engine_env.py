@@ -10,6 +10,7 @@ import json
 import os
 import re
 import stat
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
@@ -372,14 +373,13 @@ def _receipt(fields: object) -> Receipt | None:
 
 
 def _valid_interpreter(value: object) -> bool:
-    return (
-        isinstance(value, str)
-        and value.startswith("/")
-        and not value.startswith("//")
-        and value != "/"
-        and not any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
-        and os.path.normpath(value) == value
-    )
+    if not isinstance(value, str) or not value.startswith("/") or value.startswith("//") or value == "/":
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return not any(unicodedata.category(ch) == "Cc" for ch in value) and os.path.normpath(value) == value
 
 
 def _installing_marker(fields: object, folder_info: os.stat_result, lock: Lock) -> InstallingMarker | None:

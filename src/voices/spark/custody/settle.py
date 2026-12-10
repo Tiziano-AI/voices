@@ -1,23 +1,13 @@
-"""The dead-instance proof on the DGX Spark: settling the grant a stopped or crashed service left, from each of its
-three callers, and the two states a stopped service is in.
+"""Dead-instance settlement on DGX Spark from each caller (stop-post, next start, operator) and stopped states.
 
-The proof is the census (:mod:`voices.spark.custody.census`) under the service lock. The callers differ in how they
-establish that they look at ``C``, and in the order they act:
+Under ``model.lock``, each caller proves ``C`` empty via :mod:`voices.spark.custody.census`:
+- **Stop-time settle** (``--after-stop``): authenticates in ``C/.control``, kills every other branch until locked,
+  proves census, releases/reconciles ``G``, removes record; never raises.
+- **Next start**: authenticates alone in ``C/service``, locks, proves census (never killing), returns :class:`Started`.
+- **Operator settle**: refused while locked, reads ``C`` from outside without killing.
 
-- **The stop-time settle** (``voices service settle --after-stop``, the unit's ``ExecStopPost``) authenticates as the
-  unit's control process in ``C/.control``; writes ``cgroup.kill`` into ``C/service`` and every other branch but its
-  own; only then takes the lock, which a live worker still held; proves the census with ``.control`` holding itself
-  alone; releases exactly the recorded grant and removes the record. It alone kills. It never raises, so systemd sees
-  it end well, and its answer says what it could not prove.
-- **The next start** authenticates as the unit's main process, alone in ``C/service``, before it starts any helper;
-  then takes the lock and proves the census, never killing. Anything but :class:`Started` means: do not serve.
-- **The operator's settle** (``voices service settle``) is refused while the service runs, since it holds the lock;
-  then it reads ``C`` from outside, never killing.
-
-A record from an earlier boot skips the census: its processes cannot be alive. A release is retried every quarter
-second within the caller's budget. The host's ``released`` for exactly ``G`` is the acknowledgement; from then on only
-local clean-up is retried. Whoever obtains it notes the release time beside the record. Nothing promises a release
-ever happens, so a stopped service is in one of two :class:`Stopped` states.
+An earlier-boot record skips the census. Releases retry every 0.25 s within budget; host ``released`` acknowledges
+``G``, after which only local cleanup is retried and the settle time is noted beside the record.
 """
 
 import os
@@ -232,6 +222,7 @@ def _settle(
     record = store.recorded()
     if record is None:
         if require_census:
+            last_settle(store.state)  # Validate any existing settle note before readiness (corrupt -> 78, EIO -> 75).
             answer = census(kernel, own)
             if not isinstance(answer, ProvedEmpty):
                 return Kept(None, answer.reason)
@@ -289,6 +280,9 @@ def _reconcile_pending(
             return _kept(kernel, store, record, reason, pending=True)
         if pause:
             sleep(pause)
+            if clock() + cli.timeout > deadline:
+                reason = _status_unresolved(record.grant, status, fallback=fallback)
+                return _kept(kernel, store, record, reason, pending=True)
         status = cli.status()
         if isinstance(status, SlotStatus):
             if status.state == "held" and status.grant == record.grant:
@@ -327,6 +321,8 @@ def _release(
             return _kept(kernel, store, record, _host_said(answer), pending=True)
         if pause:
             sleep(pause)
+            if clock() + cli.timeout > deadline:
+                return _kept(kernel, store, record, _host_said(answer), pending=True)
         answer = cli.release(record.grant)
         if isinstance(answer, SlotUncertain):
             reconciled = _reconcile_pending(

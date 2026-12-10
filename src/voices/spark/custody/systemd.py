@@ -85,11 +85,14 @@ def unit_facts(run: Systemctl | None = None, *, timeout: float | None = None) ->
 def check_service_place(
     kernel: Kernel, *, environ: Mapping[str, str] = os.environ, facts: Facts = unit_facts, pid: int | None = None
 ) -> str | Unreadable | None:
-    """Why this process may not serve, :class:`Unreadable` when manager identity cannot be read for now, or None: it
-    must be in ``C/service`` by the kernel's record and its only member, named by systemd's exec and invocation ids,
-    and be the manager's main process of that invocation. Call it before starting any helper."""
+    """Why this process may not serve, :class:`Unreadable` when kernel/manager evidence is transiently unreadable,
+    or None: it must be in ``C/service`` by the kernel's record and its only member, named by systemd's exec and
+    invocation ids, and be the manager's main process of that invocation. Call it before starting any helper."""
     me = os.getpid() if pid is None else pid
-    why = _placed(kernel, SERVICE, me, environ, alone=True)
+    placed = _placed(kernel, SERVICE, me, environ, alone=True)
+    if isinstance(placed, Unreadable):
+        return placed
+    why = placed
     if why is None:
         answer = facts()
         if isinstance(answer, Unreadable):
@@ -107,11 +110,14 @@ def check_service_place(
 def check_stop_post_place(
     kernel: Kernel, *, environ: Mapping[str, str] = os.environ, facts: Facts = unit_facts, pid: int | None = None
 ) -> str | Unreadable | None:
-    """Why this process may not act as the unit's stop-time command, :class:`Unreadable` when manager identity cannot
-    be read for now, or None: it must be in ``C/.control`` by the kernel's record, named by systemd's exec and
-    invocation ids, and be the manager's control process of that invocation. Only then may it kill what is left."""
+    """Why this process may not act as the unit's stop-time command, :class:`Unreadable` when kernel/manager evidence
+    is transiently unreadable, or None: it must be in ``C/.control`` by the kernel's record, named by systemd's exec
+    and invocation ids, and be the manager's control process of that invocation. Only then may it kill what is left."""
     me = os.getpid() if pid is None else pid
-    why = _placed(kernel, CONTROL, me, environ, alone=False)
+    placed = _placed(kernel, CONTROL, me, environ, alone=False)
+    if isinstance(placed, Unreadable):
+        return placed
+    why = placed
     if why is None:
         answer = facts()
         if isinstance(answer, Unreadable):
@@ -126,20 +132,24 @@ def check_stop_post_place(
     )
 
 
-def _placed(kernel: Kernel, branch: str, pid: int, environ: Mapping[str, str], *, alone: bool) -> str | None:
+def _placed(
+    kernel: Kernel, branch: str, pid: int, environ: Mapping[str, str], *, alone: bool
+) -> str | Unreadable | None:
     """What the kernel and the environment say against ``pid`` running in ``C/branch`` as systemd started it."""
     unmounted = kernel.mounted()
     if unmounted is not None:
-        return unmounted.reason
+        return unmounted if unmounted.transient else unmounted.reason
     where = kernel.cgroup_of()
     if isinstance(where, Unreadable):
-        return where.reason
+        return where if where.transient else where.reason
     if where != kernel.path(branch):
         return f"the kernel has it in {where}"
     if alone:
         members = kernel.members(branch)
         if not isinstance(members, tuple):
-            return members.reason if isinstance(members, Unreadable) else f"{members.path} is missing"
+            if isinstance(members, Unreadable):
+                return members if members.transient else members.reason
+            return f"{members.path} is missing"
         if members != (pid,):
             return f"{kernel.path(branch)} holds processes {', '.join(map(str, members)) or 'none'}, not it alone"
     if environ.get(_EXEC_PID) != str(pid) or not environ.get(_INVOCATION):

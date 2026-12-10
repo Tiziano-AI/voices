@@ -304,7 +304,10 @@ class Launch:
         stuck = f"starting the speech engine did not return within {within:g} s"
         timer = threading.Timer(within, self._exit, (stuck,))
         timer.daemon = True
-        timer.start()
+        try:
+            timer.start()
+        except BaseException as error:
+            self.not_started(f"its start watchdog could not be started ({error})")
         try:
             return self._popen(argv, close_fds=True, process_group=0, umask=0o077, **options)
         except BaseException as error:

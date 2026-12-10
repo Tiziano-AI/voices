@@ -296,6 +296,25 @@ def test_pre_spawn_worker_root_failure_releases_grant_instead_of_stranding_launc
     assert rig.recorded() is None
 
 
+def test_timer_start_failure_before_popen_releases_grant(rig: LaneRig, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    real_start = threading.Timer.start
+
+    def fail_worker_timer(self: threading.Timer) -> None:
+        if self.args and str(self.args[0]).startswith("starting the speech engine"):
+            raise RuntimeError("can't start new thread")
+        real_start(self)
+
+    monkeypatch.setattr(threading.Timer, "start", fail_worker_timer)
+    lane = rig.lane()
+    with pytest.raises(GenerationError, match="The speech engine was not started"):
+        lane.ensure_worker(attempt("design"))
+    eventually(lambda: lane.custody.held is None)
+    assert rig.spawned == [] and len(rig.grants("reserve")) == 1 and rig.grants("release") == rig.grants("reserve")
+    assert rig.recorded() is None
+
+
 def test_unreadable_settle_note_and_prerelease_vacant_do_not_bypass_holdoff(
     rig: LaneRig, monkeypatch: pytest.MonkeyPatch
 ) -> None:

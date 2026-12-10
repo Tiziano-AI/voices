@@ -266,6 +266,32 @@ def test_transient_manager_unavailability_exits_75_without_slot_calls(rig: LaneR
     assert "Failed to connect to bus" in words and rig.calls() == []
 
 
+def test_corrupt_settle_note_without_grant_is_refused_with_78(rig: LaneRig):
+    from voices.spark.custody.grant_store import SETTLE
+
+    (rig.state.spark / SETTLE).write_text("{", encoding="utf-8")
+    words = refused(Service(rig, studio(lambda _client: None)))
+    assert "settle" in words.lower() and rig.calls() == [] and rig.notified == []
+
+
+def test_transient_cgroup_procs_io_error_exits_75_without_slot_calls(rig: LaneRig, monkeypatch: pytest.MonkeyPatch):
+    from voices.spark.custody import seam
+
+    svc = Service(rig, studio(lambda _client: None))
+    procs = rig.tree.kernel.root / rig.tree.kernel.place / "service" / "cgroup.procs"
+    procs_ino = procs.stat().st_ino
+    real_read = seam.os.read
+
+    def fail_procs(fd: int, n: int) -> bytes:
+        if os.fstat(fd).st_ino == procs_ino:
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_read(fd, n)
+
+    monkeypatch.setattr(seam.os, "read", fail_procs)
+    words = again(svc)
+    assert "Input/output error" in words and rig.calls() == []
+
+
 @pytest.mark.parametrize("sig", ["SIGTERM", "SIGINT"])
 def test_serve_exits_zero_immediately_on_stop_signal_during_blocked_startup(sig: str):
     import signal

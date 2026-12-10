@@ -235,3 +235,12 @@ def test_install_and_uninstall_hold_service_lock_across_unit_mutation(
 
     monkeypatch.setattr("voices.spark.systemctl.run_systemctl", check_locked_disable)
     assert run("service", "uninstall")[0] == 0 and uninstall_locked == [True] and not spark.unit_file.exists()
+
+
+def test_install_refuses_maintenance_cleaning_unit_state(spark: FakeSystemd) -> None:
+    from spark_cli_rig import Shown
+
+    spark.now = Shown("maintenance", "cleaning", "")
+    status, doc = run("service", "install")
+    assert status == 2 and doc["error"]["code"] == "service_running"
+    assert "maintenance" in doc["error"]["message"] and not spark.unit_file.exists()

@@ -19,7 +19,7 @@ from voices.config import get_library_path
 from voices.spark import grant
 from voices.spark.custody.sentinel import DGX_STATE, NOTICE
 from voices.spark.engine_env import ENGINE, EngineReport, inspect_engine
-from voices.spark.lane_setup import ENGINES, MAIN, ROLE_WORDS
+from voices.spark.lane_setup import CONFINE, ENGINES, MAIN, ROLE_WORDS
 from voices.spark.slot_cli import PYTHON, SERVE_PY
 from voices.studio_bundle import studio_bundle_path
 
@@ -44,6 +44,7 @@ class SparkPlaces:
     worker_engines: Path
     web_dist: Path
     port: int = PORT
+    worker_confine: Path = CONFINE
 
     @classmethod
     def default(cls) -> "SparkPlaces":
@@ -60,6 +61,7 @@ class SparkPlaces:
             worker_main=MAIN,
             worker_engines=ENGINES,
             web_dist=studio_bundle_path(),
+            worker_confine=CONFINE,
         )
 
     @property
@@ -110,7 +112,9 @@ def check(places: SparkPlaces, which: Callable[[str], str | None] = shutil.which
         places=places,
         ffmpeg=which("ffmpeg"),
         engine=inspect_engine(places.engine),
-        worker_files=tuple((path, path.is_file()) for path in (places.worker_main, places.worker_engines)),
+        worker_files=tuple(
+            (path, path.is_file()) for path in (places.worker_main, places.worker_engines, places.worker_confine)
+        ),
         checkpoints=find_checkpoints(SPARK, places.hub),
         studio_bundle=(places.web_dist / "index.html").is_file(),
     )

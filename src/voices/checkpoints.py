@@ -6,7 +6,7 @@ hub folder: the Mac from the shared Hugging Face cache, the DGX Spark by path an
 ``models--<org>--<name>/trees/<revision>.json`` every file that revision has and its size. A checkpoint is whole
 (``complete``) when ``snapshots/<revision>/`` there holds each of those files at that size, ``incomplete`` when it
 lacks some, ``unrecorded`` when the snapshot is there but no usable record says what it should hold, and
-``missing`` when there is no snapshot. Voices reads that record only through the client and never writes one.
+``missing`` when there is no snapshot. Voices reads that record in one read and never writes one.
 
 :func:`complete_snapshots` runs the client again, at exactly the pinned commit and never a branch such as ``main``,
 for each checkpoint that is not whole: it records the revision if it is not recorded and fetches only the files the
@@ -16,12 +16,14 @@ that folder is DGX's, so it is never created there. ``docs/spark-engine.md`` own
 """
 
 import errno
+import json
 import os
+import re
 import stat
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Literal
+from typing import Final, Literal, cast
 
 import huggingface_hub.constants
 
@@ -32,6 +34,8 @@ from voices.home import Home
 
 SPARK_HUB: Final = Path("~/.local/share/dgx/models/hub")
 NAMED: Final = 3  # Files named in words; the JSON names every one.
+_TREE_FORMAT_VERSION: Final = 1
+_XET_HASH: Final = re.compile(r"[0-9a-f]{64}")
 
 # Fetch one checkpoint at one full commit into a hub folder; return the snapshot folder it landed in.
 Download = Callable[[str, str, Path], Path]
@@ -181,33 +185,47 @@ def downloads_disabled() -> bool:
 
 
 def _recorded(hub: Path, pin: ModelPin) -> dict[str, int] | None:
-    """Each file the client recorded for the pinned revision and its size, read offline through the client; None
-    when there is no record, or one Voices cannot trust: empty, a path leaving the snapshot, or a size not a count."""
-    from huggingface_hub import get_cached_repo_tree  # The client's file layer, imported only when reading.
-    from huggingface_hub.errors import CachedRepoTreeNotFoundError
-
+    """Each file the hub recorded for the pinned revision and its size, from one authoritative read of
+    ``trees/<revision>.json``; None when absent or unusable (empty, wrong format, invalid path/size/xet hash).
+    Transient I/O failures propagate so startup can retry."""
     tree_path = snapshot_folder(hub, pin).parents[1] / "trees" / f"{pin.revision}.json"
     try:
-        tree_path.read_bytes()
+        raw = tree_path.read_bytes()
     except FileNotFoundError:
         return None
     except OSError as error:
-        if error.errno in (errno.ENOTDIR, errno.ELOOP):
+        if error.errno in (errno.ENOTDIR, errno.ELOOP, errno.EISDIR):
             return None
         raise
+    return _parse_tree_cache(raw)
+
+
+def _parse_tree_cache(raw: bytes) -> dict[str, int] | None:
     try:
-        files = get_cached_repo_tree(pin.model_id, revision=pin.revision, cache_dir=hub)
-        recorded: dict[str, int] = {}
-        for entry in files:
-            path, size = entry.path, entry.size
-            inside = (
-                isinstance(path, str) and "\0" not in path and all(p not in ("", ".", "..") for p in path.split("/"))
-            )
-            if not inside or type(size) is not int or size < 0:
-                return None
-            recorded[path] = size
-    except CachedRepoTreeNotFoundError, AttributeError, KeyError, TypeError, ValueError:
+        parsed: object = json.loads(raw.decode("utf-8"))
+    except UnicodeDecodeError, ValueError, RecursionError:
         return None
+    if not isinstance(parsed, dict):
+        return None
+    doc = cast(dict[str, object], parsed)
+    if type(doc.get("format_version")) is not int or doc["format_version"] != _TREE_FORMAT_VERSION:
+        return None
+    files = doc.get("files")
+    if not isinstance(files, dict):
+        return None
+    recorded: dict[str, int] = {}
+    for path, info in cast(dict[object, object], files).items():
+        if not isinstance(path, str) or "\0" in path or any(part in ("", ".", "..") for part in path.split("/")):
+            return None
+        if not isinstance(info, dict):
+            return None
+        entry = cast(dict[str, object], info)
+        size, blob_id, xet_hash = entry.get("size"), entry.get("blob_id"), entry.get("xet_hash")
+        if type(size) is not int or size < 0 or not isinstance(blob_id, str):
+            return None
+        if xet_hash is not None and (not isinstance(xet_hash, str) or _XET_HASH.fullmatch(xet_hash) is None):
+            return None
+        recorded[path] = size
     return recorded or None
 
 

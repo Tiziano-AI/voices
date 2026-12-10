@@ -24,16 +24,16 @@ time is up make room, and past the bounds new work is refused instead.
 """
 
 import threading
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from voices.domain.errors import JobQueueFullError
+from voices.domain.errors import JobQueueFullError, JobRecordError
 from voices.jobs.book import JobBook
 from voices.jobs.model import FAILURE_RECORD_BYTES, Job
-from voices.jobs.receipts import MAX_RECEIPT_BYTES, receipt_bytes
+from voices.jobs.receipts import MAX_RECEIPT_BYTES, receipt_bytes, receipt_name
 from voices.jobs.retire import resume, retire
 from voices.jobs.store import encode
 from voices.jobs.takes import (
@@ -71,7 +71,7 @@ class TakeRoom:
         self._budget = threading.Lock()  # Guards what is reserved; taken inside ``lock``, the book's lock inside it.
         self._admitted: dict[str, _Arriving] = {}  # Jobs admitted and still being written.
         self._unsure: dict[str, _Arriving] = {}  # Jobs whose write raised, until their client key settles them.
-        self._growing: dict[str, tuple[int, int]] = {}  # Kept jobs growing -> (their bytes then, bytes they add).
+        self._growing: dict[str, tuple[int, int, int]] = {}  # Kept jobs -> (disk bytes, disk growth, receipt growth).
 
     @contextmanager
     def admitting(self, job: Job, blobs: Mapping[str, bytes]) -> Iterator[None]:
@@ -104,35 +104,38 @@ class TakeRoom:
                     self._unsure[job.id] = arriving
 
     @contextmanager
-    def growing(self, before: Job, after: Job, audio: int, refusal: str) -> Iterator[None]:
-        """Reserve room for a kept job to become ``after`` (a stage's take or result recorded), with ``audio`` bytes
-        of its take not yet written, until the caller has recorded it; every other admission or growth counts it
-        meanwhile, and the captured files it frees count until they are gone. Past the room, refuse with
-        ``refusal`` (:class:`JobQueueFullError`); past what its receipt can hold, with
-        :class:`~voices.jobs.takes.RecordTooLargeError`. Other kinds are not bounded."""
-        reserved = before.kind in KEEPING_KINDS
-        if reserved:
-            _require_receipt(receipt_bytes(after), after)
-            grows = audio + max(0, len(encode(after)) - len(encode(before))) + RECORD_SLACK
-            with self.lock:
+    def growing(self, job_id: str, project: Callable[[Job], Job], audio: int, refusal: str) -> Iterator[None]:
+        """Reserve disk and receipt room for ``job_id``'s next state ``project(current)`` under ``lock``, holding the
+        reservation until the caller commits; every concurrent export or admission sees the reserved bytes."""
+        reserved = False
+        with self.lock:
+            before = self._book.get(job_id)
+            reserved = before.kind in KEEPING_KINDS
+            if reserved:
+                after = project(before)
+                _require_receipt(receipt_bytes(after), after)
+                receipt_growth = max(0, receipt_bytes(after) - receipt_bytes(before)) + RECORD_SLACK
+                grows = audio + max(0, len(encode(after)) - len(encode(before))) + RECORD_SLACK
                 with self._book.recording():
                     kept = self._book.store.size(before.id)
                 self._fit(grows, new=False, spare=before.id, refusal=refusal)
                 with self._budget:
-                    self._growing[before.id] = (kept, grows)
+                    self._growing[before.id] = (kept, grows, receipt_growth)
         try:
             yield
         finally:
             if reserved:
                 with self._budget:
-                    del self._growing[before.id]
+                    self._growing.pop(job_id, None)
 
     def grow(self, before: Job, noted: Job, audio: int, refusal: str) -> None:
         """Make room for a kept job to record an intent (``noted``), then the result in its place, and ``audio`` bytes
-        of the intent's own WAV, or refuse as :meth:`growing` does; call it holding ``lock`` until it is recorded."""
+        of the intent's own WAV, counting any in-flight stage receipt growth; call it holding ``lock``."""
         if before.kind in KEEPING_KINDS:
             growth = max(0, len(encode(noted)) - len(encode(before)))  # Again once the result replaces the intent.
-            _require_receipt(receipt_bytes(noted) + growth, noted)
+            with self._budget:
+                pending_receipt = self._growing.get(before.id, (0, 0, 0))[2]
+            _require_receipt(receipt_bytes(noted) + growth + pending_receipt, noted)
             self._fit(2 * growth + audio, new=False, spare=before.id, refusal=refusal)
 
     def purge(self) -> None:
@@ -155,7 +158,7 @@ class TakeRoom:
         with self._book.recording():
             sizes = {job.id: self._book.store.size(job.id) for job in takes}
         for job in takes:
-            before, grows = growing.get(job.id, (0, 0))
+            before, grows, _receipt = growing.get(job.id, (0, 0, 0))
             sizes[job.id] = max(sizes[job.id], before + grows) + _failures(job)
         arriving = [found.size for job_id, found in reserved.items() if found.size is not None and job_id not in sizes]
         count = len(takes) + len(arriving) + len(lingering) + new
@@ -175,7 +178,7 @@ class TakeRoom:
         if refusal is not None and (count > self._limits.takes or total > self._limits.take_bytes):
             raise JobQueueFullError(f"{refusal} {RECEIPTS_HELD}" if receipts_full else refusal)
 
-    def _reserved(self) -> tuple[dict[str, _Arriving], dict[str, tuple[int, int]]]:
+    def _reserved(self) -> tuple[dict[str, _Arriving], dict[str, tuple[int, int, int]]]:
         """The jobs admitted and not yet shown, the ones whose write raised among them while their key has not
         settled them, and the kept jobs growing."""
         with self._budget:
@@ -185,11 +188,34 @@ class TakeRoom:
             return {**self._unsure, **self._admitted}, dict(self._growing)
 
     def _receipts_kept(self, now: datetime) -> int:
-        """Drop every receipt whose time is up, durably; return how many are still kept."""
+        """Drop every expired receipt durably; count all remaining receipt files on disk, including unreadable ones,
+        reclaiming an unindexed file only after reading it establishes expiry."""
         for receipt in self._book.kept_receipts():
             if receipt.since + self._keep <= now:
                 self._book.drop_receipt(receipt)
-        return len(self._book.kept_receipts())
+        indexed = {receipt_name(receipt.id) for receipt in self._book.kept_receipts()}
+        with self._book.recording():
+            on_disk = self._book.receipts.names()
+        for name in sorted(on_disk - indexed):
+            try:
+                found = self._book.receipts.read_one(name)
+            except JobRecordError:
+                continue
+            if (
+                found.since + self._keep <= now
+                and not self._book.has_job(found.id)
+                and not self._book.has_open(found.client_key)
+            ):
+                with self._book.recording():
+                    self._book.receipts.remove(found.id)
+                self._book.aside.clear_unreadable(name)
+                on_disk.discard(name)
+        return len(indexed | on_disk)
+
+
+def fits_receipt(job: Job) -> bool:
+    """Whether ``job``'s receipt plus remaining per-stage failure headroom stays within ``MAX_RECEIPT_BYTES``."""
+    return receipt_bytes(job) + _failures(job) <= MAX_RECEIPT_BYTES
 
 
 def _failures(job: Job) -> int:

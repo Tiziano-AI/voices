@@ -1,24 +1,13 @@
 """One attempt at one stage: its worker, its engine call, keeping its take and publishing it.
 
-The runner hands :class:`StageRunner` the next stage of the job at the head of the queue as an
-:class:`~voices.jobs.lane.Attempt`. A stage that needs a model first proves the store still writes, then asks the
-lane for a worker (the DGX Spark's; the Mac has no lane), is recorded ``running`` and makes one engine call through
-an engine that asks the attempt's latch first (``voices.jobs.latch``), so a cancelled job's call is refused before
-it starts: a failed call fails the stage, and a call the lane ended goes back to the queue. Its take is then written
-to the job's folder and recorded, and a kind that publishes marks the stage ``publishing`` and publishes it as
-``<job>.<stage>``; from that mark on the publication always finishes, and a published stage is never run again.
-Once a stage has ended, the captured files no stage left to run reads are removed.
+:class:`StageRunner` runs an :class:`~voices.jobs.lane.Attempt`: probes the store, acquires a Spark worker when
+needed, marks the stage ``running``, invokes the engine behind ``voices.jobs.latch``, writes and records its take,
+publishes ``<job>.<stage>`` for publishing kinds, and tidies unread inputs.
 
-Only the engine's own failure fails a stage, or a take or a result past the room kept for takes or past what its
-job's receipt can hold (``voices.jobs.room``), which ends its job before anything of it is kept, or a publication that,
-once settled, published nothing. That room is reserved before the take is written and held until its record commits;
-a failure needs none, its job holding room for it from its submit on. A store that refuses a write (a full disk,
-a folder made unwritable) raises out of :meth:`StageRunner.run`, so the queue pauses with every job as it last
-recorded it; so do outputs or a library that refuse a publication's write, and a publication that began and cannot
-be finished yet (committed, or its record cannot say): the stage stays ``publishing`` until it publishes, once, and is
-never told failed meanwhile. An engine call's outcome the store would not keep or record is kept in memory: the
-stage's next attempt records it without a worker or the engine. Any other stage found ``running`` was cut short by a
-pause before its outcome was recorded: it goes back to ``pending`` and runs again, waiting for its worker as before.
+Only engine errors, room/receipt-cap refusals (``voices.jobs.room``), or an unpublished publication fail a stage.
+Room is reserved before writing a take and held through commit. Store/publication unwritability and unfinished
+publications raise so the queue pauses without failing the stage; an unkept outcome stays in memory for retry without
+rerunning the engine, while an interrupted ``running`` stage returns to ``pending``.
 """
 
 from collections.abc import Callable
@@ -52,13 +41,14 @@ from voices.jobs.model import (
     waiting,
     with_stage,
 )
+from voices.jobs.room import fits_receipt
 from voices.jobs.stages import KINDS, publication_failure, published_result
 from voices.jobs.store import stage_output_name, unwritable
-from voices.jobs.takes import FULL_AT_RESULT, FULL_AT_TAKE, RecordTooLargeError
+from voices.jobs.takes import FULL_AT_RESULT, FULL_AT_TAKE, KEEPING_KINDS, TOO_LARGE_TO_KEEP, RecordTooLargeError
 from voices.store import publication
 
 Change = Callable[[Job, datetime], Job]
-Room = Callable[[Job, Job, int, str], AbstractContextManager[None]]  # TakeRoom.growing
+Room = Callable[[str, Callable[[Job], Job], int, str], AbstractContextManager[None]]  # TakeRoom.growing
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,21 +260,33 @@ class StageRunner:
     def _reserve(
         self, attempt: Attempt, kind: Kind, output: StageOutput, digest: str | None
     ) -> AbstractContextManager[None]:
-        """Reserve room for a take, unless written, and its record's growth; the captured files it frees still count
-        until they are gone."""
-        job, now = self._book.get(attempt.job_id), self._book.clock()
-        after = _kept(job, attempt.stage, kind, output, "0" * 64, now).model_copy(update={"revision": job.revision + 1})
+        """Reserve room for a take and its record growth from the job's current state under the room lock."""
+
+        def project(job: Job) -> Job:
+            now = self._book.clock()
+            return _kept(job, attempt.stage, kind, output, "0" * 64, now).model_copy(
+                update={"revision": job.revision + 1}
+            )
+
         audio = len(output.audio) if output.audio is not None and digest is None else 0
-        return self._room(job, after, audio, FULL_AT_RESULT if output.audio is None else FULL_AT_TAKE)
+        return self._room(attempt.job_id, project, audio, FULL_AT_RESULT if output.audio is None else FULL_AT_TAKE)
 
     def _produced(self, attempt: Attempt, kind: Kind, output: StageOutput, digest: str | None) -> bool:
-        """Settle a finished call: discarded when cancelled, else returned, or marked for publishing (True)."""
+        """Settle a finished call: discarded when cancelled or past receipt cap, else kept or marked publishing."""
         with self._book.writing(attempt.job_id):
             job, now = self._book.get(attempt.job_id), self._book.clock()
             if not job.cancel_requested:
-                self._book.commit(_kept(job, attempt.stage, kind, output, digest, now))
-                return kind.publish is not None
-            self._book.commit(cancelled_from(job, attempt.stage, now))
+                updated = _kept(job, attempt.stage, kind, output, digest, now)
+                if job.kind in KEEPING_KINDS and not fits_receipt(updated):
+                    failed = _close_stage(
+                        attempt.stage, state="failed", error=StageError.of(RecordTooLargeError(TOO_LARGE_TO_KEEP))
+                    )
+                    self._book.commit(failed(job, now))
+                else:
+                    self._book.commit(updated)
+                    return kind.publish is not None
+            else:
+                self._book.commit(cancelled_from(job, attempt.stage, now))
         self.discard_output(attempt.job_id, attempt.stage)
         return False
 

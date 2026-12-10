@@ -32,10 +32,11 @@ from voices.spark.custody.grant_store import GrantStore, LastSettle, last_settle
 from voices.spark.custody.seam import CONTROL, SERVICE, Kernel, Unreadable
 from voices.spark.custody.systemd import Facts, check_service_place, check_stop_post_place, unit_facts
 from voices.spark.grant import GrantRecord, ServiceLock, SparkState, peek, spark_missing
-from voices.spark.slot_cli import Released, SlotCli, SlotUncertain, Wait
+from voices.spark.slot_cli import Released, SlotCli, SlotStatus, SlotUncertain, Wait
 
 SETTLE_EVERY: Final = 0.25
 RECOVER: Final = "`voices service settle`, or a start of the service"
+PENDING_REASON: Final = "a release was sent to the DGX host and has not yet been confirmed"
 _HELD: Final = (
     "The service lock is held: the service is running, or a process it left still is. Stop it with `voices service "
     "stop`; its stop-time settle gives the GPU back."
@@ -204,7 +205,8 @@ def stopped(record: GrantRecord | None, last: LastSettle | None) -> Stopped:
     noted = last if last is not None and last.grant == record.grant else None
     if noted is not None and noted.released:
         return Stopped(True, record.grant)
-    return Stopped(False, record.grant, None if noted is None else noted.reason)
+    why = None if noted is None else (noted.reason or (PENDING_REASON if noted.pending else None))
+    return Stopped(False, record.grant, why)
 
 
 def _settle(
@@ -219,7 +221,8 @@ def _settle(
     clock: Clock,
     sleep: Sleep,
 ) -> Settled | Kept:
-    """Under the lock: prove the census, then release any recorded grant (or finish local cleanup if already noted)."""
+    """Under the lock: prove the census, persist release-pending before sending, and reconcile a pending release
+    read-only by grant ID before ever sending another release."""
     record = store.recorded()
     if record is None:
         if require_census:
@@ -227,16 +230,21 @@ def _settle(
             if not isinstance(answer, ProvedEmpty):
                 return Kept(None, answer.reason)
         return Settled(None)
-    if _already_released(store, record):
+    note = last_settle(store.state)
+    mine = note if note is not None and note.grant == record.grant else None
+    if mine is not None and mine.released:
         if require_census:
             answer = census(kernel, own)
             if not isinstance(answer, ProvedEmpty):
                 return Kept(record.grant, answer.reason)
-        try:
-            store.remove(record)
-        except (VoicesError, OSError) as error:
-            return Settled(record.grant, f"its record could not be removed: {error}")
-        return Settled(record.grant)
+        return _remove_record(store, record)
+    pending = mine is not None and mine.pending
+    if pending:
+        reconciled = _reconcile_pending(
+            kernel, store, cli, record, deadline, own, require_census=require_census, clock=clock, sleep=sleep
+        )
+        if reconciled is not None:
+            return reconciled
     boot = kernel.boot_id()
     if isinstance(boot, Unreadable) or boot == record.boot_id:  # Only a boot proved earlier skips the census.
         answer = census(kernel, own)
@@ -245,30 +253,94 @@ def _settle(
             sleep(SETTLE_EVERY)
             answer = census(kernel, own)
         if not isinstance(answer, ProvedEmpty):
-            return _kept(kernel, store, record, answer.reason)
-    return _release(kernel, store, cli, record, deadline, clock, sleep)
+            return _kept(kernel, store, record, answer.reason, pending=pending)
+    return _release(
+        kernel, store, cli, record, deadline, own, require_census=require_census, already_pending=pending,
+        clock=clock, sleep=sleep,
+    )  # fmt: skip
 
 
-def _already_released(store: GrantStore, record: GrantRecord) -> bool:
-    note = last_settle(store.state)
-    return note is not None and note.released and note.grant == record.grant
+def _reconcile_pending(
+    kernel: Kernel,
+    store: GrantStore,
+    cli: SlotCli,
+    record: GrantRecord,
+    deadline: float,
+    own: tuple[str, int] | None,
+    *,
+    require_census: bool,
+    clock: Clock,
+    sleep: Sleep,
+    fallback: str | None = None,
+) -> Settled | Kept | None:
+    """Reconcile a pending release read-only via ``cli.status()``; return None only when the host positively proves
+    ``record.grant`` is still held."""
+    status: SlotStatus | SlotUncertain | None = None
+    while True:
+        pause = 0.0 if status is None else SETTLE_EVERY
+        if clock() + pause + cli.timeout > deadline:
+            reason = _status_unresolved(record.grant, status, fallback=fallback)
+            return _kept(kernel, store, record, reason, pending=True)
+        if pause:
+            sleep(pause)
+        status = cli.status()
+        if isinstance(status, SlotStatus):
+            if status.state == "held" and status.grant == record.grant:
+                return None
+            if status.state in ("vacant", "busy", "held"):
+                if require_census:
+                    answer = census(kernel, own)
+                    if not isinstance(answer, ProvedEmpty):
+                        return _kept(kernel, store, record, answer.reason, pending=True)
+                return _finish_release(kernel, store, record)
 
 
 def _release(
-    kernel: Kernel, store: GrantStore, cli: SlotCli, record: GrantRecord, deadline: float, clock: Clock, sleep: Sleep
+    kernel: Kernel,
+    store: GrantStore,
+    cli: SlotCli,
+    record: GrantRecord,
+    deadline: float,
+    own: tuple[str, int] | None,
+    *,
+    require_census: bool,
+    already_pending: bool,
+    clock: Clock,
+    sleep: Sleep,
 ) -> Settled | Kept:
-    """Ask only when the answer can arrive within ``deadline``: systemd ends a stop-time settle that outlives it."""
+    """Persist release-pending before sending; ask only when the answer can arrive within ``deadline``."""
+    if clock() + cli.timeout > deadline:
+        return _kept(kernel, store, record, _host_said(None), pending=already_pending)
+    if not already_pending:
+        noted = _note(kernel, store, record.grant, released=False, reason=PENDING_REASON, pending=True)
+        if noted is not None:
+            return Kept(record.grant, noted)
     answer: Released | Wait | SlotUncertain | None = None
     while not isinstance(answer, Released):
         pause = 0.0 if answer is None else SETTLE_EVERY
         if clock() + pause + cli.timeout > deadline:
-            return _kept(kernel, store, record, _host_said(answer))
+            return _kept(kernel, store, record, _host_said(answer), pending=True)
         if pause:
             sleep(pause)
         answer = cli.release(record.grant)
+        if isinstance(answer, SlotUncertain):
+            reconciled = _reconcile_pending(
+                kernel, store, cli, record, deadline, own, require_census=require_census,
+                clock=clock, sleep=sleep, fallback=answer.reason,
+            )  # fmt: skip
+            if reconciled is not None:
+                return reconciled
+    return _finish_release(kernel, store, record)
+
+
+def _finish_release(kernel: Kernel, store: GrantStore, record: GrantRecord) -> Settled:
     noted = _note(kernel, store, record.grant, released=True)
-    if noted is not None:  # Keep the record until the release time is durably persisted.
+    if noted is not None:  # Keep the record and its pending note until the release time is durably persisted.
         return Settled(record.grant, noted)
+    return _remove_record(store, record)
+
+
+def _remove_record(store: GrantStore, record: GrantRecord) -> Settled:
     try:
         store.remove(record)
     except (VoicesError, OSError) as error:
@@ -296,21 +368,37 @@ def _kill_branches(kernel: Kernel) -> None:
         kernel.kill(name)
 
 
-def _kept(kernel: Kernel, store: GrantStore, record: GrantRecord, reason: str) -> Kept:
-    _note(kernel, store, record.grant, released=False, reason=reason)
+def _kept(kernel: Kernel, store: GrantStore, record: GrantRecord, reason: str, *, pending: bool = False) -> Kept:
+    _note(kernel, store, record.grant, released=False, reason=reason, pending=pending)
     return Kept(record.grant, reason)
 
 
-def _note(kernel: Kernel, store: GrantStore, grant: str, *, released: bool, reason: str | None = None) -> str | None:
+def _note(
+    kernel: Kernel,
+    store: GrantStore,
+    grant: str,
+    *,
+    released: bool,
+    reason: str | None = None,
+    pending: bool = False,
+) -> str | None:
     """Note the settle beside the record; what kept it from being noted, or None."""
     boot = kernel.boot_id()
     if isinstance(boot, Unreadable):
         return f"the settle could not be noted: {boot.reason}"
     try:
-        store.note(LastSettle(grant, released, reason, boot, kernel.boottime()))
+        store.note(LastSettle(grant, released, reason, boot, kernel.boottime(), pending=pending))
     except (VoicesError, OSError) as error:
         return f"the settle could not be noted: {error}"
     return None
+
+
+def _status_unresolved(grant: str, status: SlotStatus | SlotUncertain | None, *, fallback: str | None = None) -> str:
+    if status is None:
+        return fallback or "too little of the settle's time was left to ask the DGX host"
+    if isinstance(status, SlotUncertain):
+        return f"{fallback} ({status.reason})" if fallback else status.reason
+    return f"the DGX host could not establish whether {grant} is still held ({status.state}): {status.reason}"
 
 
 def _host_said(answer: Wait | SlotUncertain | None) -> str:

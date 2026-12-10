@@ -149,7 +149,16 @@ def start(ctx: typer.Context) -> None:
         unit = _installed()
         unit.act("reset-failed")
         restarts = unit.show().restarts
-        unit.act("start")
+        try:
+            unit.act("start")
+        except ServiceControlError as error:
+            try:
+                found = _status(unit)
+            except ServiceControlError:
+                raise error from None
+            if found.state in _ENDED:
+                raise ServiceControlError(" ".join(found.lines()[:2])) from None
+            raise
         _report(context.json_output, {}, _watch_start(unit, restarts), [])
 
     run_cli_action(context, run)

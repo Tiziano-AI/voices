@@ -1,8 +1,6 @@
 """Domain-specific exceptions and CLI exit codes for the voices product."""
 
-from collections.abc import Callable
 from pathlib import Path
-from typing import Literal
 
 EXIT_OK = 0
 EXIT_INPUT = 2
@@ -324,52 +322,6 @@ class MemoryReadingError(VoicesError):
 
     code = "memory_unreadable"
     exit_code = EXIT_INTERNAL
-
-
-WorkerEnding = Literal["not_started", "exited", "stopped", "broke_protocol", "overdue"]
-
-
-class WorkerGoneError(VoicesError):
-    """The DGX Spark's GPU worker has ended and the service reaped it: it holds no GPU memory and serves nothing more.
-
-    ``ending`` says how: it never started, it ``exited`` by itself (``status`` is its exit status, or minus the
-    signal that ended it), the service ``stopped`` it, or the service ended it because it ``broke_protocol`` or was
-    ``overdue``. ``fatal_code`` is the protocol code it gave on its way out, if any; ``detail`` its own words.
-    """
-
-    code = "worker_gone"
-    exit_code = EXIT_GENERATION
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        ending: WorkerEnding,
-        status: int | None,
-        fatal_code: str | None = None,
-        detail: str | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.ending: WorkerEnding = ending
-        self.status = status
-        self.fatal_code = fatal_code
-        self.detail = detail
-
-
-class WorkerExitAmbiguousError(VoicesError):
-    """The service could not confirm that its GPU worker ended, so the worker may still hold GPU memory.
-
-    Its grant stays unsettled and no other worker starts until ``stop`` (that worker's own) reaps it, or until a
-    restart after every process of this service is gone.
-    """
-
-    code = "worker_exit_ambiguous"
-    exit_code = EXIT_INTERNAL
-
-    def __init__(self, message: str, *, pid: int, stop: Callable[[float], int]) -> None:
-        super().__init__(message)
-        self.pid = pid
-        self.stop = stop
 
 
 class GenerationError(VoicesError):

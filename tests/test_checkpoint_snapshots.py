@@ -227,3 +227,31 @@ def test_malformed_tree_json_list_is_reported_as_unrecorded_not_attribute_error(
     (trees / f"{DESIGN.revision}.json").write_text("[]", encoding="utf-8")
     (design,) = [pin for pin in find_checkpoints(SPARK, hub) if pin.role == "design"]
     assert design.state == "unrecorded" and not design.present
+
+
+def test_tree_cache_is_read_once_and_transient_io_error_propagates(hub, monkeypatch):
+    import errno
+
+    from voices.checkpoints import find_checkpoint
+
+    reads: list[Path] = []
+    real_read_bytes = Path.read_bytes
+
+    def counting_read(self: Path) -> bytes:
+        if self.parent.name == "trees" and self.suffix == ".json":
+            reads.append(self)
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", counting_read)
+    design = find_checkpoint("design", DESIGN, hub)
+    assert design.state == "complete"
+    assert reads == [hub / f"models--{DESIGN.model_id.replace('/', '--')}" / "trees" / f"{DESIGN.revision}.json"]
+
+    def failing_read(self: Path) -> bytes:
+        if self.parent.name == "trees" and self.suffix == ".json":
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", failing_read)
+    with pytest.raises(OSError, match="Input/output error"):
+        find_checkpoints(SPARK, hub)

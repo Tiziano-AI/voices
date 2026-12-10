@@ -248,3 +248,9 @@ def test_lock_entry_inspection_io_error_exits_75(rig: LaneRig, monkeypatch):
 
     monkeypatch.setattr(grant.durable, "entry", failing_entry)
     assert "Input/output error" in again(Service(rig, studio(lambda _client: None)))
+
+
+def test_missing_worker_confine_is_refused_with_78(rig: LaneRig):
+    missing = rig.plan_path.parent / "missing-confine.py"
+    words = refused(Service(rig, studio(lambda _client: None)), where=replace(places(rig), worker_confine=missing))
+    assert str(missing) in words

@@ -93,6 +93,19 @@ class Receipts:
             durable.rename(root_fd, f"{name}.tmp", name)
             durable.sync_directory(root_fd)
 
+    def names(self) -> set[str]:
+        """Every receipt file name currently present in the store root, readable or not."""
+        with self._root() as root_fd:
+            return {name for name in os.listdir(root_fd) if RECEIPT.fullmatch(name) is not None}
+
+    def read_one(self, name: str) -> Job:
+        """Read one receipt file by name; raise :class:`JobRecordError` if absent or unreadable."""
+        found = RECEIPT.fullmatch(name)
+        if found is None:
+            raise JobRecordError(f"{name} is not a receipt file name")
+        with self._root() as root_fd:
+            return _read(root_fd, name, found[1])
+
     def remove(self, job_id: str) -> None:
         """Drop one receipt when it is there, durably; its key may then submit anew."""
         with self._root() as root_fd:

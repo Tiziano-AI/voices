@@ -162,3 +162,28 @@ def test_concurrent_directory_appearing_at_target_before_staging_publish_is_neve
     assert (target / "planted.txt").read_text() == "must never be marked or deleted"
     assert not (target / INSTALLING).exists()
     assert not list(target.parent.glob(f".{target.name}.staging-*"))
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"lock_sha256": "", "python": "", "interpreter": ""},
+        {"lock_sha256": "not-a-hex-digest", "python": "3.14.9", "interpreter": "/usr/bin/python3"},
+        {"lock_sha256": "a" * 64, "python": "3.14", "interpreter": "/usr/bin/python3"},
+        {"lock_sha256": "a" * 64, "python": "3.14.9", "interpreter": "bin/python"},
+        {"lock_sha256": "a" * 64, "python": "3.14.9", "interpreter": "/"},
+        {"lock_sha256": "a" * 64, "python": "3.14.9", "interpreter": "/usr/bin/../python3"},
+    ],
+)
+def test_impossible_receipt_field_values_get_inspect_in_place_advice(tmp_path, fields):
+    import json
+
+    target, _wheels = where(tmp_path)
+    target.mkdir(parents=True)
+    doc = {"schema": 1, "engine": "f-5151", **fields}
+    (target / RECEIPT).write_text(json.dumps(doc) + "\n", encoding="utf-8")
+    report = inspect_engine(target)
+    refusal = report.refusal() or ""
+    assert report.state == "damaged" and report.receipt is None
+    assert f"Voices leaves it in place: inspect {target} and its owner" in refusal
+    assert f"remove {target}" not in refusal

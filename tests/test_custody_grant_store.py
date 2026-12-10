@@ -141,17 +141,68 @@ def test_the_release_time_survives_a_restart_and_ends_with_its_boot(store: Grant
 @pytest.mark.parametrize(
     "doc",
     [
-        {"schema": 1, "grant": "voices-1", "released": True, "reason": None, "boot_id": BOOT, "at": 1.0},
-        {"schema": 1, "grant": new_grant(), "released": 1, "reason": None, "boot_id": BOOT, "at": 1.0},
-        {"schema": 1, "grant": new_grant(), "released": True, "reason": None, "boot_id": BOOT, "at": True},
-        {"schema": 1, "grant": new_grant(), "released": True, "reason": None, "boot_id": BOOT, "at": 10**400},
-        {"schema": 1, "grant": new_grant(), "released": True, "reason": None, "boot_id": BOOT},
+        {
+            "schema": 1,
+            "grant": "voices-1",
+            "released": True,
+            "pending": False,
+            "reason": None,
+            "boot_id": BOOT,
+            "at": 1.0,
+        },
+        {
+            "schema": 1,
+            "grant": new_grant(),
+            "released": 1,
+            "pending": False,
+            "reason": None,
+            "boot_id": BOOT,
+            "at": 1.0,
+        },
+        {
+            "schema": 1,
+            "grant": new_grant(),
+            "released": True,
+            "pending": True,
+            "reason": None,
+            "boot_id": BOOT,
+            "at": 1.0,
+        },
+        {
+            "schema": 1,
+            "grant": new_grant(),
+            "released": True,
+            "pending": False,
+            "reason": None,
+            "boot_id": BOOT,
+            "at": True,
+        },
+        {
+            "schema": 1,
+            "grant": new_grant(),
+            "released": True,
+            "pending": False,
+            "reason": None,
+            "boot_id": BOOT,
+            "at": 10**400,
+        },
+        {"schema": 1, "grant": new_grant(), "released": True, "reason": None, "boot_id": BOOT, "at": 1.0},
+        {"schema": 1, "grant": new_grant(), "released": True, "pending": False, "reason": None, "boot_id": BOOT},
     ],
 )
 def test_a_note_that_does_not_read_whole_is_refused(state: SparkState, doc: dict[str, object]) -> None:
     (state.spark / SETTLE).write_text(json.dumps(doc) + "\n")
     with pytest.raises(GrantRecordError):
         last_settle(state)
+
+
+def test_a_pending_note_round_trips_and_never_anchors_hold_off(store: GrantStore, state: SparkState) -> None:
+    grant = new_grant()
+    pending = LastSettle(grant, False, "waiting for confirmation", BOOT, 5000.0, pending=True)
+    store.note(pending)
+    assert last_settle(state) == pending and pending.since(BOOT, 5010.0) is None
+    with pytest.raises(ValueError):
+        store.note(LastSettle(grant, True, None, BOOT, 5000.0, pending=True))
 
 
 def test_no_note_and_no_state_read_as_none(tmp_path: Path, state: SparkState) -> None:

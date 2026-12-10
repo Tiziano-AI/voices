@@ -175,9 +175,9 @@ class JobRunner:
             return self._known(client_key)
 
     def _known(self, client_key: str) -> Job | None:
-        """The key's job, holding its turn; refused while a job it may have made cannot be read."""
+        """The key's job, holding its turn; refused while an unreadable record or receipt leaves it uncertain."""
         known = self._book.keyed(client_key)
-        damaged = None if known is not None else self._book.damaged(client_key)
+        damaged = None if known is not None and known.ended else self._book.damaged(client_key)
         if damaged is not None:
             raise JobRecordError(
                 f"Client key '{client_key}' already made the job in {damaged}, whose record cannot be read, so "
@@ -306,6 +306,8 @@ class JobRunner:
         self._unfinished = [problem for root in roots for problem in recover_publications(root)]
         for job in self._book.jobs():
             if not job.ended:
+                if self._book.damaged(job.client_key) is not None:
+                    continue
                 self._resume(job)
             job = self._book.get(job.id)
             for stage in job.stages:

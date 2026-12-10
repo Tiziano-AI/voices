@@ -395,28 +395,34 @@ def test_release_note_persists_before_removal_and_retry_skips_second_host_releas
     eio = lambda *_a, **_k: (_ for _ in ()).throw(OSError(5, "Input/output error"))  # noqa: E731
 
     real_note, real_remove = GrantStore.note, GrantStore.remove
-    monkeypatch.setattr(GrantStore, "note", eio)
+
+    def fail_released(self: GrantStore, settle: LastSettle) -> None:
+        if settle.released:
+            raise OSError(5, "Input/output error")
+        real_note(self, settle)
+
+    monkeypatch.setattr(GrantStore, "note", fail_released)
     first = after_stop(tree, state, host, **who)
-    assert isinstance(first, Settled) and first.cleanup is not None and peek(state) == mine
+    assert isinstance(first, Settled) and first.cleanup is not None and peek(state) == mine and len(host.released) == 1
 
     monkeypatch.setattr(GrantStore, "note", real_note)
     monkeypatch.setattr(GrantStore, "remove", eio)
     second = after_stop(tree, state, host, **who)
     assert isinstance(second, Settled) and second.cleanup is not None and peek(state) == mine
     note = last_settle(state)
-    assert note is not None and note.released and note.grant == mine.grant
-    releases = len(host.released)
+    assert note is not None and note.released and not note.pending and note.grant == mine.grant
+    assert len(host.released) == 1
 
     tree.cgroup(".control")
     tree.cgroup("service", ME)
     tree.process("self", "service")
-    assert isinstance(at_start(tree, state, host, started), Kept) and len(host.released) == releases
+    assert isinstance(at_start(tree, state, host, started), Kept) and len(host.released) == 1
 
     monkeypatch.setattr(GrantStore, "remove", real_remove)
     done = at_start(tree, state, host, started)
     assert isinstance(done, Started) and done.settled == Settled(mine.grant)
     done.lock.close()
-    assert len(host.released) == releases and peek(state) is None
+    assert len(host.released) == 1 and peek(state) is None
 
 
 def test_unreadable_settle_note_does_not_replay_host_release(

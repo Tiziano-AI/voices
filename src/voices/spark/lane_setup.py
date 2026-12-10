@@ -28,6 +28,7 @@ Loop = Literal["faster", "stock"]
 WORKER_DIR: Final = Path(protocol.__file__).parent
 MAIN: Final = WORKER_DIR / "main.py"  # The worker; it loads protocol.py and confine.py beside it by path.
 ENGINES: Final = WORKER_DIR / "engines.py"
+CONFINE: Final = WORKER_DIR / "confine.py"
 ROLE_WORDS: Final[dict[Role, str]] = {
     "design": "voice design",
     "base": "speech",

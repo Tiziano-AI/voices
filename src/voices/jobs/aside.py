@@ -46,6 +46,11 @@ class SetAside:
         with self._lock:
             self._damaged[name] = cause
 
+    def clear_unreadable(self, name: str) -> None:
+        """Forget an unreadable mark once the record read whole or was proved gone."""
+        with self._lock:
+            self._damaged.pop(name, None)
+
     def copy(self, name: str, kept: str | None) -> None:
         """Note a second copy set aside, and the job or receipt kept for its key when known."""
         with self._lock:
@@ -53,6 +58,9 @@ class SetAside:
 
     def damaged(self, mark: str) -> str | None:
         """Name a record whose job id begins with ``mark`` (a client key's) that cannot be read, while it is there."""
+        with self._lock:
+            if not self._damaged:
+                return None
         damaged, _copies = self._present()
         return next((str(self._root / name) for name in damaged if _job_id(name).startswith(mark)), None)
 

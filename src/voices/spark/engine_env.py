@@ -1,9 +1,8 @@
-"""The DGX Spark's speech engine environment: its lock, its path, and read-only inspection against the lock.
+"""The DGX Spark speech engine environment: lock, path, and read-only lock inspection (``docs/spark-engine.md``).
 
-The worker runs in its own CPython 3.14.9 environment ``f-5151`` pinned by ``engine_lock/f-5151.offline.txt`` at
-``~/.local/share/voices/engines/f-5151-<first 12 hex of lock SHA-256>``. :mod:`voices.spark.engine_install` marks
-staging with ``.voices-engine-installing.json`` and writes ``voices-engine.json`` last. :func:`inspect_engine`
-reads only what is on disk and never runs the interpreter. ``docs/spark-engine.md`` owns this.
+The worker runs in locked CPython 3.14.9 env ``f-5151`` at ``~/.local/share/voices/engines/f-5151-<12-hex>``.
+:mod:`voices.spark.engine_install` writes ``.voices-engine-installing.json`` while staging and ``voices-engine.json``
+last; :func:`inspect_engine` only reads disk and never runs the interpreter.
 """
 
 import hashlib
@@ -37,6 +36,8 @@ _LINE: Final = re.compile(
 )
 _RECEIPT_KEYS: Final = frozenset(("schema", "engine", "lock_sha256", "python", "interpreter"))
 _INSTALLING_KEYS: Final = frozenset(("schema", "engine", "lock_sha256", "device", "inode"))
+_SHA256: Final = re.compile(r"[0-9a-f]{64}")
+_VERSION: Final = re.compile(r"\d+\.\d+\.\d+")
 _SHOWN: Final = 5  # How many names a problem lists before it counts the rest.
 
 EngineState = Literal["installed", "missing", "incomplete", "damaged"]
@@ -174,7 +175,7 @@ class EngineReport:
         return self.path / "bin" / "python"
 
     def refusal(self) -> str | None:
-        """Why the service cannot start its worker, and what to run; None when the engine is installed."""
+        """Why the service cannot start its worker; None when installed."""
         if self.state == "installed":
             return None
         if self.state == "missing":
@@ -285,7 +286,7 @@ def read_receipt(path: Path) -> Receipt | None:
 
 
 def read_receipt_fd(folder: int, where: Path) -> Receipt | None:
-    """Read ``RECEIPT`` inside an already-open engine directory descriptor, refusing links and malformed files."""
+    """Read ``RECEIPT`` inside an open engine directory descriptor, refusing links and malformed files."""
     data = _read_small_file(folder, RECEIPT, f"its receipt {where}")
     if data is None:
         return None
@@ -296,7 +297,7 @@ def read_receipt_fd(folder: int, where: Path) -> Receipt | None:
 
 
 def read_installing_marker(folder: int, folder_info: os.stat_result, lock: Lock) -> InstallingMarker | None:
-    """Read the installer's staging marker inside ``folder``; None when absent, refused when forged or mismatched."""
+    """Read the staging marker inside ``folder``; None when absent, refused when forged or mismatched."""
     data = _read_small_file(folder, INSTALLING, f"its install marker {INSTALLING}")
     if data is None:
         return None
@@ -363,11 +364,21 @@ def _receipt(fields: object) -> Receipt | None:
     if set(values) != _RECEIPT_KEYS or type(values["schema"]) is not int or values["schema"] != SCHEMA:
         return None
     lock_sha256, python, interpreter = values["lock_sha256"], values["python"], values["interpreter"]
-    if values["engine"] != ENGINE_ID or not isinstance(lock_sha256, str):
+    if values["engine"] != ENGINE_ID or not isinstance(lock_sha256, str) or _SHA256.fullmatch(lock_sha256) is None:
         return None
-    if not isinstance(python, str) or not isinstance(interpreter, str):
+    if not isinstance(python, str) or _VERSION.fullmatch(python) is None or not _valid_interpreter(interpreter):
         return None
-    return Receipt(lock_sha256, python, interpreter)
+    return Receipt(lock_sha256, python, cast(str, interpreter))
+
+
+def _valid_interpreter(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and value.startswith("/")
+        and value != "/"
+        and not any(bad in value for bad in ("\0", "\n", "\r"))
+        and os.path.normpath(value) == value
+    )
 
 
 def _installing_marker(fields: object, folder_info: os.stat_result, lock: Lock) -> InstallingMarker | None:

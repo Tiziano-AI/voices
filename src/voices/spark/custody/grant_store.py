@@ -32,7 +32,7 @@ SETTLE: Final = "settle.json"
 SETTLE_NEW: Final = ".settle.json.new"
 MAX_NOTE_BYTES: Final = 8192
 MAX_REASON: Final = 2000
-_NOTE_KEYS: Final = frozenset(("schema", "grant", "released", "reason", "boot_id", "at"))
+_NOTE_KEYS: Final = frozenset(("schema", "grant", "released", "pending", "reason", "boot_id", "at"))
 _READ: Final = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _UNSETTLED: Final = "A GPU-slot grant is still recorded; it must be settled before another is recorded."
 
@@ -47,14 +47,16 @@ class RecordNotFlushed(GrantRecordError):
 
 @dataclass(frozen=True, slots=True)
 class LastSettle:
-    """How ``grant`` was last settled: ``released`` (acknowledged by the host), or kept for ``reason``; noted at
-    ``at`` on the boot-time clock of boot ``boot_id``."""
+    """How ``grant`` was last settled: ``released`` (acknowledged by the host), ``pending`` (a release was sent and
+    its outcome must be reconciled before any further release), or kept for ``reason``; noted at ``at`` on the
+    boot-time clock of boot ``boot_id``."""
 
     grant: str
     released: bool
     reason: str | None
     boot_id: str
     at: float
+    pending: bool = False
 
     def since(self, boot_id: str, now: float) -> float | None:
         """Seconds since this release, read on boot ``boot_id`` at ``now``; None when it was kept, or acknowledged on
@@ -176,7 +178,12 @@ def _encode(record: GrantRecord) -> bytes:
 
 
 def _encode_note(note: LastSettle) -> bytes:
-    if not GRANT.fullmatch(note.grant) or not BOOT_ID.fullmatch(note.boot_id) or not math.isfinite(note.at):
+    if (
+        not GRANT.fullmatch(note.grant)
+        or not BOOT_ID.fullmatch(note.boot_id)
+        or not math.isfinite(note.at)
+        or (note.released and note.pending)
+    ):
         raise ValueError(f"not a notable settle: {note}")
     reason = None if note.reason is None else note.reason[:MAX_REASON]
 
@@ -185,6 +192,7 @@ def _encode_note(note: LastSettle) -> bytes:
             "schema": SCHEMA,
             "grant": note.grant,
             "released": note.released,
+            "pending": note.pending,
             "reason": text,
             "boot_id": note.boot_id,
             "at": note.at,
@@ -208,13 +216,21 @@ def _decode_note(data: bytes) -> LastSettle | None:
     doc = json_line(data) if 0 < len(data) <= MAX_NOTE_BYTES else None
     if not isinstance(doc, dict) or set(doc) != _NOTE_KEYS or type(doc["schema"]) is not int or doc["schema"] != SCHEMA:
         return None
-    grant, released, reason, boot, at = (doc[key] for key in ("grant", "released", "reason", "boot_id", "at"))
-    if not isinstance(grant, str) or not GRANT.fullmatch(grant) or not isinstance(released, bool):
+    grant, released, pending, reason, boot, at = (
+        doc[key] for key in ("grant", "released", "pending", "reason", "boot_id", "at")
+    )
+    if (
+        not isinstance(grant, str)
+        or not GRANT.fullmatch(grant)
+        or not isinstance(released, bool)
+        or not isinstance(pending, bool)
+        or (released and pending)
+    ):
         return None
     if not (reason is None or isinstance(reason, str)) or not isinstance(boot, str) or not BOOT_ID.fullmatch(boot):
         return None
     seconds = _seconds(at)
-    return None if seconds is None else LastSettle(grant, released, reason, boot, seconds)
+    return None if seconds is None else LastSettle(grant, released, reason, boot, seconds, pending=pending)
 
 
 def _seconds(value: object) -> float | None:

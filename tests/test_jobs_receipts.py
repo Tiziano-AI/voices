@@ -166,3 +166,164 @@ def test_a_job_kept_from_before_receipts_were_bounded_is_not_removed_with_a_rece
     clock.advance(timedelta(hours=25).total_seconds())
     second = again.submit(SECOND, client_key="second")  # Its time is up: it goes as a purge would, with no receipt.
     assert [job.id for job in again.jobs()] == [second.id] and receipts(base) == []
+
+
+def test_a_restored_same_id_queued_folder_beside_its_completed_receipt_is_set_aside_and_never_runs(base):
+    engine = FakeEngine()
+    jobs = runner(base, engine, limits=ONE_TAKE)
+    first = jobs.submit(PREVIEW, client_key="first")
+    shutil.copytree(base / "jobs" / first.id, base / "queued_copy")
+    drain(jobs)
+    jobs.submit(SECOND, client_key="second")
+    drain(jobs)
+    assert receipts(base) == [f".receipt-{first.id}.json"]
+    shutil.copytree(base / "queued_copy", base / "jobs" / first.id)
+    spoken = len(engine.arguments("speak"))
+
+    again = runner(base, engine, limits=ONE_TAKE)
+    drain(again)
+    assert len(engine.arguments("speak")) == spoken
+    assert first.id not in {job.id for job in again.jobs()}
+    assert again.keyed("first") == again.get(first.id) and again.get(first.id).state == "done"
+    assert (base / "jobs" / f".copy-{first.id}").is_dir()
+
+
+def test_a_queued_copy_beside_an_unreadable_receipt_for_its_key_does_not_run(base):
+    engine = FakeEngine()
+    jobs = runner(base, engine, limits=ONE_TAKE)
+    first = jobs.submit(PREVIEW, client_key="first")
+    shutil.copytree(base / "jobs" / first.id, base / "queued_copy")
+    drain(jobs)
+    jobs.submit(SECOND, client_key="second")
+    drain(jobs)
+    (base / "jobs" / f".receipt-{first.id}.json").write_text("{corrupt", encoding="utf-8")
+    other = key_mark("first") + "e" * 16
+    shutil.copytree(base / "queued_copy", base / "jobs" / other)
+    record = json.loads((base / "jobs" / other / "job.json").read_bytes())
+    (base / "jobs" / other / "job.json").write_text(json.dumps({**record, "id": other}))
+    spoken = len(engine.arguments("speak"))
+
+    again = runner(base, engine, limits=ONE_TAKE)
+    drain(again)
+    assert len(engine.arguments("speak")) == spoken
+    with pytest.raises(JobRecordError):
+        again.keyed("first")
+    with pytest.raises(JobRecordError):
+        again.submit(PREVIEW, client_key="first")
+
+
+def test_an_unreadable_receipt_counts_toward_receipt_capacity_until_expiry_is_established(base, monkeypatch):
+    import errno
+    import os
+
+    from voices.jobs import receipts as receipts_mod
+
+    engine, clock = FakeEngine(), FakeClock()
+    limits = JobLimits(takes=1, receipts=1)
+    jobs = runner(base, engine, clock=clock, keep=timedelta(hours=1), limits=limits)
+    first = jobs.submit(PREVIEW, client_key="first")
+    drain(jobs)
+    clock.advance(timedelta(minutes=30).total_seconds())
+    jobs.submit(SECOND, client_key="second")
+    drain(jobs)
+    assert receipts(base) == [f".receipt-{first.id}.json"]
+
+    real_open = os.open
+
+    def fail_receipt(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        if str(path).startswith(".receipt-"):
+            raise OSError(errno.EIO, "injected fault")
+        return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(receipts_mod.os, "open", fail_receipt)
+        again = runner(base, engine, clock=clock, keep=timedelta(hours=1), limits=limits)
+    with pytest.raises(JobQueueFullError, match=RECEIPTS_HELD):
+        again.submit(THIRD, client_key="third")
+    assert receipts(base) == [f".receipt-{first.id}.json"]
+
+    clock.advance(timedelta(minutes=31).total_seconds())
+    third = again.submit(THIRD, client_key="third")
+    drain(again)
+    assert again.get(third.id).state == "done" and len(receipts(base)) == 1
+
+
+def test_an_unreadable_uncertain_create_keeps_its_reservation_until_settled_or_removed(base, monkeypatch):
+    import errno
+    import os
+
+    from voices.domain.errors import JobStoreUnwritableError
+    from voices.jobs.store import JobStore
+
+    limits = JobLimits(takes=1, open_jobs=1)
+    jobs = runner(base, FakeEngine(), limits=limits)
+    flush = JobStore._flush_directory
+
+    def flush_unless_root(store: JobStore, fd: int) -> None:
+        if os.path.samestat(os.fstat(fd), store.root.stat()):
+            raise OSError(errno.EIO, "injected disk fault")
+        flush(store, fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(JobStore, "_flush_directory", flush_unless_root)
+        with pytest.raises(JobStoreUnwritableError):
+            jobs.submit(PREVIEW, client_key="one")
+    (appeared,) = [path.name for path in (base / "jobs").iterdir()]
+
+    def fail_load(store: JobStore, root_fd: int, job_id: str):
+        raise JobRecordError("injected EIO reading job.json")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(JobStore, "_load", fail_load)
+        with pytest.raises(JobRecordError):
+            jobs.keyed("one")
+
+    with pytest.raises(JobQueueFullError):
+        jobs.submit(SECOND, client_key="two")
+    assert [path.name for path in (base / "jobs").iterdir()] == [appeared]
+    found = jobs.keyed("one")
+    assert found is not None and found.id == appeared
+
+
+def test_overlapping_stage_completion_and_export_cannot_pin_finished_job_past_receipt_cap(base, monkeypatch):
+    from dataclasses import replace
+
+    from voices.jobs.takes import Purpose, RecordTooLargeError, TakeIntent
+
+    engine = FakeEngine()
+    jobs = runner(base, engine, limits=ONE_TAKE)
+    job = jobs.submit(PREVIEW, client_key="two")
+    assert jobs.step()  # Stage 0 done; stage 1 pending.
+
+    pad = "x" * (MAX_RECEIPT_BYTES - receipt_bytes(jobs.get(job.id)) - 3_000)
+
+    def big_speak(**_kwargs: object):
+        clip = engine.audio()
+        return replace(clip, runtime=clip.runtime.model_copy(update={"platform": pad}))
+
+    engine.handlers["speak"] = big_speak
+    store, real_write = jobs._book.store, jobs._book.store.write_blob
+    raced: list[object] = []
+
+    def export_while_stage_writes(job_id: str, name: str, data: bytes) -> str:
+        if not raced and name == "stage-1.wav":
+            purpose = Purpose(
+                "export",
+                base / "outputs",
+                lambda _out, audio: TakeIntent({"note": "y" * 4_000}, audio),
+                lambda _intent, pub_id: {"wav_name": "a.wav", "metadata_name": "a.json", "note": "y" * 4_000},
+                "Spent.",
+            )
+            try:
+                raced.append(jobs.takes.publish(job_id, 0, "exp-1", purpose))
+            except RecordTooLargeError as refused:
+                raced.append(refused)
+        return real_write(job_id, name, data)
+
+    monkeypatch.setattr(store, "write_blob", export_while_stage_writes)
+    assert jobs.step()
+    ended = jobs.get(job.id)
+    assert ended.state == "done" and receipt_bytes(ended) <= MAX_RECEIPT_BYTES
+    assert len(raced) == 1 and isinstance(raced[0], RecordTooLargeError) and str(raced[0]) == TOO_LARGE_TO_KEEP
+    next_job = jobs.submit(SECOND, client_key="next")  # Evicts `job` cleanly with a readable receipt.
+    assert jobs.get(job.id).state == "done" and next_job.id != job.id

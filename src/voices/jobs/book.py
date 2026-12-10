@@ -1,39 +1,17 @@
 """The runner's book of jobs: every job it keeps, in memory and in its store.
 
-A change is saved to the job's record before the book shows it, so what any caller reads has already been recorded,
-and every change bumps the job's ``revision`` and wakes whoever waits on it. A write the disk refuses is reported as
-:class:`JobStoreUnwritableError` and changes nothing. Two exceptions. A change the caller asks the book to hold (a
-cancel): while the store cannot record it, it is shown at once all the same, kept in memory only (``held``), and
-recorded by :meth:`JobBook.record_held` once the store can. A restart before then forgets it. And a state that need
-not outlive the process (why a job waits for its worker) is only shown (:meth:`JobBook.show`); the job's next
-recorded change records it with that change.
+Changes are saved before the book shows them, bumping ``revision`` and waking waiters; refused disk writes raise
+:class:`JobStoreUnwritableError` unchanged. Exceptions: held cancels are shown in memory and flushed by
+:meth:`JobBook.record_held` once writable; transient wait states use :meth:`JobBook.show`.
 
-Two kinds of lock keep reading apart from writing. ``lock`` guards what the book shows and is never held while the
-disk is written or flushed, so reading or following jobs answers at once with the last recorded view while a record
-is flushing. Each job has its own writer (:meth:`JobBook.writing`), held through a change and its save: a job's
-records reach the disk in the order of its revisions, a decision made under the writer sees every change recorded
-before it, and a change to one job never waits for another's flush. Take a writer before ``lock``, never inside it.
-Submissions of one client key take turns (:meth:`JobBook.submitting`); other keys do not wait for them.
+``lock`` guards in-memory state and is never held across disk I/O. Per-job :meth:`JobBook.writing` serializes a job's
+revisions without blocking others (acquire before ``lock``); :meth:`JobBook.submitting` serializes one client key.
+Shown/held states advance at most ``GAP - 1`` revisions; loading advances every revision by ``GAP``.
 
-A revision never comes back with other content, across restarts too, so a follower that reconnects after one always
-gets the job's current view. A shown or held state raises the revision in memory only, so a job is shown at most
-``GAP - 1`` revisions past its last record (past that a show is skipped and a hold refused until it records again),
-and loading raises every revision by ``GAP``: above any a previous process could have shown.
-
-A new job whose store write raised may still have appeared on disk. Its client key's next submission settles it
-before any other id is made (:meth:`JobBook.keyed`): the job that appeared is that submission's, once made durable.
-
-A job is removed (:meth:`JobBook.retire`) by hiding its folder in one rename; the book forgets it as soon as that
-rename is made, even when the flush after it fails, so nothing shown or asked for afterwards reaches a folder that
-is gone. Only once that flush succeeds may its owner settle what the job left elsewhere (``voices.jobs.retire``). A
-job removed to make room first leaves its key's receipt (``voices.jobs.receipts``), so the key finds the job as it
-ended rather than nothing, and a repeat of its request never runs it again.
-
-At load, of the records of one client key, its job folders and its receipt, only one counts (the furthest along,
-else the first submitted), and a receipt that counts is the key's: every other folder is set aside on disk, durably,
-before anything can run, so neither this start nor a later one runs it, and a key that ended never runs again. A
-folder with its receipt's own id outlived a removal cut short and is the job. Set-aside folders, and records that
-cannot be read, are reported (:meth:`JobBook.problems`, ``voices.jobs.aside``) for as long as they are there.
+Failed new-job writes stay in ``_unsure`` until :meth:`JobBook.keyed` settles them. :meth:`JobBook.retire` hides a
+folder via rename, forgets it immediately, and writes a key receipt first when retiring to make room. At load, one
+record per client key counts (ended, most stages begun, earliest sequence, higher revision, then folder); extra
+folders are durably set aside and unreadable records reported via :meth:`JobBook.problems`.
 """
 
 import threading
@@ -88,21 +66,21 @@ class JobBook:
         self._sequence = 0
 
     def load(self) -> None:
-        """Read every job and receipt from the store, noting each record that cannot be read; of a client key's
-        records, set aside every folder but the one that counts, durably, before showing any job. A store that
-        refuses raises."""
+        """Read every job and receipt, noting unreadable records; keep one record per client key and set every other
+        folder aside durably before showing any job."""
         loaded, kept = self.store.load(), self.receipts.load()
-        live = {job.id for job in loaded.jobs}
-        records: dict[str, list[Job]] = {}
-        for job in (*loaded.jobs, *(receipt for receipt in kept.receipts if receipt.id not in live)):
-            records.setdefault(job.client_key, []).append(job)
-        firsts = [min(found, key=_precedence) for found in records.values()]
+        records: dict[str, list[tuple[Job, bool]]] = {}
+        for job in loaded.jobs:
+            records.setdefault(job.client_key, []).append((job, True))
+        for receipt in kept.receipts:
+            records.setdefault(receipt.client_key, []).append((receipt, False))
+        chosen = [min(found, key=_precedence) for found in records.values()]
         with self.recording():
             aside = [
-                (self.store.set_aside(job.id), first.id if first.id in live else receipt_name(first.id))
-                for first in firsts
-                for job in records[first.client_key]
-                if job is not first and job.id in live
+                (self.store.set_aside(job.id), first.id if first_is_folder else receipt_name(first.id))
+                for first, first_is_folder in chosen
+                for job, is_folder in records[first.client_key]
+                if is_folder and not (first_is_folder and job.id == first.id)
             ]
             if aside:
                 self.store.flush()
@@ -114,8 +92,8 @@ class JobBook:
             self.aside.copy(name, first)
         with self.lock:
             self._sequence = max([self._sequence, *(job.sequence for job in (*loaded.jobs, *kept.receipts))])
-            for first in firsts:
-                if first.id in live:
+            for first, first_is_folder in chosen:
+                if first_is_folder:
                     self._show_new(first.model_copy(update={"revision": first.revision + GAP}), first.revision)
                 else:
                     self._receipts[first.client_key] = first
@@ -161,12 +139,13 @@ class JobBook:
             with self.recording():
                 found = self.store.settle_new(unsure)
         except JobRecordError as exc:
-            found = None
-            self.aside.unreadable(unsure, str(exc))  # Its key then submits nothing until the folder is gone.
+            self.aside.unreadable(unsure, str(exc))  # Retain unsure reservation until readable or proved absent.
+            return None
         with self.lock:
-            del self._unsure[client_key]
+            self._unsure.pop(client_key, None)
             if found is not None:
                 self._show_new(found, found.revision)
+        self.aside.clear_unreadable(unsure)
         return found
 
     def unsure_ids(self) -> frozenset[str]:
@@ -201,15 +180,24 @@ class JobBook:
         with self.lock:
             return sorted(self._jobs.values(), key=lambda job: job.sequence)
 
-    def head(self, prefer: str | None = None) -> Job | None:
-        """The job the queue runs: ``prefer`` (the one it was running) until it ends, else the earliest submitted
-        job that has not ended."""
+    def has_job(self, job_id: str) -> bool:
         with self.lock:
+            return job_id in self._jobs
+
+    def has_open(self, client_key: str) -> bool:
+        with self.lock:
+            job = self._jobs.get(self._keys.get(client_key, ""))
+            return job is not None and not job.ended
+
+    def head(self, prefer: str | None = None) -> Job | None:
+        """The runnable job the queue runs next: ``prefer`` until it ends, else the earliest non-ended job, skipping
+        any whose client key still has an unreadable record or receipt."""
+        with self.lock:
+            candidates = sorted((job for job in self._jobs.values() if not job.ended), key=lambda job: job.sequence)
             current = self._jobs.get(prefer or "")
             if current is not None and not current.ended:
-                return current
-            open_jobs = (job for job in self._jobs.values() if not job.ended)
-            return min(open_jobs, key=lambda job: job.sequence, default=None)
+                candidates = [current, *(job for job in candidates if job.id != current.id)]
+        return next((job for job in candidates if self.damaged(job.client_key) is None), None)
 
     def next_sequence(self) -> int:
         """Reserve the next place in the queue for a new job."""
@@ -323,6 +311,8 @@ class JobBook:
             with self.recording():
                 if kept is not None:
                     self.receipts.write(kept)
+                else:
+                    self.receipts.remove(job_id)
                 self.store.hide(job_id)
             with self.lock:
                 del self._jobs[job_id], self._recorded[job_id]
@@ -360,7 +350,8 @@ class JobBook:
         return job.revision < self._recorded[job.id] + GAP
 
 
-def _precedence(job: Job) -> tuple[bool, int, int, str]:
-    """Which of a client key's records counts: the furthest along (ended, then most stages begun), else the first."""
+def _precedence(entry: tuple[Job, bool]) -> tuple[bool, int, int, str, int, bool]:
+    """Which of a client key's records counts: ended, most stages begun, earliest sequence, higher revision, folder."""
+    job, is_folder = entry
     begun = sum(stage.state != "pending" for stage in job.stages)
-    return (not job.ended, -begun, job.sequence, job.id)
+    return (not job.ended, -begun, job.sequence, job.id, -job.revision, not is_folder)

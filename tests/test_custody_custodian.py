@@ -91,9 +91,15 @@ def start(rig: LaneRig, held: Held, script: str) -> int:
 def log(rig: LaneRig) -> list[str]:
     """What happened, in order: the kernel's reads and kills, and the host's calls with what was on disk then."""
     events: list[str] = []
-    rig.host.after_call = lambda call: events.append(
-        f"{call['operation']} recorded={rig.recorded() is not None} noted={last_settle(rig.state) is not None}"
-    )
+
+    def record(call: dict[str, object]) -> None:
+        note = last_settle(rig.state)
+        events.append(
+            f"{call['operation']} recorded={rig.recorded() is not None} "
+            f"pending={note is not None and note.pending} released={note is not None and note.released}"
+        )
+
+    rig.host.after_call = record
     return events
 
 
@@ -106,7 +112,7 @@ def test_a_workerless_grant_is_released_by_the_none_case_of_the_proof_then_noted
     custody.latch(held.grant, Drain("release", "The queue is empty."))
     rig.tree.kernel.events.clear()
     keeper.tend()
-    assert events == ["release recorded=True noted=False"]  # The record stood through the release.
+    assert events == ["release recorded=True pending=True released=False"]  # Pending noted before release.
     assert ("populated", worker_branch(held.grant)) in rig.tree.kernel.events  # The proof read C/worker-G.
     assert custody.held is None and rig.recorded() is None
     note = last_settle(rig.state)
@@ -318,3 +324,18 @@ def test_the_settle_note_uses_the_clock_custody_runs_on(rig: LaneRig) -> None:
     keeper.tend()
     note = last_settle(rig.state)
     assert isinstance(note, LastSettle) and note.at >= 1500.0 and note.since(note.boot_id, rig.clock()) is not None
+
+
+def test_uncertain_custodian_release_reconciles_via_status_without_replaying_release(rig: LaneRig) -> None:
+    from fakes.slot_host import hang
+
+    custody, keeper = custodian(rig)
+    held = granted(rig, custody)
+    rig.host.inject("release", hang(after_effect=True))
+    custody.latch(held.grant, Drain("release", "The queue is empty."))
+    keeper.tend()
+    assert custody.held is not None and rig.calls("release") == ["release"] and rig.host.slot is None
+    rig.clock.skip(FAST.release_every)
+    keeper.tend()
+    assert custody.held is None and rig.recorded() is None
+    assert rig.calls("release") == ["release"] and rig.calls("status") == ["status"]

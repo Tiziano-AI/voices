@@ -71,6 +71,30 @@ def test_a_start_the_service_refuses_is_an_error_naming_the_journal(spark: FakeS
     assert "journalctl --user -u voices.service" in doc["error"]["message"]
 
 
+def test_notify_start_failure_surfaces_service_status_text(spark: FakeSystemd, monkeypatch):
+    from voices.spark import systemctl
+
+    assert run("service", "install")[0] == 0
+    spark.after_start = [
+        Shown("failed", "failed", "refused: FFmpeg is not on this service's PATH.", exit_status=78, result="exit-code")
+    ]
+    real_run = spark.run
+
+    def notify_fail(arguments):
+        ran = real_run(arguments)
+        if arguments and arguments[0] == "start":
+            return systemctl.Ran(
+                1, "", "Job for voices.service failed because the control process exited with error code."
+            )
+        return ran
+
+    monkeypatch.setattr(systemctl, "run_systemctl", notify_fail)
+    status, doc = run("service", "start")
+    assert status == 5 and doc["error"]["code"] == "service_control"
+    assert "FFmpeg is not on this service's PATH." in doc["error"]["message"]
+    assert "refused to start (exit status 78)" in doc["error"]["message"]
+
+
 def test_start_and_stop_refuse_until_the_unit_is_installed(spark: FakeSystemd):
     for command in ("start", "stop"):
         status, doc = run("service", command)

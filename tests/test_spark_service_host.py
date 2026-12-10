@@ -61,7 +61,7 @@ def test_34_a_grant_recorded_before_a_host_went_back_to_revision_2_is_kept_and_t
     assert listened == [] and rig.recorded()
     assert service.stages == ["settling", "stopping"]
     assert fake_gpu_slot.OLDER_HOST in service.said[-1][1]  # It says why, in the host's words.
-    assert set(rig.calls()[1:]) == {"release"}
+    assert rig.calls("release") == ["release"] and set(rig.calls()[1:]) <= {"release", "status"}
 
 
 def test_35_nothing_is_kept_beside_spark_and_both_folders_stay_private(rig: LaneRig):

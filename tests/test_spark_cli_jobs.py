@@ -13,7 +13,7 @@ import httpx
 import pytest
 from fakes.lane import FakeLane
 from helpers import seed_voice
-from spark_client_rig import ServiceRig, as_spark, invoke
+from spark_client_rig import ServiceRig, as_mac, as_spark, invoke
 
 from voices import cli_spark
 from voices.jobs.lane import Attempt, LaneInterruption
@@ -193,6 +193,7 @@ def test_jobs_show_wait_and_cancel_a_job_of_the_spark_service(tmp_path: Path, mo
 
 
 def test_jobs_show_and_wait_a_job_of_a_macs_studio_on_its_port(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    as_mac(monkeypatch)
     rig = ServiceRig(tmp_path, mac=True)
     rig.start()
     seed_voice(rig.library)

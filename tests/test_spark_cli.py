@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 from fakes.engine import FakeEngine
 from helpers import seed_clone_voice, seed_voice
-from spark_client_rig import ServiceRig, as_spark, decoders, invoke, wav_bytes
+from spark_client_rig import ServiceRig, as_mac, as_spark, decoders, invoke, wav_bytes
 
 import voices
 from voices.catalog import MAC
@@ -43,6 +43,7 @@ def same(text: Any, *roots: Path) -> Any:
 def test_reads_give_the_macs_documents_and_lines_from_the_services_library_and_outputs(
     service: ServiceRig, fake_engine: FakeEngine, monkeypatch: pytest.MonkeyPatch
 ):
+    as_mac(monkeypatch)
     seed_voice(service.library, "calm_guide")
     seed_clone_voice(service.library, "my_clip")
     monkeypatch.setenv("VOICES_LIBRARY", str(service.library))
@@ -78,6 +79,7 @@ def test_writes_give_the_macs_documents_through_the_services_jobs(
     """Design, a prompt file, a render, a clone review and save, a transcription, an alignment and a delete: the
     Spark's documents and exit statuses are the Mac's, the voices and outputs land in the service's stores, and
     the person's files reach the service as bodies (the clip's name, never its path)."""
+    as_mac(monkeypatch)
     decoders(monkeypatch)
     mac_library, mac_outputs = (tmp_path / "macos" / "voices").resolve(), (tmp_path / "macos" / "outputs").resolve()
     for library in (mac_library, service.library):
@@ -126,6 +128,7 @@ def test_writes_give_the_macs_documents_through_the_services_jobs(
 
 
 def test_human_writes_print_the_macs_lines(service: ServiceRig, fake_engine: FakeEngine, monkeypatch, tmp_path):
+    as_mac(monkeypatch)
     decoders(monkeypatch)
     clip = tmp_path / "clip.wav"
     clip.write_bytes(wav_bytes())

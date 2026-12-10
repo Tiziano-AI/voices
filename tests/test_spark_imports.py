@@ -6,6 +6,7 @@ modules are `None` in `sys.modules`, which makes `import` raise `ModuleNotFoundE
 return `None`, as on a machine without it.
 """
 
+import importlib.util
 import json
 import os
 import re
@@ -70,8 +71,13 @@ def test_linux_install_has_no_apple_or_engine_package_and_the_mac_keeps_its_engi
     assert "torch" not in mac
     # Voices imports huggingface_hub itself; it must not arrive only through the Mac's MLX stack.
     assert "huggingface-hub" in spark
+    mac_only = {"mlx", "mlx_audio", "transformers", "torch", "scipy", "tokenizers", "sounddevice"}
     absent = _absent_on_spark()
-    assert {"mlx", "mlx_audio", "transformers", "torch", "scipy", "tokenizers", "sounddevice"} <= set(absent)
+    if sys.platform == "darwin":
+        assert mac_only <= set(absent)
+    else:
+        assert "torch" in absent
+        assert all(importlib.util.find_spec(module) is None for module in mac_only)
     assert not {"voices", "numpy", "pydantic", "huggingface_hub", "fastapi", "typer"} & set(absent)
 
 

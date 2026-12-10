@@ -12,6 +12,7 @@ from studio_app import BASE_URL, finished, run, studio_app, submit
 
 from voices.domain.errors import StudioInUseError
 from voices.edge.studio_jobs import hold_studio_jobs, studio_state_folder
+from voices.home import current_home
 from voices.jobs.takes import JobLimits
 
 LINE = {"voice_ids": ["test_voice"], "text": "Hold the line."}
@@ -171,7 +172,7 @@ def test_the_service_view_names_the_home_its_source_and_its_queue(tmp_path: Path
         service = client.get("/api/service").json()
         released = client.post("/api/service/release")
 
-    assert service["home"] == "mac"
+    assert service["home"] == current_home()
     assert len(service["source_sha256"]) == 64
     assert (service["library"], service["outputs"]) == (str(tmp_path / "voices"), str(tmp_path / "outputs"))
     assert service["queue"] == {

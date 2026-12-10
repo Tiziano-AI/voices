@@ -2,15 +2,16 @@
 and worker files that import nothing but the standard library."""
 
 import ast
+import importlib.util
 import io
 import json
+import struct
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
-from scipy.io import wavfile
 from worker_child import FAKE_ENGINES, GRANT, WORKER_DIR, clone, design, float32, recognize, sha256
 
 from voices.catalog import SPARK
@@ -252,9 +253,19 @@ def test_the_worker_wav_is_mono_float32_that_other_readers_accept():
     wav = protocol.float_wav_header(2400, 24_000) + samples
     assert len(wav) == protocol.WAV_HEADER_BYTES + len(samples)
     assert protocol.split_float_wav(wav) == (24_000, samples)
-    rate, array = wavfile.read(io.BytesIO(wav))
-    assert (rate, array.dtype.str, array.shape) == (24_000, "<f4", (2400,))
-    assert array.tobytes() == samples
+    header = struct.unpack("<4sI4s4sIHHIIHHH4sII4sI", wav[: protocol.WAV_HEADER_BYTES])
+    expected = (
+        b"RIFF", 50 + len(samples), b"WAVE", b"fmt ", 18, 3, 1, 24_000, 96_000, 4, 32, 0,
+        b"fact", 4, 2400, b"data", len(samples),
+    )  # fmt: skip
+    assert header == expected
+    assert wav[protocol.WAV_HEADER_BYTES :] == samples
+    if importlib.util.find_spec("scipy") is not None:
+        from scipy.io import wavfile
+
+        rate, array = wavfile.read(io.BytesIO(wav))
+        assert (rate, array.dtype.str, array.shape) == (24_000, "<f4", (2400,))
+        assert array.tobytes() == samples
     for broken in (
         wav[:-1],
         wav + b"\0",

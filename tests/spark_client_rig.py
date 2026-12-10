@@ -117,6 +117,12 @@ class ServiceRig:
             return client.get("/api/jobs").json()
 
 
+def as_mac(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make this process a Mac to the command line and Studio routes, even when tests run on a Spark."""
+    monkeypatch.setattr(cli_spark, "current_home", lambda: "mac")
+    monkeypatch.setattr(job_routes, "current_home", lambda: "mac")
+
+
 def as_spark(monkeypatch: pytest.MonkeyPatch, rig: ServiceRig) -> None:
     """Make this process a DGX Spark to the command line, its service the rig's, its library the service's."""
     monkeypatch.setattr(cli_spark, "current_home", lambda: "spark")

@@ -8,6 +8,8 @@ from fastapi.testclient import TestClient
 from helpers import MOCK_AUDIO, seed_voice
 from studio_app import decoder, finished, preview, review, run, studio_client, submit
 
+from voices.home import current_home
+
 DESIGN_ROW = {
     "name": "Noir Narrator",
     "voice_id": "noir_narrator",
@@ -29,7 +31,7 @@ def test_ui_config_exposes_guided_scripts(tmp_path: Path):
 
     assert response.status_code == 200
     payload = response.json()
-    assert payload["home"] == "mac"
+    assert payload["home"] == current_home()
     assert payload["default_language"] == "English"
     assert "English" in payload["supported_languages"]
     assert "English" in payload["guided_scripts"]

@@ -2,6 +2,7 @@
 DGX Spark worker children and lanes never outlive their test."""
 
 import json
+import sys
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -22,6 +23,18 @@ from voices.spark.worker_root import prepare_root
 from voices.store import durable
 
 ROGUE = Path(__file__).parent / "fakes" / "rogue_worker.py"
+MAC_ONLY_TESTS = [
+    "test_alignment.py",
+    "test_alignment_model_selection.py",
+    "test_engine_seam.py",
+    "test_mlx_qwen.py",
+    "test_mlx_stt.py",
+    "test_reference_decoder_cache.py",
+    "test_render_provenance.py",
+    "test_transcription.py",
+]
+if sys.platform != "darwin":
+    collect_ignore = MAC_ONLY_TESTS
 
 
 @pytest.fixture(autouse=True)

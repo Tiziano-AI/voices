@@ -6,6 +6,7 @@ children on the fake engines, scripted memory and the rig's clock (``spark_servi
 
 import json
 import os
+import shutil
 import signal
 import socket
 import stat
@@ -24,8 +25,9 @@ from spark_service_rig import DESIGN_ROW, Service, design, places, record_grant,
 from studio_app import finished, submit
 
 from voices.catalog import SPARK
+from voices.checkpoints import snapshot_folder
 from voices.domain.errors import EXIT_REFUSED, ServiceRefusedError
-from voices.spark.lane_setup import snapshot_folder
+from voices.spark.engine_env import RECEIPT, SITE_PACKAGES
 from voices.spark.service import LISTENER_ENDED, SystemdStatus
 
 HOST_WAITS = "The shared LLM is restoring."
@@ -65,7 +67,9 @@ def test_the_service_settles_an_old_grant_first_retrying_each_wait_in_process_an
     ("missing", "words"),
     [
         ("ffmpeg", "FFmpeg is not on this service's PATH"),
-        ("engine", "The speech engine's environment is not installed"),
+        ("engine", "The speech engine is not installed: "),
+        ("unfinished engine", "is unfinished: an install stopped part way. `voices engine install --wheelhouse"),
+        ("damaged engine", "does not match its lock: 1 locked package not installed (numpy=="),
         ("worker", "lacks the worker's file"),
         ("checkpoint", "The speech recognition checkpoint Qwen/Qwen3-ASR-1.7B-hf"),
         ("studio", "lacks the Studio's pages"),
@@ -77,7 +81,12 @@ def test_what_this_machine_lacks_is_refused_with_78_after_settling_and_before_an
     if missing == "ffmpeg":
         changes["which"] = lambda _name: None
     elif missing == "engine":
-        (where.engine / "bin" / "python").unlink()
+        shutil.rmtree(where.engine)
+    elif missing == "unfinished engine":
+        (where.engine / RECEIPT).unlink()
+    elif missing == "damaged engine":
+        (numpy,) = (where.engine / SITE_PACKAGES).glob("numpy-*.dist-info")
+        shutil.rmtree(numpy)
     elif missing == "worker":
         where = replace(where, worker_engines=rig.tmp_path / "gone.py")
     elif missing == "checkpoint":

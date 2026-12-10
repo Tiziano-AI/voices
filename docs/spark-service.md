@@ -28,8 +28,8 @@ Nothing here imports Torch or MLX, and nothing but the service's lane runs DGX's
 | Library | `~/.voices`, or `VOICES_LIBRARY` |
 | Outputs | `~/.local/share/voices/outputs` |
 | State | `~/.local/state/voices/spark/`: `model.lock`, `grant.json`, `jobs/`, `worker/`; the root is exactly 0700 and holds nothing else of Voices |
-| Speech engine | `~/.local/share/voices/engines/f-5151/bin/python`, Voices' own environment for the worker |
-| Checkpoints | DGX's `~/.local/share/dgx/models/hub`, read by path and offline: `models--<org>--<name>/snapshots/<revision>/` with its `config.json` |
+| Speech engine | `~/.local/share/voices/engines/f-5151-d72545d4dfa8/bin/python`, Voices' own locked environment for the worker, which `voices engine install` builds ([engine](spark-engine.md)) |
+| Checkpoints | DGX's `~/.local/share/dgx/models/hub`, read by path and offline: `models--<org>--<name>/snapshots/<revision>/` with its `config.json`; `voices model fetch --download` fetches a missing one |
 | GPU host | DGX's `serve.py`, run as `/usr/bin/python3 -B serve.py gpu-slot ...` with no shell; its handover notice |
 | Listener | `127.0.0.1:8765`, whatever [public origin](#public-origin) it admits |
 
@@ -71,7 +71,7 @@ too (`service_restarted`), instead of failing it as a worker that exits by itsel
 | Status | When | systemd |
 | --- | --- | --- |
 | 0 | Stopped | Done |
-| 78 | Refused: what a restart cannot cure. An unsafe state folder; a grant record that cannot be read; FFmpeg not on `PATH`; no engine interpreter; a worker file or the Studio's pages missing from this install; a pinned snapshot missing from the hub; an interrupted publication that cannot be finished | Not restarted (`RestartPreventExitStatus`) |
+| 78 | Refused: what a restart cannot cure. An unsafe state folder; a grant record that cannot be read; FFmpeg not on `PATH`; no installed speech engine matching its lock; a worker file or the Studio's pages missing from this install; a pinned snapshot missing from the hub; an interrupted publication that cannot be finished | Not restarted (`RestartPreventExitStatus`) |
 | 1 | The listener ended by itself | Restarted |
 | 5 | The port is taken (`service_control`): it says `stopping` with the port and that another program holds it | Restarted |
 | other | Anything else | Restarted |
@@ -210,7 +210,8 @@ Asks the running service to let the GPU go: an idle worker now, a busy one once 
 
 On a Spark, `voices --json doctor` reports `home: "spark"`, the library and runtime as on a Mac, then `outputs`,
 `studio_bundle`, `ffmpeg`, `models` (the hub and each pinned checkpoint's `model_id`, `revision`, `snapshot` and
-whether it is `present`), `engine` (its interpreter and the worker's files), `service` (the status document above)
+whether it is `present`), `engine` (its state against its lock, its packages and problems, and the worker's files;
+[engine](spark-engine.md)), `service` (the status document above)
 and `refusals`, the words `voices serve` would refuse with now. It asks the GPU host nothing, starts no worker and
 imports no Torch. A Mac's doctor reports `home: "mac"`.
 

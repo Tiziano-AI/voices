@@ -1,9 +1,9 @@
 """The DGX Spark service for a test, built on a lane rig: its places under ``tmp_path``, its parts from the rig.
 
 The service runs its real start order on the rig's stand-in host, state folder, memory and clock, with real worker
-children on the fake engines behind an engine environment whose interpreter is this one. Its listener is a test's
-script: :func:`studio` enters the app as the real listener would (the runner starts, and stops when it ends) and
-hands the script a client. ``Service.said`` keeps every stage the service told systemd, in order.
+children on the fake engines behind an installed engine environment whose interpreter is this one. Its listener is
+a test's script: :func:`studio` enters the app as the real listener would (the runner starts, and stops when it
+ends) and hands the script a client. ``Service.said`` keeps every stage the service told systemd, in order.
 """
 
 import sys
@@ -13,6 +13,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from fakes.engine_installer import installed_engine
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from spark_lane_rig import BOOT, SETTINGS, Rig
@@ -31,12 +32,11 @@ DESIGN_ROW = {"voice_id": "spark_voice", "instruct": "A calm guide.", "text": "H
 
 
 def places(rig: Rig) -> SparkPlaces:
-    """Every place the service uses, under the rig's ``tmp_path``: the engine's interpreter is this Python."""
+    """Every place the service uses, under the rig's ``tmp_path``: an installed engine whose interpreter is this
+    Python."""
     tmp = rig.tmp_path
-    python = tmp / "engine" / "bin" / "python"
-    if not python.exists():
-        python.parent.mkdir(parents=True)
-        python.symlink_to(sys.executable)
+    if not (tmp / "engine").exists():
+        installed_engine(tmp / "engine")
         (tmp / "web").mkdir()
         (tmp / "web" / "index.html").write_text("<!doctype html><title>Voices</title>\n")
     found = SparkPlaces(

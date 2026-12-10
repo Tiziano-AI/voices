@@ -22,6 +22,7 @@ docs/audio-inference.md
 docs/jobs.md
 docs/performance-identity.md
 docs/spark-cli.md
+docs/spark-engine.md
 docs/spark-lane.md
 docs/spark-service.md
 docs/spark-slot.md
@@ -72,6 +73,7 @@ src/voices/adapter/mlx_runtime.py
 src/voices/adapter/mlx_stt.py
 src/voices/adapter/model_snapshot.py
 src/voices/catalog.py
+src/voices/checkpoints.py
 src/voices/cli.py
 src/voices/cli_align.py
 src/voices/cli_clone.py
@@ -79,6 +81,7 @@ src/voices/cli_compute.py
 src/voices/cli_create.py
 src/voices/cli_diagnostics.py
 src/voices/cli_edge.py
+src/voices/cli_engine.py
 src/voices/cli_entrypoint.py
 src/voices/cli_jobs.py
 src/voices/cli_json.py
@@ -133,6 +136,10 @@ src/voices/runtime_identity.py
 src/voices/spark/__init__.py
 src/voices/spark/client.py
 src/voices/spark/doctor.py
+src/voices/spark/engine_env.py
+src/voices/spark/engine_install.py
+src/voices/spark/engine_lock/f-5151.in
+src/voices/spark/engine_lock/f-5151.offline.txt
 src/voices/spark/follow.py
 src/voices/spark/grant.py
 src/voices/spark/handover.py
@@ -181,6 +188,7 @@ tests/fakes/__init__.py
 tests/fakes/clock.py
 tests/fakes/crashing_disk.py
 tests/fakes/engine.py
+tests/fakes/engine_installer.py
 tests/fakes/fake_engines.py
 tests/fakes/fake_gpu_slot.py
 tests/fakes/filling_store.py
@@ -231,6 +239,8 @@ tests/test_edge_local_admission.py
 tests/test_edge_private_reads.py
 tests/test_edge_service.py
 tests/test_edge_speech_inputs.py
+tests/test_engine_env.py
+tests/test_engine_processes.py
 tests/test_engine_seam.py
 tests/test_fake_gpu_slot.py
 tests/test_gate.py
@@ -250,6 +260,7 @@ tests/test_lane_real_cli.py
 tests/test_library_store.py
 tests/test_mlx_qwen.py
 tests/test_mlx_stt.py
+tests/test_model_fetch.py
 tests/test_model_snapshot.py
 tests/test_output_store.py
 tests/test_preview_export.py

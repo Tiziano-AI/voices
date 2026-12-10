@@ -151,7 +151,7 @@ uv run voices --json doctor
 
 - reports the effective voice library path and validated voice count
 - reports the output root, bundled studio bundle, and FFmpeg availability
-- reports `auth_required: false`, runtime identity (executable, source SHA-256 and selected dependency versions), configured model IDs/revisions, and library precedence
+- reports `auth_required: false`, runtime identity (executable, source SHA-256, selected dependency versions), configured model IDs/revisions and library precedence
 - exits with the library-integrity error if the saved voice library contains invalid entries
 
 ### `languages`
@@ -235,12 +235,12 @@ uv run voices record --mode guided --script "Your custom line here." --language 
 uv run voices --json record plan --mode guided --language English
 ```
 
-- `record` is the easiest ingress into the clone workflow; when it succeeds, the voice is already in your library
+- `record` is the easiest way into the clone workflow; on success the voice is already in your library
 - `guided` mode uses a curated per-language script and auto-stops after `30s`
 - `free` mode records until you stop it and enforces a minimum usable duration
-- both modes let you listen to the captured take, run STT, and show the actual transcript so you can `accept`, `retry`, `edit`, or `play` before save
+- both modes play the captured take, run STT and show the transcript so you can `accept`, `retry`, `edit` or `play` before save
 - in the browser, a failed transcript review keeps the captured take for **Retry review** or **Download take**, without reopening the microphone; Reset or closing the recording panel discards that unsaved browser take
-- `--name` must be non-empty after trimming; when `--id` is omitted and `--overwrite` is set, `record` overwrites the slug derived from the approved name instead of creating a suffixed new id
+- `--name` must be non-empty after trimming; with `--overwrite` and no `--id`, `record` overwrites the slug derived from the approved name instead of adding a suffixed id
 - `ffmpeg` must be available on `PATH`
 - `record plan` reports the guided script, target duration, free-mode minimum, and stop rule without using the microphone
 
@@ -270,7 +270,7 @@ uv run voices render bingo_caller --text-file ./line.txt --play
 - `--out-dir` chooses the output root; the default is `./outputs`
 - `--play` plays the rendered WAV after saving it
 - `--model-revision` selects a full 40-hex Base revision; the default is `a6eb4f68e4b056f1215157bb696209bc82a6db48`
-- new schema-v2 sidecars retain `base_model_revision` and generation-time `runtime` identity; older sidecars remain unchanged, with missing identity unknown rather than reconstructed
+- schema-v2 sidecars keep `base_model_revision` and generation-time `runtime`; older ones leave them unknown, never reconstructed
 
 ### `transcribe` and `align`
 
@@ -282,11 +282,17 @@ limits](docs/audio-inference.md). Neither captures, plays or saves audio.
 
 `jobs show|wait|cancel <job id>` reads, waits for or cancels a job of a DGX
 Spark's service or a Mac's Studio (`--port`). On a DGX Spark every library,
-outputs and model command is a [client of the service](docs/spark-cli.md).
+outputs and speech command is a [client of the service](docs/spark-cli.md).
+
+### `model fetch` and `engine install`
+
+`model fetch [--download]` reports, or fetches, this home's pinned
+checkpoints; a DGX Spark's `engine install` builds its
+[speech engine](docs/spark-engine.md).
 
 ### `list`, `resolve`, `show`, `outputs`, and `delete`
 
-Inspect and manage saved voices, resolve human input to stable ids, and inspect rendered outputs.
+Manage saved voices, resolve names to stable ids, and inspect rendered outputs.
 
 ```bash
 uv run voices list
@@ -363,7 +369,7 @@ Use `--language` explicitly whenever the target spoken language is not the defau
 
 For `voices design`, `--instruct` is the VoiceDesign description. Write it in English, as the [design guide](skills/voices-local-studio/references/voice-design-best-practices.md) explains; the CLI does not validate its language.
 
-`Auto` remains an upstream Qwen capability, but it is not a supported product input in this repo.
+`Auto` is an upstream Qwen capability, not a supported input here.
 
 Local STT supports more languages, but `design`, `clone` and `record` accept only these 10, so the saved library and synthesis stay aligned.
 
@@ -392,7 +398,7 @@ PLAYWRIGHT_SKIP_BROWSER_GC=1 pnpm --dir web exec playwright install chromium
 uv run devtools/gate.py
 ```
 
-The first command provisions the browser needed by acceptance tests; `PLAYWRIGHT_SKIP_BROWSER_GC=1` preserves other projects' shared browser-cache versions. The gate builds `web/dist`, runs fixture servers, and regenerates test artifacts. It mocks inference and audio devices: passing it does not establish real-model speech quality, microphone behavior, or audible acceptance.
+The first command installs the acceptance tests' browser; `PLAYWRIGHT_SKIP_BROWSER_GC=1` keeps other projects' shared browsers. The gate builds `web/dist`, runs fixture servers and regenerates test artifacts. It mocks inference and audio devices: passing it proves no real-model speech quality, microphone behavior or audible acceptance.
 
 The gate validates `skills/voices-local-studio` without an installed
 skill. Explicit standalone sync is separate from native plugin installation;

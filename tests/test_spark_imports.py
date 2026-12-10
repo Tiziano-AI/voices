@@ -15,7 +15,10 @@ from importlib.metadata import packages_distributions
 from pathlib import Path
 
 import pytest
+from fakes.engine_installer import installed_engine
 from helpers import runtime_closure
+
+from voices.spark.engine_env import INSTALL
 
 APPLE_AND_ENGINE = frozenset({"mlx", "mlx-audio", "mlx-metal", "transformers", "torch"})
 
@@ -147,7 +150,10 @@ main()
     assert payload["library"]["voice_count"] == 0
     assert payload["models"]["hub"] == str(home_dir / ".local/share/dgx/models/hub")
     assert {pin["present"] for pin in payload["models"]["checkpoints"].values()} == {False}
-    assert payload["engine"]["present"] is False
+    engine = payload["engine"]
+    assert (engine["state"], engine["packages"], engine["interpreter"]) == ("missing", None, None)
+    assert engine["path"] == str(home_dir / ".local/share/voices/engines/f-5151-d72545d4dfa8")
+    assert (engine["requires_python"], engine["lock_sha256"][:12]) == ("3.14.9", "d72545d4dfa8")
     service = payload["service"]
     assert (service["state"], service["systemd_problem"]) == ("unknown", "systemd cannot be asked about "
                                                                         "voices.service: systemctl is not installed "
@@ -155,7 +161,8 @@ main()
     assert service["grant"] == {"recorded": False, "grant": None, "recorded_at": None, "service_pid": None,
                                 "problem": None}  # fmt: skip
     assert "compute" not in payload
-    assert any("speech engine's environment" in refusal for refusal in payload["refusals"])
+    assert any(refusal.startswith("The speech engine is not installed: ") and "`voices engine install --wheelhouse "
+               in refusal for refusal in payload["refusals"])  # fmt: skip
     assert not (home_dir / ".local/state").exists()  # Doctor creates nothing.
 
 
@@ -174,7 +181,8 @@ def test_voices_serve_refuses_what_a_restart_cannot_cure_with_exit_status_78(tmp
     script = SPARK_HOME + "from voices.cli_entrypoint import main\nsys.argv = ['voices', 'serve']\nmain()\n"
     result = _run_on_spark(script, cwd=tmp_path, home=home_dir)
     assert result.returncode == 78, result.stderr
-    assert "speech engine's environment is not installed" in result.stderr
+    assert "The speech engine is not installed: " in result.stderr
+    assert f"`{INSTALL}` installs it, offline." in result.stderr
     assert result.stderr.splitlines()[0].startswith("starting: ")
     state = home_dir / ".local/state/voices"
     assert os.listdir(state) == ["spark"] and (state.stat().st_mode & 0o777) == 0o700
@@ -182,6 +190,7 @@ def test_voices_serve_refuses_what_a_restart_cannot_cure_with_exit_status_78(tmp
 
 def test_the_whole_start_runs_without_torch_or_the_macs_packages(tmp_path):
     """Every step up to a listening Studio, on a home with every place in order and no GPU host asked."""
+    installed_engine(tmp_path / "engine")
     result = _run_on_spark(
         SPARK_HOME
         + """
@@ -189,13 +198,11 @@ import threading
 from pathlib import Path
 from fastapi.testclient import TestClient
 from voices.catalog import SPARK
-from voices.spark.lane_setup import snapshot_folder
+from voices.checkpoints import snapshot_folder
 from voices.spark.places import SparkPlaces
 from voices.spark.service import ServiceParts, run_service
 from voices.spark.worker_process import ENGINES, MAIN
 tmp = Path(sys.argv[2])
-(tmp / "engine/bin").mkdir(parents=True)
-(tmp / "engine/bin/python").symlink_to(sys.executable)
 for pin in SPARK.pins.values():
     snapshot_folder(tmp / "hub", pin).mkdir(parents=True)
     (snapshot_folder(tmp / "hub", pin) / "config.json").write_text("{}")

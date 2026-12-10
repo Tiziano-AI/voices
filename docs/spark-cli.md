@@ -28,7 +28,8 @@ model runs. Nothing changes on the Mac, whose commands run its engine in their o
 | `say`, `render --play`, `record`, `record plan` | `device_unavailable` (exit 2) before anything is asked: the words name `voices render`, the Studio in the browser, or `voices clone review --audio` for a recording made elsewhere. |
 | `jobs show`, `wait`, `cancel` | [Below](#voices-jobs); they work on a Mac against `voices ui`'s Studio too. |
 
-Every other command (`doctor`, `languages`, `service ...`, `release`, `compute ...`, `edge get`) is unchanged.
+Every other command (`doctor`, `languages`, `service ...`, `release`, `compute ...`, `edge get`) is unchanged;
+`engine install` and `model fetch` run in their own process ([engine](spark-engine.md)).
 Audio and text the person names go to the service as request bodies under the listener's
 [upload rules](audio-inference.md#browser-uploads), never as paths it would open: 100 MiB per file, decoded within
 60 s to at most 600 s of audio, transcription and alignment reading the 16 kHz mono WAV it decodes to; an

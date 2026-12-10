@@ -2,12 +2,11 @@
 
 The library is ``~/.voices`` (or ``VOICES_LIBRARY``), the outputs ``~/.local/share/voices/outputs``, and the
 service's state ``~/.local/state/voices/spark``: its lock, its grant record, its jobs and its worker's folder. The
-speech engine's environment the worker runs in is Voices' own; the checkpoints it loads by path are DGX's, the
-pinned snapshots in DGX's Hugging Face hub, read offline. :func:`check` says what is missing; the service refuses to
-start without it, and doctor reports it. ``docs/spark-service.md`` owns this.
+speech engine's environment the worker runs in is Voices' own (:mod:`voices.spark.engine_env`); the checkpoints it
+loads by path are DGX's, the pinned snapshots in DGX's Hugging Face hub, read offline. :func:`check` says what is
+missing; the service refuses to start without it, and doctor reports it. ``docs/spark-service.md`` owns this.
 """
 
-import os
 import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -15,19 +14,18 @@ from pathlib import Path
 from typing import Final
 
 from voices.catalog import SPARK
+from voices.checkpoints import SPARK_HUB, Checkpoint, find_checkpoints
 from voices.config import get_library_path
-from voices.domain.engine_contracts import ROLES, Role
 from voices.spark import grant
+from voices.spark.engine_env import ENGINE, EngineReport, inspect_engine
 from voices.spark.handover import NOTICE
-from voices.spark.lane_setup import ROLE_WORDS, snapshot_folder
+from voices.spark.lane_setup import ROLE_WORDS
 from voices.spark.slot_cli import PYTHON, SERVE_PY
 from voices.spark.worker_process import ENGINES, MAIN
 from voices.studio_bundle import studio_bundle_path
 
 PORT: Final = 8765
 OUTPUTS: Final = Path("~/.local/share/voices/outputs")
-ENGINE: Final = Path("~/.local/share/voices/engines/f-5151")  # The speech engine's environment.
-HUB: Final = Path("~/.local/share/dgx/models/hub")
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,7 +54,7 @@ class SparkPlaces:
             outputs=OUTPUTS.expanduser(),
             state=grant.STATE_ROOT.expanduser(),
             engine=ENGINE.expanduser(),
-            hub=HUB.expanduser(),
+            hub=SPARK_HUB.expanduser(),
             serve_py=SERVE_PY.expanduser(),
             slot_python=PYTHON,
             notice=NOTICE.expanduser(),
@@ -80,23 +78,12 @@ class SparkPlaces:
 
 
 @dataclass(frozen=True, slots=True)
-class Checkpoint:
-    """One pinned checkpoint and whether its snapshot is in the hub, holding its ``config.json``."""
-
-    role: Role
-    model_id: str
-    revision: str
-    snapshot: Path
-    present: bool
-
-
-@dataclass(frozen=True, slots=True)
 class Readiness:
     """What the service needs on this machine, as found; :meth:`refusals` says, in words, what is missing."""
 
     places: SparkPlaces
     ffmpeg: str | None
-    engine: bool
+    engine: EngineReport
     worker_files: tuple[tuple[Path, bool], ...]
     checkpoints: tuple[Checkpoint, ...]
     studio_bundle: bool
@@ -105,8 +92,8 @@ class Readiness:
         places, missing = self.places, list[str]()
         if self.ffmpeg is None:
             missing.append("FFmpeg is not on this service's PATH (DGX installs it as /usr/bin/ffmpeg).")
-        if not self.engine:
-            missing.append(f"The speech engine's environment is not installed: {places.python} is not there.")
+        if (engine := self.engine.refusal()) is not None:
+            missing.append(engine)
         for path, present in self.worker_files:
             if not present:
                 missing.append(f"This Voices install lacks the worker's file {path}; reinstall Voices.")
@@ -114,7 +101,7 @@ class Readiness:
             if not pin.present:
                 missing.append(
                     f"The {ROLE_WORDS[pin.role]} checkpoint {pin.model_id} at revision {pin.revision} is not in "
-                    f"{places.hub}: {pin.snapshot} holds no config.json."
+                    f"{places.hub}: {pin.snapshot} holds no config.json. `voices model fetch --download` fetches it."
                 )
         if not self.studio_bundle:
             missing.append(f"This Voices install lacks the Studio's pages ({places.web_dist}); reinstall Voices.")
@@ -122,19 +109,14 @@ class Readiness:
 
 
 def check(places: SparkPlaces, which: Callable[[str], str | None] = shutil.which) -> Readiness:
-    """Look for FFmpeg (as Voices runs it, by name on ``PATH``), the engine's interpreter, the worker's files, each
-    pinned snapshot and the Studio's pages. Reads only; starts nothing and asks the GPU host nothing."""
-    python = places.python
-    checkpoints: list[Checkpoint] = []
-    for role in ROLES:
-        pin = SPARK.pins[role]
-        snapshot = snapshot_folder(places.hub, pin)
-        checkpoints.append(Checkpoint(role, pin.model_id, pin.revision, snapshot, (snapshot / "config.json").is_file()))
+    """Look for FFmpeg (as Voices runs it, by name on ``PATH``), the speech engine installed against its lock, the
+    worker's files, each pinned snapshot and the Studio's pages. Reads only; runs nothing and asks the GPU host
+    nothing."""
     return Readiness(
         places=places,
         ffmpeg=which("ffmpeg"),
-        engine=python.is_file() and os.access(python, os.X_OK),
+        engine=inspect_engine(places.engine),
         worker_files=tuple((path, path.is_file()) for path in (places.worker_main, places.worker_engines)),
-        checkpoints=tuple(checkpoints),
+        checkpoints=find_checkpoints(SPARK, places.hub),
         studio_bundle=(places.web_dist / "index.html").is_file(),
     )

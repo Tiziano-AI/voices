@@ -2,8 +2,8 @@
 
 On the DGX Spark home one worker process is the only thing that imports Torch or holds GPU memory. The service
 starts it for one GPU-slot grant, binds it, sends it one call at a time and ends it; the worker publishes nothing.
-Its three files ship in the Voices wheel under `voices/spark_worker/` but run on the engine environment's CPython
-3.14, which has Torch and no Voices:
+Its three files ship in the Voices wheel under `voices/spark_worker/` but run on the [engine](spark-engine.md)'s CPython
+3.14.9, which has Torch and no Voices:
 
 | File | Owns |
 | --- | --- |

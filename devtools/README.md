@@ -77,9 +77,10 @@ or ambient Node installations to prove Voices is current.
 
 A directory containing all model files is not proof of offline Hub resolution.
 Hugging Face Hub also uses cached repository-tree inventory. After authorized
-materialization through public `snapshot_download(repo_id=..., revision=...)`,
-verify the pinned revision with offline mode. Do not hand-write cache metadata,
-use mutable refs, duplicate caches or private provisioning fallbacks.
+materialization with `voices model fetch --download` (public `snapshot_download`
+at the pinned commit), verify the pinned revision with offline mode. Do not
+hand-write cache metadata, use mutable refs, duplicate caches or private
+provisioning fallbacks.
 
 The ForcedAligner snapshot's top-level config declares `qwen3_asr`. The adapter
 must call `load(snapshot_path, strict=True, model_type="qwen3_forced_aligner")`

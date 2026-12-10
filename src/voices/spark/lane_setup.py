@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import Final, Literal, Protocol
 
 from voices.catalog import SPARK, Catalogue
-from voices.domain.engine_contracts import ModelPin, Role
+from voices.checkpoints import snapshot_folder
+from voices.domain.engine_contracts import Role
 from voices.domain.errors import MissingDependencyError
 from voices.runtime_identity import RuntimeIdentity
 from voices.spark.memory import HOST_FLOOR, gib
@@ -119,11 +120,6 @@ class WorkerSetup:
         loop = self.loop if role in ("design", "base") else None
         frame: Frame = {"op": "load", "role": role, "model_id": pin.model_id, "revision": pin.revision, "loop": loop}
         return {**frame, "snapshot": os.path.normpath(snapshot.absolute())}
-
-
-def snapshot_folder(hub: Path, pin: ModelPin) -> Path:
-    """Where the Hugging Face hub keeps a pinned checkpoint's snapshot; the worker loads it by this path."""
-    return hub / f"models--{pin.model_id.replace('/', '--')}" / "snapshots" / pin.revision
 
 
 def worker_identity(hello: Frame, ready: Frame) -> RuntimeIdentity:

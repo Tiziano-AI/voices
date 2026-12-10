@@ -11,6 +11,7 @@ from voices.cli_compute import compute_app
 from voices.cli_create import create_app
 from voices.cli_diagnostics import register_diagnostic_commands
 from voices.cli_edge import edge_app
+from voices.cli_engine import engine_app, model_app
 from voices.cli_jobs import jobs_app
 from voices.cli_json import CliContext, run_cli_action
 from voices.cli_library import register_library_commands
@@ -29,6 +30,8 @@ app.add_typer(outputs_app, name="outputs")
 app.add_typer(edge_app, name="edge")
 app.add_typer(compute_app, name="compute")
 app.add_typer(jobs_app, name="jobs")
+app.add_typer(engine_app, name="engine")
+app.add_typer(model_app, name="model")
 
 
 @app.callback()

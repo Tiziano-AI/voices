@@ -215,6 +215,20 @@ class ServiceVersionMismatchError(VoicesError):
     exit_code = EXIT_MISSING
 
 
+class EngineInstallError(VoicesError):
+    """The DGX Spark's speech engine environment was not installed, or what is there is not what its lock names."""
+
+    code = "engine_install_failed"
+    exit_code = EXIT_INTERNAL
+
+
+class ModelFetchError(VoicesError):
+    """A pinned checkpoint could not be fetched, or did not arrive as exactly its pinned snapshot."""
+
+    code = "model_fetch_failed"
+    exit_code = EXIT_INTERNAL
+
+
 class WrongHomeError(VoicesError):
     """The command belongs to Voices' other home: the Mac runs its Studio itself, the DGX Spark through a service."""
 

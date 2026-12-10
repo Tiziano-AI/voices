@@ -33,32 +33,27 @@ generation; historical missing provenance remains unknown/null, without edits.
 ## HTTP input contract
 
 UI config includes `base_model_id/base_model_revision`. Voice summaries include
-`reference_sha256/reference_text_sha256`. Preview clips attach an `input` object
-derived from the generation draft, with:
+`reference_sha256/reference_text_sha256`. A preview stage's `clip` carries an
+`input` object derived from the generation draft, with:
 
 - `voice_id`, `text`, `language`
 - `base_model_id`, `base_model_revision`
 - `reference_sha256`, `reference_text_sha256`
 
-Preview and direct render accept optional `expected_reference` (both reference
-digests) and `expected_model` (model id/revision). Compare accepts
-`expected_references`, a map from voice id to both reference digests,
-`expected_languages`, a map to each observed effective language, and the same
-model expectation. The language precondition prevents a changed saved default
-from silently changing a compared performance. Missing expectations request current inputs; the
-bundled browser always supplies expectations. The workflow compares them with
-the coherent capture/model selection before inference. Preview/render mismatches
-produce HTTP 409 `InputConflictError`, not silent replacement. A valid Compare
-request returns HTTP 200 with one ordered result per requested voice:
-`{voice_id, clip, error}`, with exactly one of `clip` and `error` non-null.
-Errors carry `error_code` and `detail`. A target mismatch is that row's
-`InputConflictError`, with the same refresh instruction; other targets continue.
-Malformed requests still fail as a whole before generation.
-
-Reference-read I/O failures become `InvalidVoiceEntryError`; preview-write I/O
-failures become `PreviewStorageError`. Compare reports them per target without
-discarding successes. A standalone preview returns HTTP 409 or 503 respectively.
-This does not recover an unseen token after process termination or a lost response.
+A [preview job](jobs.md#the-studio-on-jobs), one voice or a compare of several,
+accepts `expected_references`, a map from voice id to both reference digests,
+`expected_languages`, a map to each observed effective language, and
+`expected_model` (model id/revision). A render job accepts `expected_reference`
+(both digests) and `expected_model`. The language precondition prevents a
+changed saved default from silently changing a compared performance. Missing
+expectations request current inputs; the bundled browser always supplies them.
+The job compares them with the coherent capture/model selection at submit,
+before inference. A mismatch fails that voice's stage with `input_conflict` and
+a refresh instruction, not silent replacement; other stages still run, one
+ordered stage per requested voice. Malformed requests are refused whole and
+queue nothing. Reference-read I/O failures fail their stage with
+`invalid_voice_entry` the same way. A take stays in the job store, so a lost
+response or a Studio restart does not lose it while the page follows its job.
 
 The browser submits its exact trimmed text; the server returns its effective
 normalized text. Conservative non-reuse when their normalization differs is
@@ -83,8 +78,8 @@ status.
 board retain original clips and successful download links across input edits.
 Noncurrent clips remain playable and explicitly saveable as their original
 performance, with original text and a reason they are not current. Remove/Clear
-cannot discard a card while saving. Export always uses its original token;
-expiration fails without replacement synthesis. No persistent browser journal
+cannot discard a card while saving. Export always names its original job and
+stage; a take the Studio no longer keeps fails without replacement synthesis. No persistent browser journal
 or alternate audio store is introduced.
 
 Compare retains each successful clip and export if another target fails. Retry

@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, type Page, test } from '@playwright/test';
 import { installStudioBrowserMocks } from './support';
 
 const baseUrl = process.env.PLAYWRIGHT_BASE_URL;
@@ -10,6 +10,12 @@ if (!baseUrl) {
 test.beforeEach(async ({ page }) => {
   await installStudioBrowserMocks(page);
 });
+
+/** The state of the newest design job: closing the dialog must have cancelled it on the Studio. */
+async function newestDesignState(page: Page): Promise<string | undefined> {
+  const jobs = (await (await page.request.get(`${baseUrl}/api/jobs`)).json()) as Array<{ kind: string; state: string }>;
+  return jobs.filter((job) => job.kind === 'design').at(-1)?.state;
+}
 
 for (const how of ['Close', 'Escape'] as const) {
   test(`closing an in-flight design request with ${how} prevents late persistence`, async ({ page }) => {
@@ -29,6 +35,7 @@ for (const how of ['Close', 'Escape'] as const) {
       await page.keyboard.press('Escape');
     }
     await expect(dialog).toHaveCount(0);
+    await expect.poll(() => newestDesignState(page)).toBe('cancelled');
     await page.waitForTimeout(1400);
 
     const voices = await page.request.get(`${baseUrl}/api/voices`);
@@ -60,6 +67,7 @@ test('closing during a real prompt-pack run leaves no late rows and no new voice
   await expect(dialog.getByRole('button', { name: 'Designing…', exact: true })).toBeVisible();
   await dialog.getByRole('button', { name: 'Close', exact: true }).click();
   await expect(dialog).toHaveCount(0);
+  await expect.poll(() => newestDesignState(page)).toBe('cancelled');
   await page.waitForTimeout(2600);
 
   const voices = (await (await page.request.get(`${baseUrl}/api/voices`)).json()) as Array<{ id: string }>;

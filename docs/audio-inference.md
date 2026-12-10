@@ -85,7 +85,7 @@ After any non-design ingress produces an audio file, both the CLI and the browse
 - `review_policy="record_guided"` covers guided recording and reuses the same transcript-review and save path without an extra minimum
 - `review_policy="record_free"` covers free recording and enforces the product minimum before transcript review is allowed
 - the only legal persistence step after review is `clone_reference_voice`, so `record` and `clone` save the same persisted voice kind
-- browser review tokens are single-spend. The save path claims one token exclusively before persistence, releases that claim only when persistence fails, and retires the token plus temp audio immediately after one successful save so concurrent saves cannot duplicate one approved take
+- a browser review is a [job](jobs.md#kept-takes) whose take saves as a voice at most once. The save runs under the take lock and is recorded in the review's stage with its request's digest, so concurrent or repeated saves return the same voice, a different save is refused, and a failed save can be retried, after a Studio restart too
 
 ### Browser uploads
 
@@ -94,7 +94,7 @@ Studio clone/record audio and prompt packs are bounded before any workflow runs:
 - the listener counts body bytes as they arrive, before multipart parsing: `config.MAX_UPLOAD_BYTES` (100 MiB) for the file plus 1 MiB for fields. A declared length past that is refused before any byte is read, and so is the first byte past it or past the declared length; oversize is 413 `RequestTooLarge` in the browser envelope. One file and at most five fields of 64 KiB
 - at most `config.MAX_CONCURRENT_UPLOADS` (2) uploads run at once, and each first reserves its worst case in `config.MAX_UPLOAD_SPOOL_BYTES` (256 MiB): twice its declared length (its cap when it declares none) for the parser's copy and the attempt copy, plus the largest normalized WAV for audio. An upload that finds no slot or no room is refused unread with 429 `UploadBusy` and can be retried when others finish; the budget always holds one full upload
 - the parser's copy stays in memory up to 1 MiB, then moves to an unnamed file in the system temporary folder, because Starlette gives its upload files no folder choice; it disappears when closed or when the studio process ends, and its bytes count in the budget above
-- each upload is copied into its own attempt folder inside the studio process's private, lock-held temporary folder and removed after success, failure, or a browser that left before review; a starting studio removes the folders of studios whose process is gone, never a live studio's reviews
+- each upload is copied into its own attempt folder inside the studio process's private, lock-held temporary folder, which its request removes when it ends, whether the decoded take was queued for review, failed, or the browser left; reservation and folder last only for the request, and only the decoded WAV joins the review job. A starting studio removes the folders of studios whose process is gone, never a live studio's uploads
 - audio decodes in a CPU FFmpeg child that reads only the local file through approved containers (WAV, AIFF, CAF, MP3, FLAC, Ogg, WebM, MP4/M4A, ADTS AAC) and decoders, is killed after `config.UPLOAD_DECODE_TIMEOUT_SECONDS` (60 s), keeps 2 KiB of diagnostics, and is refused beyond `config.MAX_UPLOAD_AUDIO_SECONDS` (600 s) or with no samples
 - review, transcription and save read only the resulting 24 kHz mono 16-bit WAV, never the uploaded bytes
 

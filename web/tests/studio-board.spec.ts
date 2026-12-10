@@ -1,5 +1,6 @@
 import { expect, type Locator, type Page, test } from '@playwright/test';
 
+import { fulfillFailedPreview, type PreviewJobRequest, submittedRequest } from './jobs';
 import { installStudioBrowserMocks } from './support';
 
 const baseUrl = process.env.PLAYWRIGHT_BASE_URL;
@@ -24,17 +25,9 @@ async function cardPosition(card: Locator): Promise<string> {
 }
 
 test('audition board generation tolerates partial preview failure', async ({ page }) => {
-  await page.route('**/api/preview', async (route) => {
-    const payload = route.request().postDataJSON() as { voice_id?: string; text?: string; language?: string | null };
-    if (payload.voice_id === 'radio_spark') {
-      await route.fulfill({
-        status: 503,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          error_code: 'GenerationError',
-          detail: 'Synthetic radio failure.',
-        }),
-      });
+  await page.route('**/api/jobs/preview', async (route) => {
+    if (submittedRequest<PreviewJobRequest>(route.request()).voice_ids.includes('radio_spark')) {
+      await fulfillFailedPreview(route, 'Synthetic radio failure.');
       return;
     }
     await route.continue();

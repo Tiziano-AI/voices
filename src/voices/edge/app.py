@@ -1,13 +1,17 @@
+"""The Studio's local HTTP app: the bundled page, library reads, prompt-pack parsing and the job routes.
+
+Engine work reaches the Studio only as jobs (``voices.edge.job_routes``); the app owns the runner's lifetime.
+"""
+
 import threading
 import webbrowser
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
 
 import uvicorn
-from fastapi import FastAPI, File, Form, Request, Response, UploadFile, status
+from fastapi import FastAPI, File, Form, Response, UploadFile, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -16,55 +20,36 @@ from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.types import ASGIApp
 
+import voices
 from voices import config
 from voices.compute import LOCAL_COMPUTE, ComputeSelection
-from voices.domain.contracts import VoiceRecord
 from voices.domain.engine_contracts import Engine
-from voices.domain.errors import InvalidInputError, OperationCancelledError, VoicesError
-from voices.edge.contracts import (
-    BatchDesignForm,
-    CloneReviewForm,
-    CloneSaveRequest,
-    CompareRequest,
-    DesignRequest,
-    OutputDownloadTarget,
-    PreviewRequest,
-    RenderRequest,
-    UiConfigResponse,
-)
-from voices.edge.errors import (
-    OVERWRITE_MATCHES,
-    edge_payload_for_error,
-    edge_status_for_error,
-    studio_error_message,
-)
+from voices.domain.errors import VoicesError
+from voices.edge.contracts import OutputDownloadTarget, PromptPackForm, PromptPackRow, UiConfigResponse
+from voices.edge.errors import edge_payload_for_error, edge_status_for_error
+from voices.edge.job_routes import REVIEW_JOB_PATH, UPLOAD_FIELD_MAX_BYTES, job_router
 from voices.edge.listener_gate import GatePolicy, ListenerGate, UploadRoute
 from voices.edge.local_admission import LISTEN_HOST, PublicOrigin
 from voices.edge.service import (
-    OperationCancellationRegistry,
     StudioContext,
-    batch_result_from_records,
-    create_compare_clips,
-    create_preview_clip,
     delete_voice,
-    dry_run_batch_design,
-    export_preview_artifact,
     list_voice_summaries,
-    load_batch_design,
     load_voice_detail,
-    prepare_batch_prompt_voice,
-    prepare_clone_upload,
-    prepare_design_voice,
-    record_clone_review,
+    parse_prompt_pack,
     reference_audio_bytes,
-    render_artifact,
-    save_clone_from_review,
-    save_design_voice,
 )
-from voices.edge.storage import StudioAssetStore, StudioSpool
+from voices.edge.storage import StudioSpool
+from voices.edge.studio_jobs import hold_studio_jobs
+from voices.home import current_home
+from voices.jobs.kind import StageContext
+from voices.jobs.runner import JobRunner
+from voices.jobs.store import JobStore
+from voices.jobs.takes import JobLimits
+from voices.runtime_identity import source_sha256
 from voices.store.output_store import resolve_output_path
 from voices.studio_bundle import resolve_web_dist
 from voices.workflow.clone_voice import upload_decoded_max_bytes
+from voices.workflow.synthesize_voice import speech_checkpoints
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,11 +61,9 @@ class LaunchOptions:
     public_origin: PublicOrigin | None = None
 
 
-CLONE_REVIEW_PATH = "/api/clone/review"
-BATCH_DESIGN_PATH = "/api/design/batch"
+PROMPT_PACK_PATH = "/api/design/pack"
 JSON_BODY_MAX_BYTES = 1024 * 1024
 UPLOAD_FORM_ALLOWANCE_BYTES = 1024 * 1024
-UPLOAD_FIELD_MAX_BYTES = 64 * 1024
 
 
 def studio_url(port: int) -> str:
@@ -90,16 +73,14 @@ def studio_url(port: int) -> str:
 
 @asynccontextmanager
 async def _edge_lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Own temp asset cleanup for the edge process."""
+    """Run the Studio's job queue while the app serves, and remove its temporary folder after."""
+    context = app.state.context
+    context.runner.start()
     try:
         yield
     finally:
-        context = app.state.context
-        if isinstance(context, StudioContext):
-            context.asset_store.cleanup()
-        spool = app.state.spool
-        if isinstance(spool, StudioSpool):
-            spool.close()
+        context.runner.close()
+        context.spool.close()
 
 
 class StudioApp(FastAPI):
@@ -128,8 +109,8 @@ def _gate_policy(public_origin: PublicOrigin | None) -> GatePolicy:
         public=public_origin,
         body_max=JSON_BODY_MAX_BYTES,
         uploads={
-            CLONE_REVIEW_PATH: UploadRoute(upload_body_max, too_large, decoded_max=upload_decoded_max_bytes()),
-            BATCH_DESIGN_PATH: UploadRoute(upload_body_max, too_large),
+            REVIEW_JOB_PATH: UploadRoute(upload_body_max, too_large, decoded_max=upload_decoded_max_bytes()),
+            PROMPT_PACK_PATH: UploadRoute(upload_body_max, too_large),
         },
         max_uploads=config.MAX_CONCURRENT_UPLOADS,
         spool_budget=config.MAX_UPLOAD_SPOOL_BYTES,
@@ -155,42 +136,27 @@ def _validation_response(error: RequestValidationError | ValidationError) -> JSO
     return JSONResponse(status_code=400, content={"error_code": "RequestValidationError", "detail": detail})
 
 
-async def _raise_if_disconnected(request: Request) -> None:
-    """Fail before persistence when the browser has canceled the request."""
-    if await request.is_disconnected():
-        raise InvalidInputError("Browser request was canceled before persistence.")
-
-
-def _raise_if_cancelled(context: StudioContext, operation_token: str | None) -> None:
-    """Fail before persistence when the browser explicitly canceled the operation."""
-    if context.cancellations.is_cancelled(operation_token):
-        context.cancellations.forget(operation_token)
-        raise OperationCancelledError("Browser request was canceled before persistence.")
-
-
 def create_edge_app(
     *,
     library: Path,
     out_dir: Path,
     engine: Engine,
+    job_root: Path,
     web_dist: Path | None = None,
     compute: ComputeSelection = LOCAL_COMPUTE,
     public_origin: PublicOrigin | None = None,
     spool_parent: Path | None = None,
+    limits: JobLimits = JobLimits(),
 ) -> FastAPI:
-    """Create the studio FastAPI app for one configured library root and the engine its models run in."""
+    """Create the Studio app for one library and outputs folder, whose jobs live under ``job_root``.
+
+    Building the app recovers the jobs a previous Studio left there; the app runs them while it serves.
+    """
     app = StudioApp(_gate_policy(public_origin))
-    app.state.spool = spool = StudioSpool.open(spool_parent)
-    app.state.context = StudioContext(
-        library=library,
-        out_dir=out_dir,
-        asset_store=StudioAssetStore(spool.root),
-        engine=engine,
-        cancellations=OperationCancellationRegistry(),
-        compute=compute,
-    )
-    # The legacy SSH lane keeps its own pins; everything else is this home's engine.
-    checkpoints = compute if compute.backend == "dgx" else engine
+    runner = JobRunner(JobStore(job_root), StageContext(engine, library, out_dir, compute), None, limits=limits)
+    context = StudioContext(runner=runner, spool=StudioSpool.open(spool_parent))
+    app.state.context = context
+    checkpoints = speech_checkpoints(engine, compute)
 
     @app.exception_handler(VoicesError)
     async def handle_voices_error(_request: object, error: VoicesError) -> JSONResponse:
@@ -221,29 +187,22 @@ def create_edge_app(
     @app.get("/api/ui-config", response_model=UiConfigResponse)
     async def ui_config() -> UiConfigResponse:
         model, revision = checkpoints.model("base")
-        return UiConfigResponse(base_model_id=model, base_model_revision=revision, compute_backend=compute.backend)
-
-    @app.post("/api/operations/{operation_token}/cancel", status_code=status.HTTP_204_NO_CONTENT)
-    async def operation_cancel(operation_token: str) -> Response:
-        context = app.state.context
-        context.cancellations.cancel(operation_token)
-        return Response(status_code=status.HTTP_204_NO_CONTENT)
+        return UiConfigResponse(
+            home=current_home(), base_model_id=model, base_model_revision=revision, compute_backend=compute.backend
+        )
 
     @app.get("/api/voices")
-    async def voices() -> list[dict[str, object]]:
-        context = app.state.context
+    async def voices_list() -> list[dict[str, object]]:
         summaries = await run_in_threadpool(list_voice_summaries, context.library)
         return [summary.model_dump(mode="json") for summary in summaries]
 
     @app.get("/api/voices/{voice_id}")
     async def voice_detail(voice_id: str) -> dict[str, object]:
-        context = app.state.context
         detail = await run_in_threadpool(load_voice_detail, context.library, voice_id)
         return detail.model_dump(mode="json")
 
     @app.get("/api/voices/{voice_id}/reference-audio")
     async def voice_reference_audio(voice_id: str) -> Response:
-        context = app.state.context
         audio = await run_in_threadpool(reference_audio_bytes, context.library, voice_id)
         return Response(
             content=audio,
@@ -251,133 +210,29 @@ def create_edge_app(
             headers={"Content-Disposition": f'attachment; filename="{voice_id}-reference.wav"'},
         )
 
-    @app.get("/api/assets/{token}.wav")
-    async def asset_audio(token: str) -> FileResponse:
-        context = app.state.context
-        path = context.asset_store.asset_path(token)
-        return FileResponse(path=path, media_type="audio/wav", filename=path.name)
-
-    @app.post("/api/preview")
-    async def preview(request: PreviewRequest) -> dict[str, object]:
-        context = app.state.context
-        clip = await run_in_threadpool(create_preview_clip, context, request)
-        return clip.model_dump(mode="json")
-
-    @app.post("/api/compare")
-    async def compare(request: CompareRequest) -> list[dict[str, object]]:
-        context = app.state.context
-        results = await run_in_threadpool(create_compare_clips, context, request)
-        return [result.model_dump(mode="json") for result in results]
-
-    @app.post("/api/previews/{token}/export")
-    async def export_preview(token: str) -> dict[str, object]:
-        context = app.state.context
-        artifact = await run_in_threadpool(export_preview_artifact, context, token)
-        return artifact.model_dump(mode="json")
-
-    @app.post("/api/render")
-    async def render(request: RenderRequest) -> dict[str, object]:
-        context = app.state.context
-        artifact = await run_in_threadpool(render_artifact, context, request)
-        return artifact.model_dump(mode="json")
-
     @app.get("/api/outputs/{voice_id}/{filename}")
     async def output_file(voice_id: str, filename: str) -> FileResponse:
-        context = app.state.context
         target = OutputDownloadTarget(voice_id=voice_id, filename=filename)
         path = resolve_output_path(context.out_dir, target.voice_id, target.filename)
         media_type = "application/json" if path.suffix == ".json" else "audio/wav"
         return FileResponse(path=path, media_type=media_type, filename=path.name)
 
-    @app.post("/api/design")
-    async def design(request: Request, payload: DesignRequest) -> dict[str, object]:
-        context = app.state.context
-        prepared = await run_in_threadpool(prepare_design_voice, context, payload)
-        try:
-            _raise_if_cancelled(context, payload.operation_token)
-            await _raise_if_disconnected(request)
-            detail = await run_in_threadpool(save_design_voice, context, prepared, payload.overwrite)
-            return detail.model_dump(mode="json")
-        finally:
-            context.cancellations.forget(payload.operation_token)
-
-    @app.post(BATCH_DESIGN_PATH, form_limits={"max_files": 1, "max_fields": 5, "max_part_size": UPLOAD_FIELD_MAX_BYTES})
-    async def design_batch(
-        request: Request,
+    @app.post(PROMPT_PACK_PATH, form_limits={"max_files": 1, "max_fields": 3, "max_part_size": UPLOAD_FIELD_MAX_BYTES})
+    async def prompt_pack(
         file: UploadFile = File(...),
         language: str = Form(config.DEFAULT_LANGUAGE),
         text: str | None = Form(None),
         overwrite: bool = Form(False),
-        dry_run: bool = Form(False),
-        operation_token: str | None = Form(None),
-    ) -> dict[str, object]:
-        context = app.state.context
-        form = BatchDesignForm(
-            language=language,
-            text=text,
-            overwrite=overwrite,
-            dry_run=dry_run,
-            operation_token=operation_token,
-        )
-        loaded = await run_in_threadpool(load_batch_design, context, file, form)
-        if loaded.form.dry_run:
-            try:
-                return (await run_in_threadpool(dry_run_batch_design, context, loaded)).model_dump(mode="json")
-            finally:
-                context.cancellations.forget(loaded.form.operation_token)
-        successes: list[VoiceRecord] = []
-        failures: list[tuple[str, str]] = []
-        try:
-            for prompt in loaded.prompts:
-                try:
-                    prepared = await run_in_threadpool(prepare_batch_prompt_voice, context, loaded, prompt)
-                    _raise_if_cancelled(context, loaded.form.operation_token)
-                    await _raise_if_disconnected(request)
-                    detail = await run_in_threadpool(save_design_voice, context, prepared, loaded.form.overwrite)
-                    successes.append(detail.record)
-                except OperationCancelledError:
-                    raise
-                except VoicesError as exc:
-                    failures.append((prompt.id, studio_error_message(exc, overwrite_control=OVERWRITE_MATCHES)))
-            return batch_result_from_records(successes, failures).model_dump(mode="json")
-        finally:
-            context.cancellations.forget(loaded.form.operation_token)
-
-    @app.post(CLONE_REVIEW_PATH, form_limits={"max_files": 1, "max_fields": 5, "max_part_size": UPLOAD_FIELD_MAX_BYTES})
-    async def clone_review(
-        request: Request,
-        audio: UploadFile = File(...),
-        language: str = Form(config.DEFAULT_LANGUAGE),
-        review_policy: Literal["import", "record_guided", "record_free"] = Form("import"),
-        transcript: str | None = Form(None),
-        name: str | None = Form(None),
-        voice_id: str | None = Form(None),
-    ) -> dict[str, object]:
-        context = app.state.context
-        form = CloneReviewForm(
-            language=language,
-            review_policy=review_policy,
-            transcript=transcript,
-            name=name,
-            voice_id=voice_id,
-        )
-        prepared = await run_in_threadpool(prepare_clone_upload, context, audio, form)
-        await _raise_if_disconnected(request)
-        draft = await run_in_threadpool(record_clone_review, context, prepared)
-        return draft.model_dump(mode="json")
-
-    @app.post("/api/clone/save")
-    async def clone_save(request: CloneSaveRequest) -> dict[str, object]:
-        context = app.state.context
-        detail = await run_in_threadpool(save_clone_from_review, context, request)
-        return detail.model_dump(mode="json")
+    ) -> list[PromptPackRow]:
+        form = PromptPackForm(language=language, text=text, overwrite=overwrite)
+        return await run_in_threadpool(parse_prompt_pack, context, file, form)
 
     @app.delete("/api/voices/{voice_id}", status_code=status.HTTP_204_NO_CONTENT)
     async def voice_delete(voice_id: str) -> Response:
-        context = app.state.context
         await run_in_threadpool(delete_voice, context, voice_id)
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
+    app.include_router(job_router(context, source_sha256(Path(voices.__file__).parent)))
     if web_dist is not None:
         app.mount("/", StaticFiles(directory=web_dist, html=True), name="studio")
 
@@ -392,18 +247,24 @@ def _open_browser(url: str) -> None:
 def launch_edge_server(
     *, library: Path, out_dir: Path, launch: LaunchOptions, engine: Engine, compute: ComputeSelection = LOCAL_COMPUTE
 ) -> None:
-    """Launch the bundled browser studio on 127.0.0.1, never trusting forwarding headers."""
+    """Launch the bundled browser studio on 127.0.0.1, never trusting forwarding headers.
+
+    The Studio holds its library and outputs folder's job store for as long as it runs; a second Studio on the
+    same pair is refused rather than running the same jobs twice.
+    """
     web_dist = resolve_web_dist()
-    app = create_edge_app(
-        library=library,
-        out_dir=out_dir,
-        engine=engine,
-        web_dist=web_dist,
-        compute=compute,
-        public_origin=launch.public_origin,
-    )
-    if launch.open_browser:
-        opener = threading.Timer(interval=0.8, function=_open_browser, args=[studio_url(launch.port)])
-        opener.daemon = True
-        opener.start()
-    uvicorn.run(app, host=LISTEN_HOST, port=launch.port, log_level="warning", proxy_headers=False)
+    with hold_studio_jobs(library, out_dir) as job_root:
+        app = create_edge_app(
+            library=library,
+            out_dir=out_dir,
+            engine=engine,
+            job_root=job_root,
+            web_dist=web_dist,
+            compute=compute,
+            public_origin=launch.public_origin,
+        )
+        if launch.open_browser:
+            opener = threading.Timer(interval=0.8, function=_open_browser, args=[studio_url(launch.port)])
+            opener.daemon = True
+            opener.start()
+        uvicorn.run(app, host=LISTEN_HOST, port=launch.port, log_level="warning", proxy_headers=False)

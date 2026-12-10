@@ -1,0 +1,49 @@
+/* A job waiting its turn: why, for how long, and a way to cancel it. */
+.job-notice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.5rem 0.62rem;
+  border: 1px dashed var(--line-strong);
+  border-radius: 2px;
+  background: var(--panel-2);
+}
+
+.job-notice p {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  min-width: 0;
+  font-size: 0.86rem;
+  overflow-wrap: anywhere;
+}
+
+.job-notice strong {
+  font-weight: 600;
+}
+
+.job-notice-waited {
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+
+.job-notice.is-compact {
+  padding: 0.32rem 0.4rem;
+  gap: 6px;
+}
+
+.job-notice.is-compact p {
+  font-size: 0.76rem;
+}
+
+.connection-banner {
+  position: relative;
+  z-index: 2;
+  margin: 0;
+  padding: 0.6rem 1rem;
+  border-bottom: 1px solid rgba(245, 197, 99, 0.5);
+  background: var(--warn-soft);
+  color: var(--warn);
+}

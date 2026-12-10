@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { expect, type Page, test } from '@playwright/test';
+import { endedJob, failedStage, fulfillJob, reviewedJob } from './jobs';
 import { installStudioBrowserMocks } from './support';
 
 const baseUrl = process.env.PLAYWRIGHT_BASE_URL;
@@ -116,24 +117,17 @@ test('reset invalidates an older permission request without retiring the new cap
 
 test('failed review keeps the captured bytes for download and an explicit retry', async ({ page }) => {
   const postedTakes: string[] = [];
-  await page.route('**/api/clone/review', async (route) => {
+  await page.route('**/api/jobs/review', async (route) => {
     const body = route.request().postDataBuffer()?.toString() ?? '';
     postedTakes.push(body.match(/Content-Type: audio\/webm\r\n\r\n([\s\S]*?)\r\n--/)?.[1] ?? '');
     if (postedTakes.length === 1) {
-      await route.fulfill({ status: 503, json: { detail: 'Synthetic transcript service failure.' } });
+      await fulfillJob(route, endedJob('review', [failedStage(0, 'Synthetic transcript service failure.')]));
       return;
     }
-    await route.fulfill({
-      json: {
-        review_token: 'recovered-take',
-        suggested_voice_id: 'recovered-voice',
-        transcript: 'Synthetic test transcript.',
-        language: 'English',
-        duration_seconds: 4,
-        segments: [],
-        audio_url: '/api/assets/recovered-take.wav',
-      },
-    });
+    await fulfillJob(
+      route,
+      reviewedJob({ suggested_voice_id: 'recovered-voice', transcript: 'Synthetic test transcript.' }),
+    );
   });
   const dialog = await openRecorder(page);
   await dialog.getByRole('button', { name: 'Start recording', exact: true }).click();
@@ -156,8 +150,8 @@ test('failed review keeps the captured bytes for download and an explicit retry'
 });
 
 test('reset explicitly discards a failed take and permits a new recording', async ({ page }) => {
-  await page.route('**/api/clone/review', (route) =>
-    route.fulfill({ status: 503, json: { detail: 'Synthetic transcript service failure.' } }),
+  await page.route('**/api/jobs/review', (route) =>
+    fulfillJob(route, endedJob('review', [failedStage(0, 'Synthetic transcript service failure.')])),
   );
   const dialog = await openRecorder(page);
   await dialog.getByRole('button', { name: 'Start recording', exact: true }).click();

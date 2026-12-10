@@ -319,18 +319,12 @@ def test_the_background_runner_works_the_queue_and_wakes_whoever_waits(tmp_path,
     assert jobs.fault is None
 
 
-def test_the_mac_store_never_flushes_and_the_spark_store_flushes_every_step(tmp_path, library):
-    def flushes(durable: bool) -> list[tuple[str, ...]]:
-        base = tmp_path / ("spark" if durable else "mac")
-        seed_voice(base / "library", "test_voice")
-        with pytest.MonkeyPatch.context() as patch:
-            disk = CrashingDisk(patch)
-            jobs = runner(base, FakeEngine(), durable=durable)
-            job = jobs.submit(RENDER, client_key="render")
-            drain(jobs)
-        assert jobs.get(job.id).state == "done"
-        ours = {"jobs", job.id, f".new-{job.id}"}
-        return [effect for effect in disk.trace if effect[0].startswith("sync") and effect[1] in ours]
-
-    assert flushes(durable=False) == []
-    assert len(flushes(durable=True)) > 5
+def test_the_job_store_flushes_every_step_on_both_homes(tmp_path, library):
+    with pytest.MonkeyPatch.context() as patch:
+        disk = CrashingDisk(patch)
+        jobs = runner(tmp_path, FakeEngine())
+        job = jobs.submit(RENDER, client_key="render")
+        drain(jobs)
+    assert jobs.get(job.id).state == "done"
+    ours = {"jobs", job.id, f".new-{job.id}"}
+    assert len([effect for effect in disk.trace if effect[0].startswith("sync") and effect[1] in ours]) > 5

@@ -12,6 +12,7 @@ import type {
   VoiceSummary,
 } from '../lib/types';
 import type { AuditionBoardActions, AuditionBoardState } from './useAuditionBoard';
+import type { DeckJob, DeckJobs } from './usePerformanceSession';
 
 /** State projected from the browser studio controller into the top-level shell. */
 export interface StudioControllerState {
@@ -28,6 +29,9 @@ export interface StudioControllerState {
   compareClips: ComparedPerformance[];
   compareArtifacts: Record<string, RenderArtifact>;
   renderArtifact: RenderArtifact | null;
+  deckJobs: DeckJobs;
+  /** The Studio stopped answering while this page follows jobs; following resumes once it is back. */
+  jobConnectionLost: boolean;
   searchQuery: string;
   creationMode: CreationMode;
   creationOpen: boolean;
@@ -66,6 +70,7 @@ export interface StudioControllerActions {
   compare: () => Promise<void>;
   render: () => Promise<void>;
   renderCompareSet: () => Promise<void>;
+  cancelDeckJob: (which: DeckJob) => void;
   toggleCompare: (voiceId: string) => void;
   deleteVoice: (voice: VoiceSummary) => Promise<void>;
   voiceCreated: (detail: VoiceDetail) => Promise<void>;

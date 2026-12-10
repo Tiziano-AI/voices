@@ -35,13 +35,14 @@ saved library voice or published render.
 - The bundled browser UI is launched by `voices ui` for one selected library and port.
 - It listens only on `127.0.0.1` (also addressed as `localhost`, not `[::1]`); there is no `--host`.
 - `--port` selects the listening port for the current process.
-- The product has no `voices ui status`, `voices ui stop`, runtime lock file, or `/api/health` contract.
+- The product has no `voices ui status`, `voices ui stop`, or `/api/health` contract. One studio serves a library and outputs pair at a time; a second one on the same pair is refused.
 
 ## Runtime-state contract
 
 - `voices doctor` checks readiness without loading a model.
 - Runtime UI state is process-owned by the terminal session running `voices ui`.
-- Unsaved browser previews and compare clips are temporary, cleaned up when the edge stops. **Save preview**, board **Save clip**, **Save original clip** and **Save compared clips** retain those exact WAV bytes and generation-time provenance. A token exports once; retry reuses its persisted pair. An expired token fails without generating replacement audio. Partial compare saves retain successful downloads.
+- The studio runs generation, review and design as queued jobs. A waiting job shows why and for how long, and **Cancel** stops it; a save already under way finishes. Its jobs and unsaved takes survive a studio restart for a day, bounded in number and size.
+- **Save preview**, board **Save clip**, **Save original clip** and **Save compared clips** retain the exact WAV bytes heard and their generation-time provenance. A take exports once; retry reuses its persisted pair. A take the studio no longer keeps fails without generating replacement audio. Partial compare saves retain successful downloads.
 - A partial comparison retains playable/saveable successes; **Retry** requests only failed current inputs. A failed replacement keeps the earlier clip and its download, never presenting it as the replacement. Removing the last library voice leaves retained stage/compare/board work accessible, but new generation needs an available voice.
 - A board card is one performance, not a voice slot. Freshness compares exact text, effective language, reference WAV/transcript and model against the latest observed inputs. Input edits retain old clips and links; returning to the same inputs restores freshness. **Save original clip** explicitly saves noncurrent audio. Remove/Clear wait for its save to finish. Coverage separates distinct ready, pending, failed and unattempted voices; retry failed cards explicitly.
 - If generation reports changed reference/model inputs, refresh before retrying. The server rejects a mismatched selection before inference rather than silently using the replacement reference.

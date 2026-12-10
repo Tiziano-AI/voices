@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, ValidationInfo, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from voices import config
 from voices.domain.contracts import (
@@ -11,14 +11,13 @@ from voices.domain.contracts import (
     OutputRecord,
     VoiceRecord,
     VoiceSaveOutcome,
-    require_optional_supported_language,
     require_supported_language,
     require_voice_id,
     validate_output_artifact_name,
 )
 from voices.domain.create_contracts import GUIDED_RECORDING_SCRIPTS, TranscriptionSegment
-from voices.domain.speech_contracts import SpeechInput, SpeechModelIdentity, SpeechReferenceIdentity
-from voices.edge.errors import EdgeErrorPayload
+from voices.domain.speech_contracts import SpeechInput
+from voices.home import Home
 
 
 def _require_non_empty(label: str, value: str) -> str:
@@ -35,6 +34,7 @@ class UiConfigResponse(BaseModel):
 
     supported_languages: tuple[str, ...] = SUPPORTED_LANGUAGE_LABELS
     default_language: str = DEFAULT_LANGUAGE_LABEL
+    home: Home
     base_model_id: str
     base_model_revision: str
     compute_backend: Literal["mlx", "dgx"] = "mlx"
@@ -69,117 +69,22 @@ class VoiceDetail(BaseModel):
     reference_audio_url: str
 
 
-class PreviewRequest(BaseModel):
-    """One immediate synthesized preview request."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    voice_id: str
-    text: str
-    language: str | None = None
-    expected_reference: SpeechReferenceIdentity | None = None
-    expected_model: SpeechModelIdentity | None = None
-
-    @field_validator("voice_id")
-    @classmethod
-    def validate_voice_id(cls, value: str) -> str:
-        """Require a saved-voice id before preview synthesis starts."""
-        return require_voice_id(value)
-
-    @field_validator("text")
-    @classmethod
-    def validate_text(cls, value: str) -> str:
-        """Require non-empty preview text."""
-        return _require_non_empty("text", value)
-
-    @field_validator("language")
-    @classmethod
-    def validate_language(cls, value: str | None) -> str | None:
-        """Normalize optional preview language overrides."""
-        return require_optional_supported_language(value)
-
-
-class CompareRequest(BaseModel):
-    """Compare one line across multiple saved voices."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    voice_ids: list[str]
-    text: str
-    language: str | None = None
-    expected_references: dict[str, SpeechReferenceIdentity] | None = None
-    expected_model: SpeechModelIdentity | None = None
-    expected_languages: dict[str, str] | None = None
-
-    @field_validator("expected_languages")
-    @classmethod
-    def validate_expected_languages(cls, value: dict[str, str] | None) -> dict[str, str] | None:
-        """Validate observed per-voice languages before comparing saved defaults."""
-        if value is None:
-            return None
-        return {
-            require_voice_id(voice_id): require_supported_language(language) for voice_id, language in value.items()
-        }
-
-    @field_validator("voice_ids")
-    @classmethod
-    def validate_voice_ids(cls, value: list[str]) -> list[str]:
-        """Require at least one saved-voice id for compare."""
-        if not value:
-            raise ValueError("voice_ids must not be empty")
-        return [require_voice_id(voice_id) for voice_id in value]
-
-    @field_validator("text")
-    @classmethod
-    def validate_text(cls, value: str) -> str:
-        """Require non-empty compare text."""
-        return _require_non_empty("text", value)
-
-    @field_validator("language")
-    @classmethod
-    def validate_language(cls, value: str | None) -> str | None:
-        """Normalize optional compare language overrides."""
-        return require_optional_supported_language(value)
-
-
 class PreviewClip(BaseModel):
-    """One ephemeral playable clip exposed to the browser."""
+    """One take of a preview job, playable from the job store and exportable once as it was generated.
+
+    ``id`` is ``<job>.<stage>``: the take's identity for as long as its job is kept.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    token: str
+    id: str
+    job_id: str
+    stage: int
     voice_id: str
     kind: str
     language: str
     audio_url: str
     input: SpeechInput
-
-
-class CompareSuccess(BaseModel):
-    """One playable comparison occurrence, independent of other voices' failures."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    voice_id: str
-    clip: PreviewClip
-    error: None = None
-
-
-class CompareFailure(BaseModel):
-    """One failed comparison target without discarding successful occurrences."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    voice_id: str
-    clip: None = None
-    error: EdgeErrorPayload
-
-
-CompareResult = CompareSuccess | CompareFailure
-
-
-class RenderRequest(PreviewRequest):
-    """Persist one rendered output."""
 
 
 class RenderArtifact(BaseModel):
@@ -192,60 +97,12 @@ class RenderArtifact(BaseModel):
     sidecar_url: str
 
 
-class DesignRequest(BaseModel):
-    """Create one designed voice from the browser studio."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    name: str
-    voice_id: str | None = None
-    instruct: str
-    text: str
-    language: str = DEFAULT_LANGUAGE_LABEL
-    overwrite: bool = False
-    operation_token: str | None = None
-
-    @field_validator("name")
-    @classmethod
-    def validate_name(cls, value: str) -> str:
-        """Require a display name for browser design saves."""
-        return _require_non_empty("name", value)
-
-    @field_validator("voice_id")
-    @classmethod
-    def validate_voice_id(cls, value: str | None) -> str | None:
-        """Normalize the optional browser-supplied design id."""
-        if value is None:
-            return None
-        return require_voice_id(value)
-
-    @field_validator("instruct", "text")
-    @classmethod
-    def validate_non_empty(cls, value: str, info: ValidationInfo) -> str:
-        """Require design prompt and reference text."""
-        return _require_non_empty(info.field_name or "value", value)
-
-    @field_validator("language")
-    @classmethod
-    def validate_language(cls, value: str) -> str:
-        """Normalize the required design language."""
-        return require_supported_language(value)
-
-    @field_validator("operation_token")
-    @classmethod
-    def validate_operation_token(cls, value: str | None) -> str | None:
-        """Normalize the optional browser cancellation token."""
-        if value is None:
-            return None
-        return _require_non_empty("operation_token", value)
-
-
 class CloneReviewDraft(BaseModel):
-    """Ephemeral review draft returned before clone save."""
+    """A review job's draft, returned before the take is saved as a voice by naming that job."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    review_token: str
+    job_id: str
     suggested_voice_id: str
     transcript: str
     language: str
@@ -259,17 +116,11 @@ class CloneSaveRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    review_token: str
+    review_job_id: str
     voice_id: str
     name: str
     transcript: str
     overwrite: bool = False
-
-    @field_validator("review_token")
-    @classmethod
-    def validate_review_token(cls, value: str) -> str:
-        """Require the single-spend review token."""
-        return _require_non_empty("review token", value)
 
     @field_validator("voice_id")
     @classmethod
@@ -290,67 +141,45 @@ class CloneSaveRequest(BaseModel):
         return _require_non_empty("transcript", value)
 
 
-class BatchDesignRow(BaseModel):
-    """One row in the batch-design browser result.
+class PromptPackRow(BaseModel):
+    """One parsed prompt-pack row: the voice it would design, with what, and what saving its id would do now.
 
-    Dry-run rows carry the description in ``detail``, the reference line the row would design with in
-    ``reference_text`` (``None`` when neither the row nor the shared text supplies one), the language it
-    would be designed in, which the real run uses too: the row's own, else the batch language, and in
-    ``save`` what saving its id would do now, by the rule the real run applies before generating.
+    ``reference_text`` is the row's own line, else the shared text (``None`` when neither supplies one);
+    ``language`` is the row's own, else the pack's; ``save`` applies the rule a design job applies at submit.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     voice_id: str
     name: str
-    status: str
-    detail: str
-    reference_text: str | None = None
-    language: str | None = None
-    save: VoiceSaveOutcome | None = None
+    instruct: str
+    reference_text: str | None
+    language: str
+    save: VoiceSaveOutcome
 
 
-class BatchDesignResult(BaseModel):
-    """Projected result for one browser batch-design action."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    dry_run: bool
-    rows: list[BatchDesignRow]
-
-
-class BatchDesignForm(BaseModel):
-    """Validated multipart metadata for batch design upload."""
+class PromptPackForm(BaseModel):
+    """Validated multipart metadata for parsing a prompt pack."""
 
     model_config = ConfigDict(extra="forbid")
 
     language: str = DEFAULT_LANGUAGE_LABEL
     text: str | None = None
     overwrite: bool = False
-    dry_run: bool = False
-    operation_token: str | None = None
 
     @field_validator("language")
     @classmethod
     def validate_language(cls, value: str) -> str:
-        """Normalize the batch default language."""
+        """Normalize the pack's default language."""
         return require_supported_language(value)
 
     @field_validator("text")
     @classmethod
     def validate_text(cls, value: str | None) -> str | None:
-        """Normalize the optional shared batch reference line."""
+        """Normalize the optional shared reference line."""
         if value is None:
             return None
         return _require_non_empty("text", value)
-
-    @field_validator("operation_token")
-    @classmethod
-    def validate_operation_token(cls, value: str | None) -> str | None:
-        """Normalize the optional batch cancellation token."""
-        if value is None:
-            return None
-        return _require_non_empty("operation_token", value)
 
 
 class CloneReviewForm(BaseModel):
@@ -358,6 +187,7 @@ class CloneReviewForm(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    client_key: str
     language: str = DEFAULT_LANGUAGE_LABEL
     review_policy: Literal["import", "record_guided", "record_free"] = "import"
     transcript: str | None = None
@@ -414,3 +244,26 @@ class OutputDownloadTarget(BaseModel):
     def validate_filename(cls, value: str) -> str:
         """Require a canonical render artifact basename."""
         return validate_output_artifact_name(value)
+
+
+class QueueView(BaseModel):
+    """How many of this home's kept jobs wait, run or have ended."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    waiting: int
+    running: int
+    ended: int
+
+
+class ServiceView(BaseModel):
+    """What serves this Studio: its home, the source it loaded, the library and outputs it uses and its queue."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    home: Home
+    version: str
+    source_sha256: str
+    library: str
+    outputs: str
+    queue: QueueView

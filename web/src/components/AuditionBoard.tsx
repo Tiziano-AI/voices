@@ -8,7 +8,9 @@ import {
   type AuditionBoardState,
   type BoardCandidate,
 } from '../hooks/useAuditionBoard';
+import { jobWait } from '../lib/jobs';
 import type { AudioSessionState } from '../lib/types';
+import { JobNotice } from './JobNotice';
 
 interface AuditionBoardProps {
   state: AuditionBoardState;
@@ -27,7 +29,7 @@ interface DragState {
 
 function displayStatus(candidate: BoardCandidate, audioSession: AudioSessionState): string {
   if (candidate.saveStatus === 'saving') return 'saving';
-  if (candidate.generationStatus === 'pending') return 'generating';
+  if (candidate.generationStatus === 'pending') return jobWait(candidate.job, 0) ? 'waiting' : 'generating';
   if (candidate.generationStatus === 'failed') return 'error';
   if (!candidate.current) return 'stale';
   if (audioSession.source?.kind === 'board' && audioSession.source.id === candidate.id) {
@@ -244,11 +246,13 @@ export function AuditionBoard({ state, actions, languageOptions, audioSession }:
               <div className="candidate-meta">
                 <span>{candidate.clip?.input.language ?? candidate.requestedInput.language}</span>
                 <span>
-                  {candidate.generationStatus === 'pending'
-                    ? 'Generating'
-                    : candidate.generationStatus === 'failed'
-                      ? 'Failed'
-                      : 'Ready'}
+                  {status === 'waiting'
+                    ? 'Waiting'
+                    : candidate.generationStatus === 'pending'
+                      ? 'Generating'
+                      : candidate.generationStatus === 'failed'
+                        ? 'Failed'
+                        : 'Ready'}
                   {candidate.saveStatus === 'saving' ? ' · Saving' : candidate.saveStatus === 'saved' ? ' · Saved' : ''}
                 </span>
               </div>
@@ -261,6 +265,12 @@ export function AuditionBoard({ state, actions, languageOptions, audioSession }:
               {candidate.generationError || candidate.saveError ? (
                 <p className="candidate-error">{candidate.generationError ?? candidate.saveError}</p>
               ) : null}
+              <JobNotice
+                job={candidate.job}
+                label={`the preview of ${candidate.voiceName}`}
+                onCancel={() => actions.cancelCandidate(candidate.id)}
+                compact
+              />
 
               <div className="candidate-actions">
                 <button

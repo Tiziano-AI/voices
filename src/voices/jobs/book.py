@@ -109,11 +109,17 @@ class JobBook:
                 self.changed.wait(remaining)
 
     def purge(self, keep: timedelta) -> None:
-        """Remove jobs that ended longer ago than they are kept; a client key that made one may then submit anew."""
+        """Remove jobs that ended longer ago than they are kept."""
         with self.lock:
             now = self.clock()
             for job in [job for job in self._jobs.values() if job.ended and job.since + keep <= now]:
-                self.store.remove(job.id)
-                del self._jobs[job.id]
-                if self._keys.get(job.client_key) == job.id:
-                    del self._keys[job.client_key]
+                self.remove(job.id)
+
+    def remove(self, job_id: str) -> None:
+        """Remove one job and its files; the client key that made it may then submit anew."""
+        with self.lock:
+            job = self.get(job_id)
+            self.store.remove(job.id)
+            del self._jobs[job.id]
+            if self._keys.get(job.client_key) == job.id:
+                del self._keys[job.client_key]

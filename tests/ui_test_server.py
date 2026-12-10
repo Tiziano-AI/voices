@@ -15,11 +15,13 @@ if str(REPO_ROOT / "tests") not in sys.path:
 
 from fakes.engine import FakeEngine  # noqa: E402
 from helpers import LONG_MOCK_AUDIO, seed_clone_voice, seed_voice  # noqa: E402
+from studio_app import decoder  # noqa: E402
 
-from voices.domain.create_contracts import TranscriptionDraft  # noqa: E402
 from voices.edge.app import create_edge_app, resolve_web_dist  # noqa: E402
-from voices.util.slug import voice_id_from_name  # noqa: E402
-from voices.workflow.clone_voice import PreparedCloneReview  # noqa: E402
+
+# How long the "slow" fixture's engine takes per call, so a browser test can watch jobs wait and cancel them.
+SLOW_DESIGN_SECONDS = 1.0
+SLOW_SPEECH_SECONDS = 1.2
 
 
 def build_app(fixture: str, engine: FakeEngine):
@@ -33,46 +35,37 @@ def build_app(fixture: str, engine: FakeEngine):
     if fixture == "many":
         for index in range(44):
             seed_voice(library, f"batch_voice_{index:02d}")
-    elif fixture in {"seeded", "slow-design"}:
+    elif fixture in {"seeded", "slow"}:
         seed_voice(library, "noir_narrator")
         seed_voice(library, "radio_spark")
         seed_clone_voice(library, "matteo")
 
-    app = create_edge_app(library=library, out_dir=out_dir, engine=engine, web_dist=resolve_web_dist())
-    return app
+    return create_edge_app(
+        library=library, out_dir=out_dir, engine=engine, job_root=fixture_root / "jobs", web_dist=resolve_web_dist()
+    )
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, required=True)
-    parser.add_argument("--fixture", choices=["empty", "seeded", "slow-design", "many"], required=True)
+    parser.add_argument("--fixture", choices=["empty", "seeded", "slow", "many"], required=True)
     args = parser.parse_args()
-
-    def mock_prepare_clone_review(*, request, **_: object) -> PreparedCloneReview:
-        requested_name = request.requested_name or request.fallback_name
-        return PreparedCloneReview(
-            draft=TranscriptionDraft(
-                transcript="Hello from local STT.",
-                language="English",
-                duration_seconds=4.0,
-                segments=[],
-            ),
-            normalized_audio=LONG_MOCK_AUDIO,
-            suggested_voice_id=voice_id_from_name(requested_name),
-        )
 
     engine = FakeEngine()
 
-    def slow_design(**_arguments: object):
-        time.sleep(1.0)
-        return engine.audio()
+    def slow(seconds: float):
+        def call(**_arguments: object):
+            time.sleep(seconds)
+            return engine.audio()
 
-    if args.fixture == "slow-design":
-        engine.handlers["design"] = slow_design
+        return call
+
+    if args.fixture == "slow":
+        engine.handlers["design"] = slow(SLOW_DESIGN_SECONDS)
+        engine.handlers["speak"] = slow(SLOW_SPEECH_SECONDS)
 
     with (
-        patch("voices.workflow.clone_voice.normalize_upload_audio", return_value=4.0),
-        patch("voices.workflow.clone_voice.prepare_clone_review", side_effect=mock_prepare_clone_review),
+        patch("voices.workflow.clone_voice.normalize_upload_audio", side_effect=decoder()),
         patch("voices.workflow.clone_voice.convert_to_reference_audio", return_value=LONG_MOCK_AUDIO),
     ):
         app = build_app(args.fixture, engine)

@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { expect, type Page, test } from '@playwright/test';
+import { fulfillFailedPreview, fulfillPreview } from './jobs';
 import { installStudioBrowserMocks, playedAudioUrls, resolveAudioPlay, setAudioPlayMode } from './support';
 
 const baseUrl = process.env.PLAYWRIGHT_BASE_URL;
@@ -68,7 +69,7 @@ test('preview playback waits for the browser play promise before claiming playin
   await expect(page.locator('.transport-panel')).toHaveAttribute('data-audio-source-kind', 'preview');
   await resolveAudioPlay(page);
   await expect(page.locator('.transport-panel')).toHaveAttribute('data-audio-status', 'playing');
-  await expect.poll(() => playedAudioUrls(page)).toContainEqual(expect.stringContaining('/api/assets/'));
+  await expect.poll(() => playedAudioUrls(page)).toContainEqual(expect.stringContaining('/api/jobs/'));
 });
 
 test('playback denial is visible and never masquerades as playing', async ({ page }) => {
@@ -188,7 +189,7 @@ test('changing the line retains a late original preview without autoplay', async
     releasePreview = resolve;
   });
 
-  await page.route('**/api/preview', async (route) => {
+  await page.route('**/api/jobs/preview', async (route) => {
     await delayedPreview;
     await route.continue();
   });
@@ -213,16 +214,9 @@ test('opening creation abandons a late preview error', async ({ page }) => {
     releasePreview = resolve;
   });
 
-  await page.route('**/api/preview', async (route) => {
+  await page.route('**/api/jobs/preview', async (route) => {
     await previewReleased;
-    await route.fulfill({
-      status: 503,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        error_code: 'GenerationError',
-        detail: 'Late preview failure.',
-      }),
-    });
+    await fulfillFailedPreview(route, 'Late preview failure.');
   });
 
   await page.getByRole('button', { name: 'Play preview' }).click();
@@ -241,18 +235,9 @@ test('late preview responses do not overwrite a new voice selection', async ({ p
     releasePreview = resolve;
   });
 
-  await page.route('**/api/preview', async (route) => {
+  await page.route('**/api/jobs/preview', async (route) => {
     await previewReleased;
-    await route.fulfill({
-      contentType: 'application/json',
-      body: JSON.stringify({
-        token: 'late-preview',
-        voice_id: 'matteo',
-        kind: 'generated',
-        language: 'English',
-        audio_url: '/api/assets/late-preview.wav',
-      }),
-    });
+    await fulfillPreview(route);
   });
 
   await page.getByRole('button', { name: 'Play preview' }).click();

@@ -1,16 +1,17 @@
 """Exact preview publication through the real local edge and output store."""
 
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
 from fakes.engine import FakeEngine, repinned
 from fastapi.testclient import TestClient
 from helpers import MOCK_AUDIO, seed_voice
+from studio_app import BASE_URL, decoder, finished, review, studio_app
+from studio_app import preview as run_preview
 
 from voices.catalog import MAC
-from voices.edge.app import create_edge_app
 from voices.runtime_identity import RuntimeIdentity
 from voices.store import durable
 from voices.workflow import synthesize_voice
@@ -31,15 +32,17 @@ def studio(tmp_path, monkeypatch):
     )
     engine = FakeEngine(runtime=identity, speak=lambda **_arguments: engine.audio(audio))
     monkeypatch.setattr(synthesize_voice, "utc_now", lambda: "2026-10-19T12:00:00Z")
-    app = create_edge_app(library=library, out_dir=out, engine=engine, web_dist=None)
-    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+    app = studio_app(tmp_path, engine, library=library, out_dir=out)
+    with TestClient(app, base_url=BASE_URL) as client:
         yield client, app.state.context, voice, identity, engine
 
 
 def preview(client):
-    response = client.post("/api/preview", json={"voice_id": "test_voice", "text": "Keep this performance."})
-    assert response.status_code == 200, response.text
-    return response.json()
+    return run_preview(client, "test_voice", text="Keep this performance.")
+
+
+def export_url(clip):
+    return f"/api/jobs/{clip['job_id']}/stages/{clip['stage']}/export"
 
 
 def test_export_keeps_exact_wav_and_generation_provenance_after_inputs_change(studio, monkeypatch):
@@ -55,7 +58,7 @@ def test_export_keeps_exact_wav_and_generation_provenance_after_inputs_change(st
     )
     engine.handlers["speak"] = MagicMock(side_effect=AssertionError("export must not synthesize"))
 
-    response = client.post(f"/api/previews/{clip['token']}/export")
+    response = client.post(export_url(clip))
     assert response.status_code == 200, response.text
     artifact = response.json()
     assert client.get(artifact["audio_url"]).content == auditioned
@@ -75,7 +78,7 @@ def test_export_keeps_exact_wav_and_generation_provenance_after_inputs_change(st
 def test_repeated_and_concurrent_export_reuses_one_persisted_pair(studio):
     client, context, _voice, _identity, engine = studio
     clip = preview(client)
-    url = f"/api/previews/{clip['token']}/export"
+    url = export_url(clip)
     with ThreadPoolExecutor(max_workers=4) as pool:
         responses = list(pool.map(lambda _: client.post(url), range(8)))
     assert all(response.status_code == 200 for response in responses)
@@ -85,23 +88,53 @@ def test_repeated_and_concurrent_export_reuses_one_persisted_pair(studio):
     assert len(engine.calls) == 1
 
 
-def test_unknown_review_and_missing_preview_audio_cannot_export(studio):
+def test_only_a_kept_preview_take_exports(studio, tmp_path):
     client, context, _voice, _identity, engine = studio
-    review = context.asset_store.save_review_audio(MOCK_AUDIO, "English", "test_voice")
+    with (
+        patch("voices.workflow.clone_voice.normalize_upload_audio", side_effect=decoder()),
+        patch("voices.workflow.clone_voice.convert_to_reference_audio", return_value=MOCK_AUDIO),
+    ):
+        reviewed = finished(client, review(client))
     clip = preview(client)
-    context.asset_store.asset_path(clip["token"]).unlink()
-    for token in ("unknown", review.review_token, clip["token"]):
-        response = client.post(f"/api/previews/{token}/export")
-        assert response.status_code == 404, response.text
-        assert "Preview expired or not found" in response.json()["detail"]
+    (tmp_path / "jobs" / clip["job_id"] / "stage-0.wav").unlink()
+    refused = {
+        "unknown": client.post("/api/jobs/0123456789abcdef0123456789abcdef/stages/0/export"),
+        "review": client.post(f"/api/jobs/{reviewed['id']}/stages/0/export"),
+        "no stage": client.post(f"/api/jobs/{clip['job_id']}/stages/3/export"),
+        "lost audio": client.post(export_url(clip)),
+    }
+    assert {name: response.status_code for name, response in refused.items()} == {
+        "unknown": 404,
+        "review": 404,
+        "no stage": 404,
+        "lost audio": 409,
+    }
+    assert refused["lost audio"].json()["error_code"] == "JobRecordError"
     assert not context.out_dir.exists()
-    assert len(engine.calls) == 1
+    assert len(engine.arguments("speak")) == 1
+
+
+def test_a_restarted_studio_still_exports_the_take_once(tmp_path):
+    seed_voice(tmp_path / "voices")
+    engine = FakeEngine()
+    with TestClient(studio_app(tmp_path, engine), base_url=BASE_URL) as client:
+        clip = run_preview(client, "test_voice")
+        first = client.post(export_url(clip)).json()
+    engine.handlers["speak"] = MagicMock(side_effect=AssertionError("a restart must not synthesize"))
+    with TestClient(studio_app(tmp_path, engine), base_url=BASE_URL) as client:
+        audio = client.get(clip["audio_url"])
+        again = client.post(export_url(clip))
+        job = client.get(f"/api/jobs/{clip['job_id']}").json()
+    assert audio.status_code == 200
+    assert again.status_code == 200 and again.json() == first
+    assert job["stages"][0]["artifact"] == first
+    assert len(list((tmp_path / "outputs").rglob("*.wav"))) == 1
 
 
 def test_cross_origin_export_is_rejected_without_publication(studio):
     client, context, _voice, _identity, _engine = studio
     clip = preview(client)
-    response = client.post(f"/api/previews/{clip['token']}/export", headers={"Origin": "https://untrusted.example"})
+    response = client.post(export_url(clip), headers={"Origin": "https://untrusted.example"})
     assert response.status_code == 403
     assert response.json()["error_code"] == "RequestNotAdmitted"
     assert not context.out_dir.exists()
@@ -113,7 +146,7 @@ def test_export_uses_output_root_safety_boundary(studio, tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
     context.out_dir.symlink_to(outside, target_is_directory=True)
-    response = client.post(f"/api/previews/{clip['token']}/export")
+    response = client.post(export_url(clip))
     assert response.status_code == 400
     assert "must not be a symlink" in response.json()["detail"]
     assert list(outside.iterdir()) == []
@@ -132,8 +165,8 @@ def test_partial_copy_failure_cleans_staging_and_keeps_preview_retryable(studio,
 
     monkeypatch.setattr(durable, "write_file", fail_wav_copy)
     with pytest.raises(OSError, match="synthetic copy failure"):
-        client.post(f"/api/previews/{clip['token']}/export")
+        client.post(export_url(clip))
     assert [path.name for path in (context.out_dir / "test_voice").iterdir()] == [".render.lock"]
     assert [path.name for path in (context.out_dir / ".publications").iterdir()] == [".lock"]
     monkeypatch.setattr(durable, "write_file", write_file)
-    assert client.post(f"/api/previews/{clip['token']}/export").status_code == 200
+    assert client.post(export_url(clip)).status_code == 200

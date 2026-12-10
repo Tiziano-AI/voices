@@ -42,10 +42,10 @@ def test_the_same_key_with_another_request_is_refused_and_queues_nothing(tmp_pat
 
 
 def test_a_retried_submit_after_a_restart_finds_the_job_it_made(tmp_path, library):
-    jobs = runner(tmp_path, FakeEngine(), durable=True)
+    jobs = runner(tmp_path, FakeEngine())
     first = jobs.submit(PREVIEW, client_key="compare-1")
     engine = FakeEngine()
-    again = runner(tmp_path, engine, durable=True)
+    again = runner(tmp_path, engine)
     assert again.submit(PREVIEW, client_key="compare-1").id == first.id
     drain(again)
     assert len(engine.calls) == 2

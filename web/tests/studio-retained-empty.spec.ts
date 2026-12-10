@@ -1,6 +1,7 @@
 import { expect, type Page, test } from '@playwright/test';
 
 import type { PreviewClip, VoiceSummary } from '../src/lib/types';
+import { endedJob, failedStage, fulfillJob, previewOutcome } from './jobs';
 import { installStudioBrowserMocks, playedAudioUrls } from './support';
 
 const baseUrl = process.env.PLAYWRIGHT_BASE_URL;
@@ -26,6 +27,10 @@ async function exposeSingleVoice(page: Page): Promise<void> {
   });
 }
 
+function exportPath(clip: PreviewClip): string {
+  return `/api/jobs/${clip.job_id}/stages/${clip.stage}/export`;
+}
+
 async function removeLastVoice(page: Page): Promise<void> {
   await page.getByRole('button', { name: 'Details', exact: true }).click();
   page.once('dialog', (dialog) => void dialog.accept());
@@ -41,19 +46,20 @@ for (const exportState of ['pending', 'saved'] as const) {
     page.on('request', (request) => {
       const path = new URL(request.url()).pathname;
       if (path.endsWith('/export')) exportPaths.push(path);
-      if (['/api/preview', '/api/compare', '/api/render'].includes(path)) generationPaths.push(path);
+      if (['/api/jobs/preview', '/api/jobs/render'].includes(path)) generationPaths.push(path);
     });
     await page.goto(baseUrl);
     await page.getByLabel('Line', { exact: true }).fill('Keep the stage performance after deleting its voice.');
-    const stageGenerated = page.waitForResponse('**/api/preview');
+    const stageGenerated = page.waitForResponse('**/api/jobs/preview');
     await page.getByRole('button', { name: 'Play preview', exact: true }).click();
-    const stageClip = (await (await stageGenerated).json()) as PreviewClip;
+    const stageClip = await previewOutcome(page.request, baseUrl, await stageGenerated);
+    await expect(page.getByRole('button', { name: 'Replay preview', exact: true })).toBeEnabled();
 
     const board = page.getByRole('region', { name: 'Audition Board', exact: true });
     await board.getByLabel('Audition text', { exact: true }).fill('Keep the board performance too.');
-    const boardGenerated = page.waitForResponse('**/api/preview');
+    const boardGenerated = page.waitForResponse('**/api/jobs/preview');
     await board.getByRole('button', { name: 'Generate 1', exact: true }).click();
-    const boardClip = (await (await boardGenerated).json()) as PreviewClip;
+    const boardClip = await previewOutcome(page.request, baseUrl, await boardGenerated);
     const candidate = board.locator('.audition-card');
     await expect(candidate).toHaveAttribute('data-generation', 'ready');
 
@@ -62,13 +68,13 @@ for (const exportState of ['pending', 'saved'] as const) {
       releaseExport = resolve;
     });
     if (exportState === 'pending') {
-      await page.route(`**/api/previews/${stageClip.token}/export`, async (route) => {
+      await page.route(`**${exportPath(stageClip)}`, async (route) => {
         await exportGate;
         await route.continue();
       });
     }
-    const stageExported = page.waitForResponse(`**/api/previews/${stageClip.token}/export`);
-    const stageExportRequested = page.waitForRequest(`**/api/previews/${stageClip.token}/export`);
+    const stageExported = page.waitForResponse(`**${exportPath(stageClip)}`);
+    const stageExportRequested = page.waitForRequest(`**${exportPath(stageClip)}`);
     await page.getByRole('button', { name: 'Save preview', exact: true }).click();
     await stageExportRequested;
     if (exportState === 'saved') {
@@ -109,14 +115,14 @@ for (const exportState of ['pending', 'saved'] as const) {
     expect(await (await page.request.get(`${baseUrl}${await boardWav.getAttribute('href')}`)).body()).toEqual(
       await (await page.request.get(`${baseUrl}${boardClip.audio_url}`)).body(),
     );
-    expect(exportPaths).toEqual([`/api/previews/${stageClip.token}/export`, `/api/previews/${boardClip.token}/export`]);
-    expect(generationPaths).toEqual(['/api/preview', '/api/preview']);
+    expect(exportPaths).toEqual([exportPath(stageClip), exportPath(boardClip)]);
+    expect(generationPaths).toEqual(['/api/jobs/preview', '/api/jobs/preview']);
   });
 }
 
 test('the creation error alert exists before a design failure', async ({ page }) => {
-  await page.route('**/api/design', (route) =>
-    route.fulfill({ status: 503, json: { error_code: 'GenerationError', detail: 'Synthetic design failure.' } }),
+  await page.route('**/api/jobs/design', (route) =>
+    fulfillJob(route, endedJob('design', [failedStage(0, 'Synthetic design failure.')])),
   );
   await page.goto(baseUrl);
   await page.getByRole('main').getByRole('button', { name: 'Design', exact: true }).click();

@@ -56,13 +56,6 @@ class InvalidInputError(VoicesError):
     exit_code = EXIT_INPUT
 
 
-class OperationCancelledError(VoicesError):
-    """A browser-scoped operation was canceled before its durable mutation."""
-
-    code = "operation_cancelled"
-    exit_code = EXIT_INPUT
-
-
 class InputConflictError(VoicesError):
     """A caller's selected synthesis inputs changed before generation."""
 
@@ -119,6 +112,20 @@ class JobKeyConflictError(VoicesError):
     exit_code = EXIT_INPUT
 
 
+class JobQueueFullError(VoicesError):
+    """A job was refused because the jobs not yet ended, or the takes kept for previews and reviews, fill their room."""
+
+    code = "job_queue_full"
+    exit_code = EXIT_INPUT
+
+
+class StudioInUseError(VoicesError):
+    """Another Studio already runs the jobs of this library and outputs folder."""
+
+    code = "studio_in_use"
+    exit_code = EXIT_INPUT
+
+
 class JobRecordError(VoicesError):
     """A job's files cannot be read or no longer match what was recorded, so its work is not resumed."""
 
@@ -162,7 +169,7 @@ class EngineStoppedError(VoicesError):
 
 
 class PreviewStorageError(VoicesError):
-    """Generated preview audio could not be written to the process-local store."""
+    """The Studio's private temporary folder, where uploads live for their request, is unsafe or unusable."""
 
     code = "preview_storage"
     exit_code = EXIT_INTERNAL

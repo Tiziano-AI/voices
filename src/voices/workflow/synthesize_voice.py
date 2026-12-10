@@ -79,8 +79,27 @@ def capture_speech(
     return SpeechCapture(assets, text, resolved_language, model_id, revision)
 
 
-def speak_captured(capture: SpeechCapture, engine: Engine) -> PreparedSpeech:
+def speech_checkpoints(engine: Engine, compute: ComputeSelection) -> Engine | ComputeSelection:
+    """Where speech takes its Base pins: the legacy SSH lane keeps its own; everything else is this home's engine."""
+    return compute if compute.backend == "dgx" else engine
+
+
+def speak_captured(capture: SpeechCapture, engine: Engine, compute: ComputeSelection = LOCAL_COMPUTE) -> PreparedSpeech:
     """Generate one performance from captured inputs; the library is not read again."""
+    if compute.backend == "dgx":
+        result = execute(
+            compute,
+            "base",
+            text=capture.text,
+            language=capture.language,
+            audio=capture.snapshot.reference_audio,
+            audio_format="wav",
+            reference_text=capture.snapshot.reference_text,
+            revision=capture.revision,
+        )
+        if result.audio is None or result.sample_rate is None:
+            raise InputConflictError("DGX synthesis did not return complete audio.")
+        return _prepared(capture, result.audio, result.sample_rate, result.runtime)
     generated = engine.speak(
         text=capture.text,
         language=capture.language,
@@ -132,24 +151,9 @@ def prepare_speech(
         expected_reference=expected_reference,
         expected_model=expected_model,
         expected_language=expected_language,
-        # The legacy SSH lane keeps its own pins; everything else is this home's engine.
-        checkpoints=compute if compute.backend == "dgx" else engine,
+        checkpoints=speech_checkpoints(engine, compute),
     )
-    if compute.backend != "dgx":
-        return speak_captured(capture, engine)
-    result = execute(
-        compute,
-        "base",
-        text=capture.text,
-        language=capture.language,
-        audio=capture.snapshot.reference_audio,
-        audio_format="wav",
-        reference_text=capture.snapshot.reference_text,
-        revision=capture.revision,
-    )
-    if result.audio is None or result.sample_rate is None:
-        raise InputConflictError("DGX synthesis did not return complete audio.")
-    return _prepared(capture, result.audio, result.sample_rate, result.runtime)
+    return speak_captured(capture, engine, compute)
 
 
 def synthesize_to_memory(

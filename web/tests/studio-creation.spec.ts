@@ -2,6 +2,7 @@ import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
 
+import { endedJob, fulfillJob, stage } from './jobs';
 import { fakeAudioFilePayload, installStudioBrowserMocks } from './support';
 
 const baseUrl = process.env.PLAYWRIGHT_BASE_URL;
@@ -167,38 +168,9 @@ test('closing design flow abandons a late create response', async ({ page }) => 
     releaseDesign = resolve;
   });
 
-  await page.route('**/api/design', async (route) => {
+  await page.route('**/api/jobs/design', async (route) => {
     await designReleased;
-    await route.fulfill({
-      contentType: 'application/json',
-      body: JSON.stringify({
-        summary: {
-          id: 'abandoned_voice',
-          name: 'Abandoned Voice',
-          language: 'English',
-          source_kind: 'design',
-          description: 'Deep, measured, cinematic authority.',
-          created_at: '2026-04-08T12:00:00Z',
-        },
-        record: {
-          schema_version: 2,
-          id: 'abandoned_voice',
-          name: 'Abandoned Voice',
-          created_at: '2026-04-08T12:00:00Z',
-          language: 'English',
-          base_model_id: 'mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16',
-          reference_text: 'Every signal matters when the room goes quiet.',
-          reference_sha256: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-          source: {
-            kind: 'design',
-            model_id: 'mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16',
-            instruct: 'Deep, measured, cinematic authority.',
-          },
-        },
-        reference_text: 'Every signal matters when the room goes quiet.',
-        reference_audio_url: '/api/voices/abandoned_voice/reference-audio',
-      }),
-    });
+    await fulfillJob(route, endedJob('design', [stage(0, { voice_id: 'abandoned_voice' })]));
   });
 
   await page.getByRole('main').getByRole('button', { name: 'Design', exact: true }).click();

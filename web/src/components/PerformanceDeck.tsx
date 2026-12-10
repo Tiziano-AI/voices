@@ -1,3 +1,4 @@
+import type { DeckJob, DeckJobs } from '../hooks/usePerformanceSession';
 import type { StudioThemeId } from '../lib/themes';
 import type {
   AudioSessionState,
@@ -7,7 +8,14 @@ import type {
   RenderArtifact,
   VoiceDetail,
 } from '../lib/types';
+import { JobNotice } from './JobNotice';
 import { ThemePicker } from './ThemePicker';
+
+const DECK_JOBS: Array<{ which: DeckJob; heading: string }> = [
+  { which: 'preview', heading: 'Preview' },
+  { which: 'compare', heading: 'Compare' },
+  { which: 'render', heading: 'Render export' },
+];
 
 interface PerformanceDeckProps {
   detail: VoiceDetail | null;
@@ -25,12 +33,14 @@ interface PerformanceDeckProps {
   renderBusy: boolean;
   compareRenderBusy: boolean;
   renderArtifact: RenderArtifact | null;
+  jobs: DeckJobs;
   edgeMessage: string | null;
   audioSession: AudioSessionState;
   onPreview: () => void;
   onCompare: () => void;
   onRender: () => void;
   onRenderCompareSet: () => void;
+  onCancelJob: (which: DeckJob) => void;
   onPlayAudio: (source: AudioSource) => void;
   onStopAudio: () => void;
   onOpenCreate: (mode: 'design' | 'clone' | 'record') => void;
@@ -78,12 +88,14 @@ export function PerformanceDeck({
   renderBusy,
   compareRenderBusy,
   renderArtifact,
+  jobs,
   edgeMessage,
   audioSession,
   onPreview,
   onCompare,
   onRender,
   onRenderCompareSet,
+  onCancelJob,
   onPlayAudio,
   onStopAudio,
   onOpenCreate,
@@ -202,6 +214,16 @@ export function PerformanceDeck({
         </button>
       </div>
 
+      {DECK_JOBS.map(({ which, heading }) => (
+        <JobNotice
+          key={which}
+          job={jobs[which]}
+          heading={heading}
+          label={heading.toLowerCase()}
+          onCancel={() => onCancelJob(which)}
+        />
+      ))}
+
       <p className={edgeMessage ? 'edge-message' : 'edge-message sr-only'} role="alert">
         {edgeMessage}
       </p>
@@ -222,7 +244,7 @@ export function PerformanceDeck({
                   className="ghost-button"
                   onClick={() =>
                     onPlayAudio({
-                      id: `preview:${previewClip.token}`,
+                      id: `preview:${previewClip.id}`,
                       kind: 'preview',
                       label: previewClip.voice_id,
                       url: previewClip.audio_url,
@@ -255,7 +277,7 @@ export function PerformanceDeck({
                 {displayedVoiceIds.map((voiceId) => {
                   const performance = comparePerformanceFor(voiceId, compareClips);
                   const clip = performance?.clip;
-                  const artifact = clip ? compareArtifacts[clip.token] : null;
+                  const artifact = clip ? compareArtifacts[clip.id] : null;
                   return (
                     <article key={voiceId} className="compare-lane" data-voice-id={voiceId}>
                       <header className="compare-lane-header">
@@ -287,7 +309,7 @@ export function PerformanceDeck({
                           className="micro-button"
                           onClick={() =>
                             onPlayAudio({
-                              id: `compare:${clip.token}`,
+                              id: `compare:${clip.id}`,
                               kind: 'compare',
                               label: voiceId,
                               url: clip.audio_url,

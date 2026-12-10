@@ -1,7 +1,15 @@
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
 
-import type { CompareResult } from '../src/lib/types';
+import {
+  failedStage,
+  fulfillFailedPreview,
+  fulfillJob,
+  jobOutcome,
+  type PreviewJobRequest,
+  type StudioJob,
+  submittedRequest,
+} from './jobs';
 import { installStudioBrowserMocks, playedAudioUrls } from './support';
 
 const baseUrl = process.env.PLAYWRIGHT_BASE_URL;
@@ -9,16 +17,16 @@ const screenshotDir = process.env.PLAYWRIGHT_SCREENSHOT_DIR;
 if (!baseUrl || !screenshotDir) throw new Error('The browser fixture environment is required.');
 
 for (const failure of [
-  { name: 'generation', code: 'GenerationError', detail: 'Synthetic second-voice failure.' },
+  { name: 'generation', code: 'generation', detail: 'Synthetic second-voice failure.' },
   {
     name: 'preview storage',
-    code: 'PreviewStorageError',
+    code: 'preview_storage',
     detail:
       "Preview audio for voice 'radio_spark' could not be saved. Check disk space and temporary-folder permissions before retrying.",
   },
   {
     name: 'reference read',
-    code: 'InvalidVoiceEntryError',
+    code: 'invalid_voice_entry',
     detail:
       "Voice 'radio_spark' reference could not be read. Check its files, permissions and storage before retrying.",
   },
@@ -29,35 +37,26 @@ for (const failure of [
     await installStudioBrowserMocks(page);
     const requests: string[][] = [];
     let mode: 'partial' | 'success' | 'row-failure' | 'transport-failure' = 'partial';
-    await page.route('**/api/compare', async (route) => {
-      const payload = route.request().postDataJSON();
-      requests.push(payload.voice_ids);
+    await page.route('**/api/jobs/preview', async (route) => {
+      const request = submittedRequest<PreviewJobRequest>(route.request());
+      requests.push(request.voice_ids);
       if (mode === 'transport-failure') {
         await route.fulfill({
           status: 503,
           json: { error_code: 'GenerationError', detail: 'Synthetic transport failure.' },
         });
       } else if (mode === 'row-failure') {
-        await route.fulfill({
-          json: payload.voice_ids.map((voice_id: string) => ({
-            voice_id,
-            clip: null,
-            error: { error_code: 'GenerationError', detail: 'Synthetic replacement failure.' },
-          })),
-        });
+        await fulfillFailedPreview(route, 'Synthetic replacement failure.');
       } else if (mode === 'partial') {
-        const response = await route.fetch({ postData: { ...payload, voice_ids: ['noir_narrator'] } });
-        const results = (await response.json()) as CompareResult[];
-        await route.fulfill({
-          json: [
-            ...results,
-            {
-              voice_id: 'radio_spark',
-              clip: null,
-              error: { error_code: failure.code, detail: failure.detail },
-            },
-          ],
-        });
+        // The first voice really runs; the second fails as the Studio would report it.
+        const body = route.request().postDataJSON() as { client_key: string };
+        const real = await jobOutcome(
+          page.request,
+          baseUrl,
+          await route.fetch({ postData: { ...body, request: { ...request, voice_ids: ['noir_narrator'] } } }),
+        );
+        const stages = [real.stages[0], failedStage(1, failure.detail, failure.code)];
+        await fulfillJob(route, { ...real, state: 'failed', stages } as StudioJob);
       } else {
         await route.continue();
       }
@@ -69,11 +68,10 @@ for (const failure of [
     for (const id of ['noir_narrator', 'radio_spark']) {
       await page.getByRole('button', { name: `Add Test Voice (${id}) to compare` }).click();
     }
-    const compared = page.waitForResponse('**/api/compare');
+    const compared = page.waitForResponse('**/api/jobs/preview');
     await page.getByRole('button', { name: 'Compare 2', exact: true }).click();
-    const [outcome] = (await (await compared).json()) as CompareResult[];
-    if (!outcome.clip) throw new Error('The first compared performance must succeed.');
-    const original = outcome.clip;
+    const original = ((await (await compared).json()) as StudioJob).stages[0]?.clip;
+    if (!original) throw new Error('The first compared performance must succeed.');
     const alpha = page.locator('.compare-lane[data-voice-id="noir_narrator"]');
     const beta = page.locator('.compare-lane[data-voice-id="radio_spark"]');
     await expect(alpha.getByRole('button', { name: 'Play', exact: true })).toBeEnabled();

@@ -12,25 +12,16 @@ from unittest.mock import patch
 import httpx
 import httpx2
 import pytest
-from fakes.engine import FakeEngine
 from fastapi.testclient import TestClient
-from helpers import LONG_MOCK_AUDIO, MOCK_AUDIO
 from starlette.types import Message, Receive, Scope, Send
+from studio_app import BASE_URL, decoder, studio_app
 
 from voices import config
-from voices.domain.create_contracts import TranscriptionDraft
 from voices.domain.errors import AudioConversionError, PreviewStorageError
 from voices.edge import app as edge_app
-from voices.edge.app import create_edge_app
-from voices.edge.storage import StudioAssetStore, StudioSpool
-from voices.workflow.clone_voice import PreparedCloneReview
+from voices.edge.storage import StudioSpool
 
-UPLOAD_ROUTES = [("/api/clone/review", "audio"), ("/api/design/batch", "file")]
-PREPARED = PreparedCloneReview(
-    draft=TranscriptionDraft(transcript="Hello.", language="English", duration_seconds=4.0, segments=[]),
-    normalized_audio=LONG_MOCK_AUDIO,
-    suggested_voice_id="stage-voice",
-)
+UPLOAD_ROUTES = [("/api/jobs/review", "audio"), ("/api/design/pack", "file")]
 
 
 @pytest.fixture
@@ -38,10 +29,7 @@ def studio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClie
     """A studio whose upload body cap is 4 KiB plus a 1 KiB form allowance; nothing downstream may run."""
     monkeypatch.setattr(config, "MAX_UPLOAD_BYTES", 4096)
     monkeypatch.setattr(edge_app, "UPLOAD_FORM_ALLOWANCE_BYTES", 1024)
-    app = create_edge_app(
-        engine=FakeEngine(), library=tmp_path / "voices", out_dir=tmp_path / "outputs", spool_parent=tmp_path / "spool"
-    )
-    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+    with TestClient(studio_app(tmp_path, spool_parent=tmp_path / "spool"), base_url=BASE_URL) as client:
         yield client
 
 
@@ -54,29 +42,29 @@ def untouched(studio: TestClient, tmp_path: Path) -> Iterator[TestClient]:
 @pytest.fixture
 def untouched_default(tmp_path: Path) -> Iterator[TestClient]:
     """A studio with the shipped caps, under the same proof."""
-    app = create_edge_app(
-        engine=FakeEngine(), library=tmp_path / "voices", out_dir=tmp_path / "outputs", spool_parent=tmp_path / "spool"
-    )
-    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+    with TestClient(studio_app(tmp_path, spool_parent=tmp_path / "spool"), base_url=BASE_URL) as client:
         yield from _untouched(client, tmp_path)
 
 
 def _untouched(client: TestClient, tmp_path: Path) -> Iterator[TestClient]:
     with (
         patch("voices.workflow.clone_voice.normalize_upload_audio") as decode,
-        patch("voices.workflow.clone_voice.prepare_clone_review") as review,
         patch("voices.edge.service.load_prompts") as prompts,
     ):
         yield client
     decode.assert_not_called()
-    review.assert_not_called()
     prompts.assert_not_called()
     assert not (tmp_path / "voices").exists()
     assert _attempts(client) == []
+    assert client.get("/api/jobs").json() == []
 
 
 def _attempts(client: TestClient) -> list[Path]:
-    return list((client.app.state.spool.root / "attempts").glob("*"))
+    return list(client.app.state.context.spool.root.glob("*"))
+
+
+def _upload(key: str = "take") -> dict[str, object]:
+    return {"files": {"audio": ("take.webm", b"x")}, "data": {"client_key": key}}
 
 
 def test_testclient_uses_supported_httpx2_transport(studio: TestClient):
@@ -112,10 +100,10 @@ def test_body_cap_counts_bytes_received_before_multipart_parsing(
 
 @pytest.mark.parametrize("framing", ["declared", "chunked"])
 def test_json_bodies_have_their_own_cap(untouched: TestClient, framing: str):
-    oversized = b'{"voice_id":"v","text":"' + b"x" * (1024 * 1024) + b'"}'
-    with patch("voices.edge.app.create_preview_clip") as preview:
+    oversized = b'{"client_key":"k","request":{"voice_ids":["v"],"text":"' + b"x" * (1024 * 1024) + b'"}}'
+    with patch("voices.jobs.runner.capture") as preview:
         response = untouched.post(
-            "/api/preview",
+            "/api/jobs/preview",
             content=iter([oversized]) if framing == "chunked" else oversized,
             headers={"Content-Type": "application/json"},
         )
@@ -126,10 +114,10 @@ def test_json_bodies_have_their_own_cap(untouched: TestClient, framing: str):
 
 
 def test_a_body_longer_than_it_declared_is_refused_even_under_the_cap(untouched: TestClient):
-    request = untouched.build_request("POST", "/api/clone/review", files={"audio": ("take.webm", b"x" * 1024)})
+    request = untouched.build_request("POST", "/api/jobs/review", files={"audio": ("take.webm", b"x" * 1024)})
     headers = {"Content-Type": request.headers["content-type"], "Content-Length": "100"}
     response = untouched.send(
-        untouched.build_request("POST", "/api/clone/review", content=request.read(), headers=headers)
+        untouched.build_request("POST", "/api/jobs/review", content=request.read(), headers=headers)
     )
 
     assert response.status_code == 400
@@ -139,7 +127,7 @@ def test_a_body_longer_than_it_declared_is_refused_even_under_the_cap(untouched:
 @pytest.mark.parametrize("lengths", [["12", "12"], ["+12"], ["1_2"], ["１２"], [""]])
 def test_a_malformed_content_length_is_refused_before_reading(untouched: TestClient, lengths: list[str]):
     headers = [(b"Content-Type", b"application/json"), *((b"Content-Length", value.encode()) for value in lengths)]
-    response = untouched.post("/api/preview", content=b"{}" * 6, headers=headers)
+    response = untouched.post("/api/jobs/preview", content=b"{}" * 6, headers=headers)
 
     assert response.status_code == 400
     assert response.json()["error_code"] == "RequestNotAdmitted"
@@ -150,7 +138,7 @@ def test_a_malformed_content_length_is_refused_before_reading(untouched: TestCli
     ("files", "data", "detail"),
     [
         pytest.param(2, {}, "Too many files. Maximum number of files is 1.", id="two-files"),
-        pytest.param(1, {f"f{index}": "x" for index in range(6)}, "Too many fields. Maximum number", id="six-fields"),
+        pytest.param(1, {f"f{index}": "x" for index in range(7)}, "Too many fields. Maximum number", id="seven-fields"),
         pytest.param(1, {"language": "x" * (64 * 1024 + 1)}, "Part exceeded maximum size of 64KB.", id="big-field"),
     ],
 )
@@ -179,32 +167,31 @@ def test_concurrent_uploads_beyond_the_cap_are_refused_before_their_bodies_are_r
     entered = threading.Semaphore(0)
     release = threading.Event()
 
-    def held_review(**_kwargs: object) -> PreparedCloneReview:
+    decode = decoder()
+
+    def held_decode(*args: object, **kwargs: object) -> float:
         entered.release()
         release.wait(timeout=5)
-        return PREPARED
+        return decode(*args, **kwargs)
 
     async def run() -> list[int]:
         transport = httpx.ASGITransport(app=studio.app)
         async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
 
-            def upload() -> asyncio.Task[httpx.Response]:
-                return asyncio.create_task(client.post("/api/clone/review", files={"audio": ("take.webm", b"x")}))
+            def upload(key: str) -> asyncio.Task[httpx.Response]:
+                return asyncio.create_task(client.post("/api/jobs/review", **_upload(key)))
 
-            held = [upload() for _ in range(config.MAX_CONCURRENT_UPLOADS)]
+            held = [upload(f"held-{index}") for index in range(config.MAX_CONCURRENT_UPLOADS)]
             for _ in held:
                 await asyncio.to_thread(entered.acquire, timeout=5)
-            refused = await client.post("/api/clone/review", files={"audio": ("take.webm", b"x")})
+            refused = await client.post("/api/jobs/review", **_upload("refused"))
             release.set()
             return [refused.status_code, *[(await task).status_code for task in held]]
 
-    with (
-        patch("voices.workflow.clone_voice.normalize_upload_audio", return_value=4.0),
-        patch("voices.workflow.clone_voice.prepare_clone_review", side_effect=held_review),
-    ):
+    with patch("voices.workflow.clone_voice.normalize_upload_audio", side_effect=held_decode):
         statuses = asyncio.run(run())
 
-    assert statuses == [429, *[200] * config.MAX_CONCURRENT_UPLOADS]
+    assert statuses == [429, *[202] * config.MAX_CONCURRENT_UPLOADS]
 
 
 @pytest.mark.parametrize("spare", [0, -1])
@@ -219,20 +206,21 @@ def test_each_upload_reserves_its_worst_case_spool_share_before_its_body_is_read
     monkeypatch.setattr(config, "MAX_UPLOAD_BYTES", 4096)
     monkeypatch.setattr(edge_app, "UPLOAD_FORM_ALLOWANCE_BYTES", 1024)
     monkeypatch.setattr(edge_app, "upload_decoded_max_bytes", lambda: decoded)
-    form = httpx.Request("POST", "http://127.0.0.1:8765/", files={"audio": ("take.webm", b"x" * 100)})
+    form = httpx.Request(
+        "POST", f"{BASE_URL}/", files={"audio": ("take.webm", b"x" * 100)}, data={"client_key": "same-take"}
+    )
     body, content_type = form.read(), form.headers["content-type"]
     held_share, second_share = 2 * (4096 + 1024) + decoded, 2 * len(body) + decoded
     monkeypatch.setattr(config, "MAX_UPLOAD_SPOOL_BYTES", held_share + second_share + spare)
-    app = create_edge_app(
-        engine=FakeEngine(), library=tmp_path / "voices", out_dir=tmp_path / "outputs", spool_parent=tmp_path / "spool"
-    )
+    app = studio_app(tmp_path, spool_parent=tmp_path / "spool")
     entered, release, bodies_read = threading.Event(), threading.Event(), set[bytes]()
+    decode = decoder()
 
-    def review(**_kwargs: object) -> PreparedCloneReview:
+    def held_decode(*args: object, **kwargs: object) -> float:
         if not entered.is_set():
             entered.set()
             release.wait(timeout=5)
-        return PREPARED
+        return decode(*args, **kwargs)
 
     async def spy(scope: Scope, receive: Receive, send: Send) -> None:
         probe = dict(scope["headers"]).get(b"x-probe", b"")
@@ -250,7 +238,7 @@ def test_each_upload_reserves_its_worst_case_spool_share_before_its_body_is_read
 
             def post(probe: str, content: bytes | AsyncIterator[bytes]) -> Awaitable[httpx.Response]:
                 headers = {"Content-Type": content_type, "X-Probe": probe}
-                return client.post("/api/clone/review", content=content, headers=headers)
+                return client.post("/api/jobs/review", content=content, headers=headers)
 
             async def unannounced() -> AsyncIterator[bytes]:
                 yield body
@@ -261,15 +249,12 @@ def test_each_upload_reserves_its_worst_case_spool_share_before_its_body_is_read
             release.set()
             return [second, await held, await post("after", body)]
 
-    with (
-        patch("voices.workflow.clone_voice.normalize_upload_audio", return_value=4.0),
-        patch("voices.workflow.clone_voice.prepare_clone_review", side_effect=review),
-    ):
+    with patch("voices.workflow.clone_voice.normalize_upload_audio", side_effect=held_decode):
         second, held, after = asyncio.run(run())
 
-    assert (held.status_code, after.status_code) == (200, 200)
+    assert (held.status_code, after.status_code) == (202, 202)
     if spare == 0:
-        assert second.status_code == 200
+        assert second.status_code == 202
         assert bodies_read == {b"held", b"second", b"after"}
     else:
         assert second.status_code == 429
@@ -287,37 +272,29 @@ def test_a_spool_budget_that_cannot_hold_one_full_upload_refuses_to_start(
     monkeypatch.setattr(
         config, "MAX_UPLOAD_SPOOL_BYTES", 2 * (config.MAX_UPLOAD_BYTES + edge_app.UPLOAD_FORM_ALLOWANCE_BYTES)
     )
-    with pytest.raises(ValueError, match="cannot hold one full upload to /api/clone/review"):
-        create_edge_app(
-            engine=FakeEngine(),
-            library=tmp_path / "voices",
-            out_dir=tmp_path / "outputs",
-            spool_parent=tmp_path / "spool",
-        )
+    with pytest.raises(ValueError, match="cannot hold one full upload to /api/jobs/review"):
+        studio_app(tmp_path, spool_parent=tmp_path / "spool")
     assert not (tmp_path / "spool").exists()
 
 
-def test_failed_decode_reclaims_its_attempt_without_touching_live_reviews(studio: TestClient):
-    with (
-        patch("voices.workflow.clone_voice.normalize_upload_audio", return_value=4.0),
-        patch("voices.workflow.clone_voice.prepare_clone_review", return_value=PREPARED),
-    ):
-        live = studio.post("/api/clone/review", files={"audio": ("take.webm", b"x")}).json()
+def test_failed_decode_reclaims_its_attempt_without_touching_kept_takes(studio: TestClient):
+    with patch("voices.workflow.clone_voice.normalize_upload_audio", side_effect=decoder()):
+        live = studio.post("/api/jobs/review", **_upload("live")).json()
     with patch(
         "voices.workflow.clone_voice.normalize_upload_audio", side_effect=AudioConversionError("corrupt")
     ) as decode:
-        failed = studio.post("/api/clone/review", files={"audio": ("take.webm", b"x")})
+        failed = studio.post("/api/jobs/review", **_upload("failed"))
 
     assert failed.status_code == 503
     assert decode.call_args.args[0].name == "upload"
     assert not decode.call_args.args[0].parent.exists()
     assert _attempts(studio) == []
-    assert studio.get(live["audio_url"]).status_code == 200
+    assert [job["id"] for job in studio.get("/api/jobs").json()] == [live["id"]]
 
 
-def test_cancelled_review_upload_leaves_no_attempt_and_no_review(studio: TestClient):
-    """A browser that goes away after upload gets nothing saved for a review it can no longer see."""
-    request = studio.build_request("POST", "/api/clone/review", files={"audio": ("take.webm", b"x")})
+def test_a_browser_gone_before_its_take_is_queued_leaves_no_attempt_and_no_review(studio: TestClient):
+    """A browser that goes away after upload gets no review it can no longer see."""
+    request = studio.build_request("POST", "/api/jobs/review", **_upload())
     body = request.read()
     messages = [{"type": "http.request", "body": body, "more_body": False}]
     sent: list[dict[str, object]] = []
@@ -334,23 +311,20 @@ def test_cancelled_review_upload_leaves_no_attempt_and_no_review(studio: TestCli
         "http_version": "1.1",
         "method": "POST",
         "scheme": "http",
-        "path": "/api/clone/review",
-        "raw_path": b"/api/clone/review",
+        "path": "/api/jobs/review",
+        "raw_path": b"/api/jobs/review",
         "query_string": b"",
         "root_path": "",
         "headers": [(b"host", b"127.0.0.1:8765"), (b"content-type", request.headers["content-type"].encode())],
         "client": ("127.0.0.1", 50000),
         "server": ("127.0.0.1", 8765),
     }
-    with (
-        patch("voices.workflow.clone_voice.normalize_upload_audio", return_value=4.0),
-        patch("voices.workflow.clone_voice.prepare_clone_review", return_value=PREPARED),
-    ):
+    with patch("voices.workflow.clone_voice.normalize_upload_audio", side_effect=decoder()):
         asyncio.run(studio.app(scope, receive, send))
 
     assert sent[0]["status"] == 400
     assert _attempts(studio) == []
-    assert not list(studio.app.state.spool.root.glob("review-*.wav"))
+    assert studio.get("/api/jobs").json() == []
 
 
 DEAD_STUDIO = """
@@ -358,9 +332,8 @@ import os, sys
 from pathlib import Path
 from voices.edge.storage import StudioSpool
 spool = StudioSpool.open(Path(sys.argv[1]))
-(spool.root / "attempts" / "abandoned").mkdir(parents=True)
-(spool.root / "attempts" / "abandoned" / "upload").write_bytes(b"recording")
-(spool.root / "review-dead.wav").write_bytes(b"RIFF")
+(spool.root / "abandoned").mkdir()
+(spool.root / "abandoned" / "upload").write_bytes(b"recording")
 print(spool.root.name, flush=True)
 os._exit(0)
 """
@@ -369,17 +342,19 @@ os._exit(0)
 def test_restart_reclaims_a_dead_studios_files_but_never_a_live_ones(tmp_path: Path):
     parent = tmp_path / "spool"
     live = StudioSpool.open(parent)
-    live_review = StudioAssetStore(live.root).save_review_audio(MOCK_AUDIO, "English", "kept")
+    live_upload = live.root / "in-flight" / "upload"
+    live_upload.parent.mkdir()
+    live_upload.write_bytes(b"recording")
     dead = subprocess.run(
         [sys.executable, "-c", DEAD_STUDIO, str(parent)], check=True, capture_output=True, text=True
     ).stdout.strip()
-    assert (parent / dead / "review-dead.wav").exists()
+    assert (parent / dead / "abandoned" / "upload").exists()
 
     restarted = StudioSpool.open(parent)
     try:
         assert not (parent / dead).exists()
         assert not (parent / f"{dead}.lock").exists()
-        assert live_review.audio_path.exists()
+        assert live_upload.exists()
     finally:
         restarted.close()
         live.close()

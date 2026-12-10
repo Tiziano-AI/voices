@@ -6,6 +6,7 @@ export interface EdgeErrorPayload {
 }
 
 export interface UiConfig {
+  home: 'mac' | 'spark';
   compute_backend?: 'mlx' | 'dgx';
   base_model_id: string;
   base_model_revision: string;
@@ -70,8 +71,11 @@ export interface VoiceDetail {
   reference_audio_url: string;
 }
 
+/** One take a preview job kept: stage ``stage`` of job ``job_id``, playable and exportable once. */
 export interface PreviewClip {
-  token: string;
+  id: string;
+  job_id: string;
+  stage: number;
   voice_id: string;
   kind: 'generated' | 'reference';
   language: string;
@@ -85,10 +89,6 @@ export interface ComparedPerformance {
   failureDetail: string | null;
   freshnessReason?: string | null;
 }
-
-export type CompareResult =
-  | { voice_id: string; clip: PreviewClip; error: null }
-  | { voice_id: string; clip: null; error: EdgeErrorPayload };
 
 export interface RenderArtifact {
   record: {
@@ -116,7 +116,7 @@ export interface TranscriptionSegment {
 }
 
 export interface CloneReviewDraft {
-  review_token: string;
+  job_id: string;
   suggested_voice_id: string;
   transcript: string;
   language: string;
@@ -128,19 +128,57 @@ export interface CloneReviewDraft {
 /** What saving a voice id would do: create it, replace the saved voice (overwrite) or be refused (it exists). */
 export type VoiceSaveOutcome = 'create' | 'replace' | 'refuse';
 
-export interface BatchDesignRow {
+/** One prompt-pack row as the Studio parsed it: what it would design and what saving its id would do now. */
+export interface PromptPackRow {
   voice_id: string;
   name: string;
-  status: 'dry_run' | 'ok' | 'error';
-  detail: string;
+  instruct: string;
   reference_text: string | null;
-  language: string | null;
-  save: VoiceSaveOutcome | null;
+  language: string;
+  save: VoiceSaveOutcome;
 }
 
-export interface BatchDesignResult {
-  dry_run: boolean;
-  rows: BatchDesignRow[];
+export type JobKind = 'preview' | 'render' | 'design' | 'review';
+export type JobState = 'queued' | 'running' | 'publishing' | 'done' | 'failed' | 'cancelled';
+export type StageState = 'pending' | 'running' | 'publishing' | 'done' | 'failed' | 'cancelled';
+
+/** Why a queued job waits, and since when (the Studio's clock). */
+export interface JobWaitReason {
+  code: string;
+  text: string;
+  holder: string | null;
+  since: string;
+}
+
+/** One stage of a job and, once done, what it produced for its kind. */
+export interface StageView {
+  index: number;
+  state: StageState;
+  since: string;
+  error: { code: string; message: string } | null;
+  clip: PreviewClip | null;
+  artifact: RenderArtifact | null;
+  voice_id: string | null;
+  review: CloneReviewDraft | null;
+}
+
+/**
+ * A job as the Studio reported it. `reason` and `ahead` (open jobs submitted before it) are set while it is
+ * queued; `observed_at` is the Studio's clock at that report and `received_at` this page's clock on receiving it.
+ */
+export interface JobView {
+  id: string;
+  kind: JobKind;
+  state: JobState;
+  since: string;
+  submitted_at: string;
+  revision: number;
+  cancel_requested: boolean;
+  reason: JobWaitReason | null;
+  ahead: number;
+  observed_at: string;
+  stages: StageView[];
+  received_at: number;
 }
 
 export type CreationMode = 'design' | 'clone' | 'record';
@@ -174,6 +212,8 @@ export interface ClipCandidate {
   requestedInput: PreviewInput;
   attempt: number;
   generationStatus: 'pending' | 'ready' | 'failed';
+  /** The card's preview job while it has not ended. */
+  job: JobView | null;
   clip: PreviewClip | null;
   position: ClipPosition;
   renderArtifact: RenderArtifact | null;

@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { type RecorderMode, useRecorder } from '../../hooks/useRecorder';
-import { reviewClone, saveClone } from '../../lib/api';
+import { useReviewJob } from '../../hooks/useReviewJob';
+import { saveClone } from '../../lib/api';
 import type { CloneReviewDraft } from '../../lib/types';
+import { JobNotice } from '../JobNotice';
 import { type CreationPaneProps, displayNameFromVoiceId } from './shared';
 
 function takeFilename(blob: Blob): string {
@@ -24,10 +26,10 @@ export function RecordPane({ config, onCreated, onError, onPlayReviewAudio }: Cr
   const [recordReviewVoiceId, setRecordReviewVoiceId] = useState('');
   const [recordReviewTranscript, setRecordReviewTranscript] = useState('');
   const [recordSaveBusy, setRecordSaveBusy] = useState(false);
-  const [recordReviewBusy, setRecordReviewBusy] = useState(false);
+  const reviewJob = useReviewJob();
+  const recordReviewBusy = reviewJob.busy;
   const [recordErrorMessage, setRecordErrorMessage] = useState<string | null>(null);
   const [takeUrl, setTakeUrl] = useState<string | null>(null);
-  const reviewRequestIdRef = useRef(0);
   const saveRequestIdRef = useRef(0);
   const saveAbortControllerRef = useRef<AbortController | null>(null);
   const recordLanguageRef = useRef(recordLanguage);
@@ -50,7 +52,6 @@ export function RecordPane({ config, onCreated, onError, onPlayReviewAudio }: Cr
 
   useEffect(
     () => () => {
-      reviewRequestIdRef.current += 1;
       saveRequestIdRef.current += 1;
       saveAbortControllerRef.current?.abort();
       saveAbortControllerRef.current = null;
@@ -73,21 +74,18 @@ export function RecordPane({ config, onCreated, onError, onPlayReviewAudio }: Cr
       return;
     }
 
-    reviewRequestIdRef.current += 1;
-    const requestId = reviewRequestIdRef.current;
     const reviewLanguage = recordLanguageRef.current;
     const reviewMode = recordModeRef.current;
     const reviewName = recordNameRef.current;
     const reviewVoiceId = recordVoiceIdRef.current;
 
-    setRecordReviewBusy(true);
     setRecordErrorMessage(null);
     onError(null);
     try {
       const recordedFile = new File([audioBlob], takeFilename(audioBlob), {
         type: audioBlob.type || 'audio/webm',
       });
-      const review = await reviewClone({
+      const review = await reviewJob.review({
         file: recordedFile,
         language: reviewLanguage,
         reviewPolicy: reviewMode === 'guided' ? 'record_guided' : 'record_free',
@@ -95,7 +93,7 @@ export function RecordPane({ config, onCreated, onError, onPlayReviewAudio }: Cr
         name: reviewName || null,
         voiceId: reviewVoiceId || null,
       });
-      if (requestId !== reviewRequestIdRef.current) {
+      if (!review) {
         return;
       }
       setRecordReview(review);
@@ -104,18 +102,11 @@ export function RecordPane({ config, onCreated, onError, onPlayReviewAudio }: Cr
       setRecordReviewTranscript(review.transcript);
       consumeAudioBlob();
     } catch (error) {
-      if (requestId !== reviewRequestIdRef.current) {
-        return;
-      }
       const detail = error instanceof Error ? error.message : 'Unable to review the recorded take.';
       setRecordErrorMessage(detail);
       onError(detail);
-    } finally {
-      if (requestId === reviewRequestIdRef.current) {
-        setRecordReviewBusy(false);
-      }
     }
-  }, [audioBlob, consumeAudioBlob, onError]);
+  }, [audioBlob, consumeAudioBlob, onError, reviewJob.review]);
 
   useEffect(() => {
     void reviewRecordedTake();
@@ -150,7 +141,7 @@ export function RecordPane({ config, onCreated, onError, onPlayReviewAudio }: Cr
     onError(null);
     try {
       const detail = await saveClone({
-        reviewToken: recordReview.review_token,
+        reviewJobId: recordReview.job_id,
         voiceId: recordReviewVoiceId,
         name: recordReviewName,
         transcript: recordReviewTranscript,
@@ -314,6 +305,14 @@ export function RecordPane({ config, onCreated, onError, onPlayReviewAudio }: Cr
           </div>
         ) : null}
         {recordReviewBusy ? <p className="muted-copy">Preparing transcript review…</p> : null}
+        <JobNotice
+          job={reviewJob.job}
+          label="the transcript review"
+          onCancel={() => {
+            reviewJob.stop();
+            setRecordErrorMessage('Transcript review cancelled.');
+          }}
+        />
       </section>
     );
   }
@@ -326,7 +325,7 @@ export function RecordPane({ config, onCreated, onError, onPlayReviewAudio }: Cr
           className="ghost-button"
           onClick={() =>
             onPlayReviewAudio({
-              id: `review:${recordReview.review_token}`,
+              id: `review:${recordReview.job_id}`,
               kind: 'review',
               label: recordReviewName || recordReview.suggested_voice_id,
               url: recordReview.audio_url,

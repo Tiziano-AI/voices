@@ -11,9 +11,12 @@ from voices.domain.errors import (
     InvalidInputError,
     InvalidPromptFileError,
     InvalidVoiceEntryError,
+    JobKeyConflictError,
+    JobNotFoundError,
+    JobQueueFullError,
+    JobRecordError,
     LibraryIntegrityError,
     MissingDependencyError,
-    OperationCancelledError,
     PreviewStorageError,
     PublicationConflictError,
     PublicationRecoveryError,
@@ -34,14 +37,18 @@ class EdgeErrorPayload(BaseModel):
 
 def edge_status_for_error(error: VoicesError) -> int:
     """Map one domain error into the local HTTP surface."""
-    if isinstance(error, (InvalidInputError, InvalidPromptFileError, OperationCancelledError, VoiceAlreadyExistsError)):
+    if isinstance(error, (InvalidInputError, InvalidPromptFileError, VoiceAlreadyExistsError)):
         return status.HTTP_400_BAD_REQUEST
-    if isinstance(error, VoiceNotFoundError):
+    if isinstance(error, (VoiceNotFoundError, JobNotFoundError)):
         return status.HTTP_404_NOT_FOUND
+    if isinstance(error, JobQueueFullError):
+        return status.HTTP_429_TOO_MANY_REQUESTS
     if isinstance(
         error,
         (
             InputConflictError,
+            JobKeyConflictError,
+            JobRecordError,
             LibraryIntegrityError,
             InvalidVoiceEntryError,
             PublicationConflictError,
@@ -56,15 +63,15 @@ def edge_status_for_error(error: VoicesError) -> int:
     return status.HTTP_500_INTERNAL_SERVER_ERROR
 
 
-# The studio's checkboxes that allow replacing a saved voice: one per creation form, one for a prompt pack.
+# The Studio's checkbox that allows a clone save to replace a saved voice. Job failures carry the product error;
+# the page adds its own form's way out to them.
 OVERWRITE_EXISTING_VOICE = "Overwrite existing voice"
-OVERWRITE_MATCHES = "Overwrite matches"
 
 
-def studio_error_message(error: VoicesError, *, overwrite_control: str = OVERWRITE_EXISTING_VOICE) -> str:
+def studio_error_message(error: VoicesError) -> str:
     """Return the error's message plus the studio's own way out, where it has one."""
     if isinstance(error, VoiceAlreadyExistsError):
-        return f'{error} Tick "{overwrite_control}" to replace it.'
+        return f'{error} Tick "{OVERWRITE_EXISTING_VOICE}" to replace it.'
     return str(error)
 
 

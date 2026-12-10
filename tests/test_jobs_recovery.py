@@ -51,7 +51,7 @@ def first_life(base: Path, request: JobRequest, crash_at: int | None) -> list[tu
     with pytest.MonkeyPatch.context() as patch:
         disk = CrashingDisk(patch, crash_at)
         try:
-            jobs = runner(base, speaking(FIRST), durable=True)
+            jobs = runner(base, speaking(FIRST))
             jobs.submit(request, client_key="the-job")
             drain(jobs)
         except Crash:
@@ -88,7 +88,7 @@ def test_a_crash_at_any_disk_effect_of_a_job_is_finished_without_running_a_publi
         kept = [state in ("publishing", "done") for state in before] or [False] * (1 if request_ is RENDER else 2)
 
         engine = speaking(SECOND)
-        jobs = runner(base, engine, durable=True)
+        jobs = runner(base, engine)
         assert jobs.problems == ()
         job = jobs.submit(request_, client_key="the-job")
         drain(jobs)
@@ -106,7 +106,7 @@ def test_restart_puts_a_running_stage_back_in_the_queue_and_says_why(tmp_path):
         raise Killed
 
     clock = FakeClock()
-    jobs = runner(seeded(tmp_path), FakeEngine(speak=killed), clock=clock, durable=True)
+    jobs = runner(seeded(tmp_path), FakeEngine(speak=killed), clock=clock)
     job = jobs.submit(RENDER, client_key="render")
     with pytest.raises(Killed):
         jobs.step()
@@ -114,7 +114,7 @@ def test_restart_puts_a_running_stage_back_in_the_queue_and_says_why(tmp_path):
 
     clock.advance(60)
     engine = speaking(SECOND)
-    again = runner(tmp_path, engine, clock=clock, durable=True)
+    again = runner(tmp_path, engine, clock=clock)
     resumed = again.get(job.id)
     assert resumed.state == "queued"
     assert resumed.reason is not None
@@ -128,11 +128,11 @@ def test_restart_puts_a_running_stage_back_in_the_queue_and_says_why(tmp_path):
 
 
 def test_queued_jobs_keep_their_place_across_a_restart(tmp_path):
-    jobs = runner(seeded(tmp_path), FakeEngine(), durable=True)
+    jobs = runner(seeded(tmp_path), FakeEngine())
     first = jobs.submit(PREVIEW, client_key="first")
     second = jobs.submit(RENDER, client_key="second")
     engine = FakeEngine()
-    again = runner(tmp_path, engine, durable=True)
+    again = runner(tmp_path, engine)
     assert [job.id for job in again.jobs(active=True)] == [first.id, second.id]
     assert {job.reason.code for job in again.jobs() if job.reason} == {"service_restarted"}
     drain(again)
@@ -144,12 +144,12 @@ def test_a_job_cancelled_while_its_stage_ran_stays_cancelled_after_a_restart(tmp
         jobs.cancel(job.id)
         raise Killed
 
-    jobs = runner(seeded(tmp_path), FakeEngine(speak=cancelled_then_killed), durable=True)
+    jobs = runner(seeded(tmp_path), FakeEngine(speak=cancelled_then_killed))
     job = jobs.submit(RENDER, client_key="render")
     with pytest.raises(Killed):
         jobs.step()
     engine = FakeEngine()
-    again = runner(tmp_path, engine, durable=True)
+    again = runner(tmp_path, engine)
     assert (again.get(job.id).state, again.get(job.id).stages[0].state) == ("cancelled", "cancelled")
     drain(again)
     assert engine.calls == []
@@ -157,7 +157,7 @@ def test_a_job_cancelled_while_its_stage_ran_stays_cancelled_after_a_restart(tmp
 
 
 def test_a_publication_cut_short_is_finished_at_restart_even_though_its_job_was_cancelled(tmp_path):
-    jobs = runner(tmp_path, speaking(FIRST), durable=True)
+    jobs = runner(tmp_path, speaking(FIRST))
     job = jobs.submit(DESIGN, client_key="pack")
     real_rename = durable.rename
     cancelled = []
@@ -175,7 +175,7 @@ def test_a_publication_cut_short_is_finished_at_restart_even_though_its_job_was_
     assert recorded_states(tmp_path) == ["publishing", "pending"]
 
     engine = FakeEngine()
-    again = runner(tmp_path, engine, durable=True)
+    again = runner(tmp_path, engine)
     ended = again.get(job.id)
     assert ended.cancel_requested
     assert (ended.state, [stage.state for stage in ended.stages]) == ("cancelled", ["done", "cancelled"])
@@ -189,7 +189,7 @@ def test_a_staged_take_that_changed_on_disk_fails_closed_instead_of_publishing_i
     def killed(*_args: object, **_kwargs: object):
         raise Killed
 
-    jobs = runner(seeded(tmp_path), speaking(FIRST), durable=True)
+    jobs = runner(seeded(tmp_path), speaking(FIRST))
     job = jobs.submit(RENDER, client_key="render")
     with pytest.MonkeyPatch.context() as patch, pytest.raises(Killed):
         patch.setattr(publication, "publish_render", killed)
@@ -198,7 +198,7 @@ def test_a_staged_take_that_changed_on_disk_fails_closed_instead_of_publishing_i
     (tmp_path / "jobs" / job.id / "stage-0.wav").write_bytes(take(SECOND))
 
     engine = FakeEngine()
-    again = runner(tmp_path, engine, durable=True)
+    again = runner(tmp_path, engine)
     ended = again.get(job.id)
     error = ended.stages[0].error
     assert (ended.state, ended.stages[0].state) == ("failed", "failed")
@@ -223,13 +223,13 @@ def test_a_captured_reference_that_changed_on_disk_fails_its_stage_without_an_en
 
 
 def test_an_unreadable_record_is_reported_and_left_alone_while_the_other_jobs_resume(tmp_path):
-    jobs = runner(seeded(tmp_path), FakeEngine(), durable=True)
+    jobs = runner(seeded(tmp_path), FakeEngine())
     damaged = jobs.submit(RENDER, client_key="damaged")
     healthy = jobs.submit(PREVIEW, client_key="healthy")
     (tmp_path / "jobs" / damaged.id / "job.json").write_bytes(b"{not json")
     left = disk_state(tmp_path / "jobs" / damaged.id)
 
-    again = runner(tmp_path, FakeEngine(), durable=True)
+    again = runner(tmp_path, FakeEngine())
     (problem,) = again.problems
     assert str(tmp_path / "jobs" / damaged.id / "job.json") in problem
     assert "Look at that folder, then remove it." in problem
@@ -244,7 +244,7 @@ def test_a_receipt_left_by_a_crash_after_the_job_recorded_its_result_is_dropped_
     def killed(*_args: object):
         raise Killed
 
-    jobs = runner(seeded(tmp_path), FakeEngine(), durable=True)
+    jobs = runner(seeded(tmp_path), FakeEngine())
     job = jobs.submit(RENDER, client_key="render")
     with pytest.MonkeyPatch.context() as patch, pytest.raises(Killed):
         patch.setattr(publication, "forget", killed)
@@ -253,21 +253,21 @@ def test_a_receipt_left_by_a_crash_after_the_job_recorded_its_result_is_dropped_
     assert recorded_states(tmp_path) == ["done"]
     assert receipt.exists()
 
-    runner(tmp_path, FakeEngine(), durable=True)
+    runner(tmp_path, FakeEngine())
     assert not receipt.exists()
     assert len(list_output_artifacts(tmp_path / "outputs", "test_voice")) == 1
 
 
 def test_ended_jobs_are_kept_for_a_day_then_removed_and_their_key_may_be_used_again(tmp_path):
     clock = FakeClock()
-    jobs = runner(seeded(tmp_path), FakeEngine(), clock=clock, durable=True)
+    jobs = runner(seeded(tmp_path), FakeEngine(), clock=clock)
     old = jobs.submit(RENDER, client_key="render")
     drain(jobs)
 
     clock.advance(23 * 3600)
-    assert runner(tmp_path, FakeEngine(), clock=clock, durable=True).get(old.id).state == "done"
+    assert runner(tmp_path, FakeEngine(), clock=clock).get(old.id).state == "done"
     clock.advance(2 * 3600)
-    again = runner(tmp_path, FakeEngine(), clock=clock, durable=True)
+    again = runner(tmp_path, FakeEngine(), clock=clock)
     with pytest.raises(JobNotFoundError):
         again.get(old.id)
     assert os.listdir(tmp_path / "jobs") == []

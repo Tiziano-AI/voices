@@ -5,11 +5,10 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-from fakes.engine import FakeEngine
 from fastapi.testclient import TestClient
-from helpers import MOCK_AUDIO, seed_voice
+from helpers import seed_voice
+from studio_app import preview, studio_app
 
-from voices.edge.app import create_edge_app
 from voices.edge.local_admission import parse_public_origin
 
 PRIVATE = {"cross-origin-resource-policy": "same-origin", "cache-control": "private, no-store"}
@@ -23,8 +22,8 @@ def client(tmp_path: Path) -> Iterator[TestClient]:
     web_dist.mkdir()
     (web_dist / "index.html").write_text("<!doctype html><title>Voices</title>", encoding="utf-8")
     seed_voice(tmp_path / "library", "deep_voice")
-    app = create_edge_app(
-        engine=FakeEngine(),
+    app = studio_app(
+        tmp_path,
         library=tmp_path / "library",
         out_dir=tmp_path / "outputs",
         web_dist=web_dist,
@@ -35,8 +34,9 @@ def client(tmp_path: Path) -> Iterator[TestClient]:
         yield client
 
 
-def _review_token(client: TestClient) -> str:
-    return client.app.state.context.asset_store.save_review_audio(MOCK_AUDIO, "English", "deep_voice").review_token
+def _take_url(client: TestClient) -> str:
+    """Preview one take of the seeded voice and return where it plays from."""
+    return preview(client, "deep_voice")["audio_url"]
 
 
 def _assert_private(response) -> None:
@@ -52,8 +52,10 @@ def _lookups(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> dict[str, M
     }
     for name, mock in mocks.items():
         monkeypatch.setattr(f"voices.edge.app.{name}", mock)
-    mocks["asset_path"] = MagicMock(name="asset_path")
-    monkeypatch.setattr(client.app.state.context.asset_store, "asset_path", mocks["asset_path"])
+    mocks["stage_audio"] = MagicMock(name="stage_audio")
+    monkeypatch.setattr(client.app.state.context.runner, "stage_audio", mocks["stage_audio"])
+    mocks["jobs"] = MagicMock(name="jobs")
+    monkeypatch.setattr(client.app.state.context.runner, "jobs", mocks["jobs"])
     return mocks
 
 
@@ -61,7 +63,8 @@ PRIVATE_READS = [
     "/api/voices",
     "/api/voices/deep_voice",
     "/api/voices/deep_voice/reference-audio",
-    "/api/assets/0123456789abcdef0123456789abcdef.wav",
+    "/api/jobs",
+    "/api/jobs/0123456789abcdef0123456789abcdef/stages/0/audio",
     OUTPUT_PATH,
 ]
 
@@ -95,8 +98,7 @@ def test_head_from_a_foreign_origin_is_refused_before_lookup(
 
 
 def test_same_origin_media_range_without_origin_is_served_privately(client: TestClient):
-    token = _review_token(client)
-    response = client.get(f"/api/assets/{token}.wav", headers={**SAME_ORIGIN_MEDIA, "Range": "bytes=0-99"})
+    response = client.get(_take_url(client), headers={**SAME_ORIGIN_MEDIA, "Range": "bytes=0-99"})
 
     assert response.status_code == 206
     assert len(response.content) == 100

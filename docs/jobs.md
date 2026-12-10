@@ -1,13 +1,17 @@
 # Jobs
 
 `voices.jobs` is each home's one queue of engine work. A job is one request (a preview of one or more saved
-voices, a render, or one or more designed voices) run as ordered stages, one engine call each. Nothing in the CLI
-or the Studio submits jobs yet; their routes and commands are to be built on this contract.
+voices, a render, one or more designed voices, or the review of one recorded or imported take) run as ordered
+stages, one engine call each. The Studio submits all its engine work as jobs ([below](#the-studio-on-jobs)); the
+CLI does not yet.
 
 | Module | Owns |
 | --- | --- |
 | `voices.jobs.model` | Job and stage records, wait reasons and the pure moves between states. |
-| `voices.jobs.stages` | The request kinds: what each captures at submit, runs per stage and publishes. |
+| `voices.jobs.kind` | The contract a request kind implements: capture, the roles each stage needs, run, publish. |
+| `voices.jobs.stages` | Preview, render and design: what each captures at submit, runs per stage and publishes. |
+| `voices.jobs.review` | Review: transcribe one decoded take, or keep a supplied transcript, and suggest a voice id. |
+| `voices.jobs.takes` | Kept preview and review takes, their once-only publication and the bounds on what is kept. |
 | `voices.jobs.store` | One folder per job, written so that a crash never leaves half a record. |
 | `voices.jobs.book` | The runner's jobs in memory and on disk under one lock; every change wakes waiters. |
 | `voices.jobs.runner` | `JobRunner`: submit, cancel, the queue and recovery. |
@@ -51,8 +55,9 @@ On the DGX Spark each stage is `lane.ensure_worker(attempt)` then `lane.call(att
 engine call runs directly on the runner's thread. Its WAV is written to `stage-<index>.wav`, its digest kept in the
 record. A kind that publishes (render, design) then records the stage `publishing` and publishes it through
 `voices.store.publication` as `<job_id>.<index>` with `keep_receipt=True`, records the result (the render's WAV and
-sidecar names, or the voice id), and forgets the receipt. A preview publishes nothing: each take and its
-generation-time draft stay in the job for the caller (`stage_audio`).
+sidecar names, or the voice id), and forgets the receipt. A preview or review publishes nothing itself: its take
+and draft stay in the job (`stage_audio`) until a person [publishes it once](#kept-takes). A stage whose input
+needs no model (a review given its transcript) skips the lane.
 
 `step()` runs one stage on the caller's thread and returns False once nothing waits; `start()` and `close()` run
 the queue on one background thread. A failure to record progress stops that thread and is kept in `fault`. A
@@ -85,9 +90,9 @@ reach the job only before its engine call starts.
 
 `<root>/<job_id>/job.json` is the record; beside it are the captured references and stage outputs, each read back
 only while its bytes match the recorded digest. A new job appears in one rename of a hidden folder, a record is
-replaced by renaming a hidden temporary over it, and a removed job is renamed hidden before its files go. The DGX
-Spark's store is `durable`, flushing every step; the Mac keeps jobs in a temporary folder for the life of its Studio
-and skips the flushes. Both write only through `voices.store.durable`.
+replaced by renaming a hidden temporary over it, and a removed job is renamed hidden before its files go. Every
+step is flushed, through `voices.store.durable` only, on both homes; the Mac Studio's store outlives the Studio
+([where](#store-and-restart)).
 
 ## Recovery
 
@@ -105,3 +110,53 @@ Constructing a runner recovers its store before anything else can reach it:
 
 Ended jobs are kept for 24 hours after they end (`KEEP_ENDED`), then removed at start or when the queue empties;
 their client key may then submit a new job.
+
+## The Studio on jobs
+
+`voices ui` runs one `JobRunner` on the Mac's engine; `voices.edge.job_routes` is its HTTP face and
+`voices.edge.job_views` shapes what it shows. Nothing else in the Studio reaches a model.
+
+| Route | Contract |
+| --- | --- |
+| `POST /api/jobs/{preview,render,design}` | `{client_key, request}`; 202 with the job's view. A compare is one preview job, a stage per voice; a prompt-pack run is one design job over the rows `POST /api/design/pack` parsed. |
+| `POST /api/jobs/review` | Multipart take with `client_key`, language, review policy and optional transcript, name and voice id; 202. |
+| `GET /api/jobs/{id}` | The view; with `wait` (at most 25 s) and `revision`, it answers at the next change or end. |
+| `GET /api/jobs` | Kept jobs (`active=true`: unended); with `watch=<id>:<revision>,...` and `wait`, it answers once any watched job changed or is gone. |
+| `POST /api/jobs/{id}/cancel` | Cancels per [Cancelling](#cancelling); returns the view. |
+| `GET /api/jobs/{id}/stages/{i}/audio` | A kept take, whole or for one byte `Range` (206, or 416 past its end). |
+| `POST /api/jobs/{id}/stages/{i}/export` | Publishes a preview take to the outputs once. |
+| `POST /api/clone/save` | `{review_job_id, voice_id, name, transcript, overwrite}`: publishes a finished review's take as a voice once. |
+| `GET /api/service`, `POST /api/service/release` | Home, version, loaded source digest, library, outputs and queue counts; release gives the accelerator back once idle (the Mac has none to give). |
+
+A view carries `state`, `revision`, `cancel_requested`, `reason`, `ahead` (unended jobs submitted before it) and
+`observed_at`, the Studio's clock, so the page shows how long a job has waited without trusting its own clock. A
+stage carries what its kind produced (`clip`, `artifact`, `voice_id` or `review`) or `error {code, message}` with
+the product error's code, such as `input_conflict`, `voice_already_exists` or `generation`. More than 64 unended
+jobs is 429 `JobQueueFullError`, an unknown job 404, a client key reused for another request 409.
+
+Waits poll the runner on the event loop, so watching pages hold no worker thread, and end when the browser leaves.
+A browser opens about six connections to one host, so `web/src/lib/jobs.ts` keeps one watch for all of a page's
+jobs, shows a banner while it cannot reach the Studio and retries after 1, 2 and then every 5 seconds.
+
+The page shows a queued job's reason and how long it has waited, with **Cancel**, wherever the job was started.
+Closing a panel, choosing another voice or removing a board card cancels the jobs it started.
+
+### Kept takes
+
+Preview takes and review recordings stay in the store after their job ends, playable and publishable once on a
+person's word: an export (`<job>.<stage>.export`) or a clone save (`<job>.<stage>.save`). The stage records what was
+published with the request's digest, so a repeat returns that pair or voice, after a restart too, and another
+request against a spent take is refused. A cancelled job's takes are never published. At most 128 such jobs and
+512 MiB are kept (`JobLimits`): a new preview or review first removes the oldest ended ones past the bounds and is
+refused with `job_queue_full` while unended ones fill them. Ended jobs still go after 24 hours.
+
+A review upload is decoded within its request, in a [spool attempt](audio-inference.md#browser-uploads) that ends
+with the request; only the decoded WAV joins the job, under the bounds above.
+
+### Store and restart
+
+Each library and outputs pair has one store, `~/.local/state/voices/studio/<pair>/jobs`, where `<pair>` is the first
+16 hex digits of the SHA-256 of both resolved paths. The folder must be private to the user. The Studio holds
+`studio.lock` there with `flock` while it runs, so a second Studio on the same pair is refused with `studio_in_use`;
+the lock goes with the process. A restart recovers per [Recovery](#recovery): queued work runs again, published
+stages never do, and kept takes stay exportable. An open page keeps following its jobs by id across the restart.

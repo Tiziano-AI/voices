@@ -1,13 +1,20 @@
 import { useRef, useState } from 'react';
 
-import { compareVoices, EdgeRequestError, exportPreview, previewVoice, renderVoice } from '../lib/api';
+import { EdgeRequestError, exportPreviewTake } from '../lib/api';
 import { errorDetail } from '../lib/appState';
-import { freshnessReason, previewInput, samePreviewInput } from '../lib/previewInput';
+import { finishedStage, JobStageError, runJob, submitJob } from '../lib/jobs';
+import {
+  freshnessReason,
+  previewInput,
+  previewJobRequest,
+  renderJobRequest,
+  samePreviewInput,
+} from '../lib/previewInput';
 import type {
   AudioPlayResult,
   AudioSource,
   ComparedPerformance,
-  CompareResult,
+  JobView,
   PreviewClip,
   PreviewInput,
   RenderArtifact,
@@ -26,7 +33,21 @@ interface PerformanceSessionInput {
   refreshInputs: () => Promise<void>;
 }
 
-/** Owns the displayed performances and their exports, separately from editing and playback. */
+/** The deck's three kinds of queued work; each has at most one job at a time. */
+export type DeckJob = 'preview' | 'compare' | 'render';
+export type DeckJobs = Record<DeckJob, JobView | null>;
+
+const NO_JOBS: DeckJobs = { preview: null, compare: null, render: null };
+
+/** An input the Studio refused because it changed since the page observed it. */
+function inputConflict(error: unknown): boolean {
+  return (
+    (error instanceof EdgeRequestError && error.status === 409) ||
+    (error instanceof JobStageError && error.code === 'input_conflict')
+  );
+}
+
+/** Owns the displayed performances, their jobs and their exports, separately from editing and playback. */
 export function usePerformanceSession({
   voices,
   selectedVoiceId,
@@ -42,12 +63,12 @@ export function usePerformanceSession({
   const [compareClips, setCompareClips] = useState<ComparedPerformance[]>([]);
   const [compareArtifacts, setCompareArtifacts] = useState<Record<string, RenderArtifact>>({});
   const [renderArtifact, setRenderArtifact] = useState<RenderArtifact | null>(null);
+  const [jobs, setJobs] = useState<DeckJobs>(NO_JOBS);
   const [previewBusy, setPreviewBusy] = useState(false);
   const [compareBusy, setCompareBusy] = useState(false);
   const [renderBusy, setRenderBusy] = useState(false);
   const [compareRenderBusy, setCompareRenderBusy] = useState(false);
-  const previewRequest = useRef(0);
-  const compareRequest = useRef(0);
+  const runs = useRef<Record<DeckJob, AbortController | null>>({ preview: null, compare: null, render: null });
   const savingPreview = useRef(false);
   const savingCompare = useRef(false);
   const targetFor = (voiceId: string): PreviewInput | undefined => {
@@ -106,7 +127,7 @@ export function usePerformanceSession({
 
   const reportError = async (error: unknown, fallback: string) => {
     setMessage(errorDetail(error, fallback));
-    if (error instanceof EdgeRequestError && error.status === 409) {
+    if (inputConflict(error)) {
       try {
         await refreshInputs();
       } catch {
@@ -115,31 +136,62 @@ export function usePerformanceSession({
     }
   };
 
+  const busySetters: Record<DeckJob, (busy: boolean) => void> = {
+    preview: setPreviewBusy,
+    compare: setCompareBusy,
+    render: setRenderBusy,
+  };
+  /** Stop following one kind of deck work (cancelling its job) and leave it idle. */
+  const cancel = (which: DeckJob) => {
+    runs.current[which]?.abort();
+    runs.current[which] = null;
+    setJobs((current) => ({ ...current, [which]: null }));
+    busySetters[which](false);
+    if (which === 'render') savingPreview.current = false;
+  };
+  /** Start one kind of deck work, cancelling the job it replaces; the returned run follows the new job. */
+  const begin = (which: DeckJob) => {
+    runs.current[which]?.abort();
+    const controller = new AbortController();
+    runs.current[which] = controller;
+    busySetters[which](true);
+    const owns = () => runs.current[which] === controller;
+    return {
+      signal: controller.signal,
+      owns,
+      onUpdate: (view: JobView) => {
+        if (owns()) setJobs((current) => ({ ...current, [which]: view }));
+      },
+      end: () => {
+        if (owns()) cancel(which);
+      },
+    };
+  };
+
   const abandonGeneration = () => {
-    previewRequest.current += 1;
-    compareRequest.current += 1;
-    setPreviewBusy(false);
-    setCompareBusy(false);
+    cancel('preview');
+    cancel('compare');
   };
 
   const generatePreview = async () => {
     if (!selectedTarget?.text || savingPreview.current) return;
     const requestedInput = selectedTarget;
-    const request = ++previewRequest.current;
-    setPreviewBusy(true);
+    const run = begin('preview');
     setMessage(null);
     try {
-      const clip = await previewVoice(requestedInput);
-      if (request !== previewRequest.current) return;
+      const request = previewJobRequest([requestedInput], requestedInput.language);
+      const view = await runJob(() => submitJob('preview', request), run);
+      const clip = finishedStage(view).clip;
+      if (!run.owns() || !clip) return;
       setPreview({ requestedInput, clip });
       setRenderArtifact(null);
       if (freshnessReason(requestedInput, clip, currentTarget.current) === null) {
-        await playAudio({ id: `preview:${clip.token}`, kind: 'preview', label: clip.voice_id, url: clip.audio_url });
+        await playAudio({ id: `preview:${clip.id}`, kind: 'preview', label: clip.voice_id, url: clip.audio_url });
       }
     } catch (error) {
-      if (request === previewRequest.current) await reportError(error, 'Unable to preview the current voice.');
+      if (run.owns()) await reportError(error, 'Unable to preview the current voice.');
     } finally {
-      if (request === previewRequest.current) setPreviewBusy(false);
+      run.end();
     }
   };
 
@@ -150,16 +202,16 @@ export function usePerformanceSession({
       return;
     }
     const requested = nextCompareTargets;
-    const request = ++compareRequest.current;
-    const retainResults = (results: CompareResult[], failureDetail: string) => {
+    const run = begin('compare');
+    const retainResults = (results: Array<{ clip: PreviewClip | null; error: Error | null }>, fallback: string) => {
       setCompareClips((current) => {
-        const updated = requested.map((input) => {
-          const result = results.find((item) => item.voice_id === input.voice_id);
+        const updated = requested.map((input, index) => {
+          const result = results[index];
           const previous = current.find((item) => item.requestedInput.voice_id === input.voice_id);
           return {
             requestedInput: input,
             clip: result?.clip ?? previous?.clip ?? null,
-            failureDetail: result?.clip ? null : (result?.error?.detail ?? failureDetail),
+            failureDetail: result?.clip ? null : (result?.error?.message ?? fallback),
           };
         });
         return [
@@ -168,36 +220,26 @@ export function usePerformanceSession({
         ];
       });
     };
-    setCompareBusy(true);
     setMessage(null);
     try {
-      const results = await compareVoices({
-        voiceIds: requested.map((input) => input.voice_id),
-        text: scriptText.trim(),
-        language: overrideLanguage,
-        expectedLanguages: Object.fromEntries(requested.map((input) => [input.voice_id, input.language])),
-        expectedReferences: Object.fromEntries(
-          requested.map((input) => [
-            input.voice_id,
-            {
-              reference_sha256: input.reference_sha256,
-              reference_text_sha256: input.reference_text_sha256,
-            },
-          ]),
-        ),
-        expectedModel: { base_model_id: uiConfig.base_model_id, base_model_revision: uiConfig.base_model_revision },
+      const request = previewJobRequest(requested, overrideLanguage);
+      const view = await runJob(() => submitJob('preview', request), run);
+      if (!run.owns()) return;
+      const results = requested.map((_input, index) => {
+        try {
+          return { clip: finishedStage(view, index).clip, error: null };
+        } catch (error) {
+          return { clip: null, error: error as Error };
+        }
       });
-      if (request !== compareRequest.current) return;
       retainResults(results, 'No compared performance returned.');
-      const failures = requested.filter(
-        (input) => !results.some((item) => item.voice_id === input.voice_id && item.clip),
-      );
-      if (failures.length > 0) {
+      const failures = results.filter((result) => !result.clip).length;
+      if (failures > 0) {
         setMessage(
-          `${failures.length} ${failures.length === 1 ? 'voice could' : 'voices could'} not be compared. Retry the failed inputs; existing clips remain available.`,
+          `${failures} ${failures === 1 ? 'voice could' : 'voices could'} not be compared. Retry the failed inputs; existing clips remain available.`,
         );
       }
-      if (results.some((item) => item.error?.error_code === 'InputConflictError')) {
+      if (results.some((result) => inputConflict(result.error))) {
         try {
           await refreshInputs();
         } catch {
@@ -205,31 +247,43 @@ export function usePerformanceSession({
         }
       }
     } catch (error) {
-      if (request === compareRequest.current) {
+      if (run.owns()) {
         retainResults([], errorDetail(error, 'Unable to compare the selected voices.'));
         await reportError(error, 'Unable to compare the selected voices.');
       }
     } finally {
-      if (request === compareRequest.current) setCompareBusy(false);
+      run.end();
     }
   };
 
   const savePreview = async () => {
     if (savingPreview.current || (!preview && !selectedTarget?.text)) return;
-    savingPreview.current = true;
-    setRenderBusy(true);
     setMessage(null);
+    savingPreview.current = true;
+    if (preview) {
+      // A preview exports the take that was auditioned, whatever changed since; only a render speaks again.
+      setRenderBusy(true);
+      try {
+        setRenderArtifact(await exportPreviewTake(preview.clip));
+      } catch (error) {
+        await reportError(error, 'Unable to save the performance.');
+      } finally {
+        savingPreview.current = false;
+        setRenderBusy(false);
+      }
+      return;
+    }
+    const request = renderJobRequest(selectedTarget as PreviewInput);
+    const run = begin('render');
     try {
-      // Retained previews always export their token, including obsolete inputs and expired tokens.
-      const artifact = preview
-        ? await exportPreview(preview.clip.token)
-        : await renderVoice(selectedTarget as PreviewInput);
+      const artifact = finishedStage(await runJob(() => submitJob('render', request), run)).artifact;
+      if (!run.owns()) return;
+      if (!artifact) throw new Error('The render finished, but its outputs are no longer there.');
       setRenderArtifact(artifact);
     } catch (error) {
-      await reportError(error, 'Unable to save the performance.');
+      if (run.owns()) await reportError(error, 'Unable to save the performance.');
     } finally {
-      savingPreview.current = false;
-      setRenderBusy(false);
+      run.end();
     }
   };
 
@@ -240,15 +294,12 @@ export function usePerformanceSession({
     setCompareRenderBusy(true);
     setMessage(null);
     const results = await Promise.allSettled(
-      clips.map(async (clip) => ({
-        token: clip.token,
-        artifact: await exportPreview(clip.token),
-      })),
+      clips.map(async (clip) => ({ id: clip.id, artifact: await exportPreviewTake(clip) })),
     );
     const failures: string[] = [];
     const saved: Record<string, RenderArtifact> = {};
     for (const result of results) {
-      if (result.status === 'fulfilled') saved[result.value.token] = result.value.artifact;
+      if (result.status === 'fulfilled') saved[result.value.id] = result.value.artifact;
       else failures.push(errorDetail(result.reason, 'Unable to save a compared clip.'));
     }
     setCompareArtifacts((current) => ({ ...current, ...saved }));
@@ -266,6 +317,7 @@ export function usePerformanceSession({
     compareClips: compared,
     compareArtifacts,
     renderArtifact,
+    jobs,
     previewBusy,
     compareBusy,
     renderBusy,
@@ -275,6 +327,7 @@ export function usePerformanceSession({
     savePreview,
     saveCompare,
     abandonGeneration,
+    cancelJob: cancel,
     toggleCompare: (voiceId: string) =>
       setCompareVoiceIds((current) =>
         current.includes(voiceId) ? current.filter((id) => id !== voiceId) : [...current, voiceId],

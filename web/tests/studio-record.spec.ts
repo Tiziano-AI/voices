@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
+import { fulfillJob, reviewedJob } from './jobs';
 import { installStudioBrowserMocks } from './support';
 
 const baseUrl = process.env.PLAYWRIGHT_BASE_URL;
@@ -94,21 +95,10 @@ test('record review does not rerun when metadata changes during processing', asy
     releaseReview = resolve;
   });
 
-  await page.route('**/api/clone/review', async (route) => {
+  await page.route('**/api/jobs/review', async (route) => {
     reviewRequestCount += 1;
     await reviewReleased;
-    await route.fulfill({
-      contentType: 'application/json',
-      body: JSON.stringify({
-        review_token: 'late-review',
-        suggested_voice_id: 'steady-voice',
-        transcript: 'Hello from local STT.',
-        language: 'English',
-        duration_seconds: 4,
-        segments: [],
-        audio_url: '/api/assets/late-review.wav',
-      }),
-    });
+    await fulfillJob(route, reviewedJob({ suggested_voice_id: 'steady-voice' }));
   });
 
   await page.getByRole('main').getByRole('button', { name: 'Record live', exact: true }).click();
@@ -126,7 +116,7 @@ test('record review does not rerun when metadata changes during processing', asy
 });
 
 test('browser live-record surfaces short free-take rejection', async ({ page }) => {
-  await page.route('**/api/clone/review', async (route) => {
+  await page.route('**/api/jobs/review', async (route) => {
     await route.fulfill({
       status: 400,
       contentType: 'application/json',

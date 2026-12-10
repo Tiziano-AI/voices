@@ -1,24 +1,24 @@
-import asyncio
+import threading
 import time
 from pathlib import Path
 from unittest.mock import patch
 
-import httpx
-from fakes.engine import FakeEngine
+from fakes.engine import FAKE_TRANSCRIPT, FakeEngine
 from fastapi.testclient import TestClient
 from helpers import MOCK_AUDIO, seed_voice
+from studio_app import decoder, finished, preview, review, run, studio_client, submit
 
-from voices.domain.create_contracts import TranscriptionDraft
-from voices.domain.errors import InvalidInputError
-from voices.edge.app import create_edge_app
-from voices.workflow.clone_voice import PreparedCloneReview
+DESIGN_ROW = {
+    "name": "Noir Narrator",
+    "voice_id": "noir_narrator",
+    "instruct": "Low, smoky, restrained authority.",
+    "text": "Control is not the absence of feeling.",
+    "language": "English",
+}
 
 
 def _client(tmp_path: Path, engine: FakeEngine | None = None) -> tuple[TestClient, Path, Path]:
-    library = tmp_path / "voices"
-    out_dir = tmp_path / "outputs"
-    app = create_edge_app(library=library, out_dir=out_dir, engine=engine or FakeEngine(), web_dist=None)
-    return TestClient(app, base_url="http://127.0.0.1:8765"), library, out_dir
+    return studio_client(tmp_path, engine), tmp_path / "voices", tmp_path / "outputs"
 
 
 def test_ui_config_exposes_guided_scripts(tmp_path: Path):
@@ -29,6 +29,7 @@ def test_ui_config_exposes_guided_scripts(tmp_path: Path):
 
     assert response.status_code == 200
     payload = response.json()
+    assert payload["home"] == "mac"
     assert payload["default_language"] == "English"
     assert "English" in payload["supported_languages"]
     assert "English" in payload["guided_scripts"]
@@ -51,62 +52,51 @@ def test_list_and_detail_project_saved_voice(tmp_path: Path):
     assert audio_response.headers["content-type"] == "audio/wav"
 
 
-def test_preview_is_ephemeral(tmp_path: Path):
+def test_a_preview_job_keeps_its_take_for_the_studio_and_writes_no_output(tmp_path: Path):
     engine = FakeEngine()
     client, library, out_dir = _client(tmp_path, engine)
     seed_voice(library, "deep_voice")
 
     with client:
-        response = client.post(
-            "/api/preview",
-            json={"voice_id": "deep_voice", "text": "We proceed at dawn.", "language": "English"},
-        )
-        clip = response.json()
+        clip = preview(client, "deep_voice", text="We proceed at dawn.", language="English")
         audio_response = client.get(clip["audio_url"])
 
-    assert response.status_code == 200
     assert clip["kind"] == "generated"
+    assert clip["id"] == f"{clip['job_id']}.0"
     assert audio_response.status_code == 200
+    assert audio_response.headers["content-type"] == "audio/wav"
     assert not out_dir.exists()
     assert len(engine.arguments("speak")) == 1
 
 
-def test_compare_returns_ordered_ephemeral_clips(tmp_path: Path):
+def test_a_compare_is_one_preview_job_with_a_take_per_voice_in_order(tmp_path: Path):
     engine = FakeEngine()
     client, library, out_dir = _client(tmp_path, engine)
     seed_voice(library, "alpha_voice")
     seed_voice(library, "beta_voice")
 
     with client:
-        response = client.post(
-            "/api/compare",
-            json={"voice_ids": ["alpha_voice", "beta_voice"], "text": "Compare this.", "language": "English"},
-        )
+        view = run(client, "preview", {"voice_ids": ["alpha_voice", "beta_voice"], "text": "Same line."})
 
-    assert response.status_code == 200
-    payload = response.json()
-    assert [row["voice_id"] for row in payload] == ["alpha_voice", "beta_voice"]
-    assert all(row["clip"]["audio_url"].startswith("/api/assets/") and row["error"] is None for row in payload)
+    assert view["state"] == "done"
+    assert [stage["clip"]["voice_id"] for stage in view["stages"]] == ["alpha_voice", "beta_voice"]
     assert not out_dir.exists()
     assert len(engine.arguments("speak")) == 2
 
 
-def test_render_persists_and_exposes_downloads(tmp_path: Path):
+def test_a_render_job_publishes_its_pair_and_shows_where(tmp_path: Path):
     engine = FakeEngine()
     client, library, out_dir = _client(tmp_path, engine)
     seed_voice(library, "deep_voice")
 
     with client:
-        response = client.post(
-            "/api/render",
-            json={"voice_id": "deep_voice", "text": "Ship it.", "language": "English"},
-        )
-        payload = response.json()
-        wav_response = client.get(payload["audio_url"])
-        sidecar_response = client.get(payload["sidecar_url"])
+        view = run(client, "render", {"voice_id": "deep_voice", "text": "Ship it.", "language": "English"})
+        artifact = view["stages"][0]["artifact"]
+        wav_response = client.get(artifact["audio_url"])
+        sidecar_response = client.get(artifact["sidecar_url"])
 
-    assert response.status_code == 200
-    assert payload["record"]["voice_id"] == "deep_voice"
+    assert view["state"] == "done"
+    assert artifact["record"]["voice_id"] == "deep_voice"
     assert wav_response.status_code == 200
     assert sidecar_response.status_code == 200
     assert (out_dir / "deep_voice").exists()
@@ -150,8 +140,7 @@ def test_output_download_rejects_symlinked_output_root(tmp_path: Path):
     voice_out_dir = real_out_dir / "deep_voice"
     voice_out_dir.mkdir()
     (voice_out_dir / "20260408T120000Z__clip.wav").write_bytes(b"RIFF")
-    app = create_edge_app(library=tmp_path / "voices", out_dir=out_dir, engine=FakeEngine(), web_dist=None)
-    client = TestClient(app, base_url="http://127.0.0.1:8765")
+    client = studio_client(tmp_path, out_dir=out_dir)
 
     with client:
         response = client.get("/api/outputs/deep_voice/20260408T120000Z__clip.wav")
@@ -176,19 +165,19 @@ def test_output_download_rejects_non_artifact_filename(tmp_path: Path):
 def test_mutating_request_rejects_cross_origin(tmp_path: Path):
     engine = FakeEngine()
     client, library, _out_dir = _client(tmp_path, engine)
-    prompt_pack = b'{"id":"evil_voice","name":"Evil Voice","instruct":"Warm narrator","text":"Hello."}\n'
 
     with client:
         response = client.post(
-            "/api/design/batch",
-            files={"file": ("pack.jsonl", prompt_pack, "application/jsonl")},
-            data={"language": "English", "dry_run": "false"},
+            "/api/jobs/design",
+            json={"client_key": "evil", "request": {"rows": [DESIGN_ROW]}},
             headers={"Origin": "https://evil.example"},
         )
+        kept = client.get("/api/jobs").json()
 
     assert response.status_code == 403
     assert response.json()["error_code"] == "RequestNotAdmitted"
-    assert not (library / "evil_voice").exists()
+    assert kept == []
+    assert not (library / "noir_narrator").exists()
     assert engine.calls == []
 
 
@@ -198,15 +187,8 @@ def test_mutating_request_rejects_malformed_loopback_origin(tmp_path: Path):
 
     with client:
         response = client.post(
-            "/api/design",
-            json={
-                "name": "Noir Narrator",
-                "voice_id": "noir_narrator",
-                "instruct": "Low, smoky, restrained authority.",
-                "text": "Control is not the absence of feeling.",
-                "language": "English",
-                "overwrite": False,
-            },
+            "/api/jobs/design",
+            json={"client_key": "malformed", "request": {"rows": [DESIGN_ROW]}},
             headers={"Origin": "http://localhost:notaport"},
         )
 
@@ -215,134 +197,83 @@ def test_mutating_request_rejects_malformed_loopback_origin(tmp_path: Path):
     assert engine.calls == []
 
 
-def test_design_creates_voice_through_api(tmp_path: Path):
+def test_a_design_job_saves_the_voice_under_the_id_its_name_suggests(tmp_path: Path):
     engine = FakeEngine()
     client, library, _out_dir = _client(tmp_path, engine)
+    seed_voice(library, "noir-narrator")
+    row = {key: value for key, value in DESIGN_ROW.items() if key != "voice_id"}
 
     with client:
-        response = client.post(
-            "/api/design",
-            json={
-                "name": "Noir Narrator",
-                "voice_id": "noir_narrator",
-                "instruct": "Low, smoky, restrained authority.",
-                "text": "Control is not the absence of feeling.",
-                "language": "English",
-                "overwrite": False,
-            },
-        )
+        view = run(client, "design", {"rows": [row]})
 
-    assert response.status_code == 200
-    assert response.json()["record"]["id"] == "noir_narrator"
-    assert (library / "noir_narrator" / "voice.json").exists()
+    assert view["state"] == "done"
+    assert view["stages"][0]["voice_id"] == "noir-narrator-2"
+    assert (library / "noir-narrator-2" / "voice.json").exists()
     assert len(engine.arguments("design")) == 1
 
 
-def test_preview_generation_does_not_block_ui_config(tmp_path: Path):
+def test_a_running_job_does_not_block_other_requests(tmp_path: Path):
     library = tmp_path / "voices"
     seed_voice(library, "deep_voice")
-    engine = FakeEngine()
+    release = threading.Event()
+    engine = FakeEngine(speak=lambda **_arguments: release.wait(10) and engine.audio())
+    client, _library, _out_dir = _client(tmp_path, engine)
 
-    def slow_synthesis(**_arguments: object):
-        time.sleep(0.35)
-        return engine.audio()
+    with client:
+        view = submit(client, "preview", {"voice_ids": ["deep_voice"], "text": "We proceed at dawn."})
+        while client.get(f"/api/jobs/{view['id']}").json()["state"] != "running":
+            time.sleep(0.01)
+        started_at = time.perf_counter()
+        config_response = client.get("/api/ui-config")
+        elapsed = time.perf_counter() - started_at
+        release.set()
+        assert finished(client, view)["state"] == "done"
 
-    engine.handlers["speak"] = slow_synthesis
-    app = create_edge_app(library=library, out_dir=tmp_path / "outputs", engine=engine, web_dist=None)
-
-    async def run_probe() -> None:
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as async_client:
-            preview_task = asyncio.create_task(
-                async_client.post(
-                    "/api/preview",
-                    json={"voice_id": "deep_voice", "text": "We proceed at dawn.", "language": "English"},
-                )
-            )
-            await asyncio.sleep(0.05)
-            started_at = time.perf_counter()
-            config_response = await async_client.get("/api/ui-config")
-            elapsed = time.perf_counter() - started_at
-            preview_response = await preview_task
-        assert config_response.status_code == 200
-        assert preview_response.status_code == 200
-        assert elapsed < 0.2
-
-    asyncio.run(run_probe())
+    assert config_response.status_code == 200
+    assert elapsed < 0.2
 
 
-@patch(
-    "voices.workflow.clone_voice.prepare_clone_review",
-    return_value=PreparedCloneReview(
-        draft=TranscriptionDraft(
-            transcript="Hello from local STT.",
-            language="English",
-            duration_seconds=4.0,
-            segments=[],
-        ),
-        normalized_audio=MOCK_AUDIO,
-        suggested_voice_id="stage-voice",
-    ),
-)
-@patch("voices.workflow.clone_voice.convert_to_reference_audio", return_value=MOCK_AUDIO)
-@patch("voices.workflow.clone_voice.normalize_upload_audio", return_value=4.0)
-def test_clone_review_and_save_workflow(
-    mock_normalize,
-    mock_clone_convert,
-    mock_prepare_review,
-    tmp_path: Path,
-):
+def test_a_reviewed_take_is_transcribed_then_saved_once_as_a_clone_voice(tmp_path: Path):
     engine = FakeEngine()
     client, library, _out_dir = _client(tmp_path, engine)
-    source_audio = tmp_path / "source.wav"
-    source_audio.write_bytes(b"RIFF" + b"\x00" * 200)
+    save = {"voice_id": "stage-voice", "name": "Stage Voice", "transcript": "Approved transcript.", "overwrite": False}
 
-    with client:
-        with source_audio.open("rb") as input_file:
-            review_response = client.post(
-                "/api/clone/review",
-                files={"audio": ("source.wav", input_file, "audio/wav")},
-                data={"language": "English", "name": "Stage Voice", "review_policy": "import"},
-            )
-        review_payload = review_response.json()
-        save_response = client.post(
-            "/api/clone/save",
-            json={
-                "review_token": review_payload["review_token"],
-                "voice_id": "stage-voice",
-                "name": "Stage Voice",
-                "transcript": "Approved transcript.",
-                "overwrite": False,
-            },
-        )
+    with (
+        patch("voices.workflow.clone_voice.normalize_upload_audio", side_effect=decoder()) as decode,
+        patch("voices.workflow.clone_voice.convert_to_reference_audio", return_value=MOCK_AUDIO),
+        client,
+    ):
+        view = finished(client, review(client, name="Stage Voice", review_policy="import"))
+        draft = view["stages"][0]["review"]
+        take = client.get(draft["audio_url"])
+        saved = client.post("/api/clone/save", json={"review_job_id": view["id"], **save})
+        repeated = client.post("/api/clone/save", json={"review_job_id": view["id"], **save})
+        renamed = client.post("/api/clone/save", json={"review_job_id": view["id"], **save, "voice_id": "other"})
+        after = client.get(f"/api/jobs/{view['id']}").json()
 
-    assert review_response.status_code == 200
-    assert review_payload["transcript"] == "Hello from local STT."
-    assert review_payload["audio_url"].startswith("/api/assets/")
-    assert save_response.status_code == 200
-    assert save_response.json()["record"]["source"]["kind"] == "clone"
-    assert (library / "stage-voice" / "reference.wav").exists()
-    mock_prepare_review.assert_called_once()
-    normalized_path = mock_normalize.call_args.args[1]
-    assert mock_prepare_review.call_args.kwargs["audio_path"] == normalized_path
-    assert mock_prepare_review.call_args.kwargs["engine"] is engine
-    assert not normalized_path.parent.exists(), "The upload attempt is reclaimed once review is prepared."
-    mock_clone_convert.assert_called_once()
+    assert view["state"] == "done"
+    assert draft["transcript"] == FAKE_TRANSCRIPT
+    assert draft["suggested_voice_id"] == "stage-voice"
+    assert take.status_code == 200 and take.content.startswith(b"RIFF")
+    assert not decode.call_args.args[1].parent.exists(), "The upload's attempt folder ends with its request."
+    assert saved.status_code == 200
+    assert saved.json()["record"]["source"]["kind"] == "clone"
+    assert repeated.status_code == 200 and repeated.json() == saved.json()
+    assert renamed.status_code == 409 and renamed.json()["error_code"] == "InputConflictError"
+    assert after["stages"][0]["voice_id"] == "stage-voice"
+    assert [entry.name for entry in library.iterdir() if not entry.name.startswith(".")] == ["stage-voice"]
+    assert len(engine.arguments("recognize")) == 1
 
-    with client:
-        repeated_save = client.post(
-            "/api/clone/save",
-            json={
-                "review_token": review_payload["review_token"],
-                "voice_id": "stage-voice-2",
-                "name": "Stage Voice 2",
-                "transcript": "Approved transcript.",
-                "overwrite": False,
-            },
-        )
 
-    assert repeated_save.status_code == 404
-    assert repeated_save.json()["error_code"] == "VoiceNotFoundError"
+def test_a_supplied_transcript_is_reviewed_without_the_engine(tmp_path: Path):
+    engine = FakeEngine()
+    client, _library, _out_dir = _client(tmp_path, engine)
+
+    with patch("voices.workflow.clone_voice.normalize_upload_audio", side_effect=decoder()), client:
+        view = finished(client, review(client, transcript="Read aloud.", review_policy="record_guided"))
+
+    assert view["stages"][0]["review"]["transcript"] == "Read aloud."
+    assert engine.calls == []
 
 
 def test_clone_review_rejects_blank_multipart_fields_as_json_error(tmp_path: Path):
@@ -353,9 +284,9 @@ def test_clone_review_rejects_blank_multipart_fields_as_json_error(tmp_path: Pat
     with client:
         with source_audio.open("rb") as input_file:
             response = client.post(
-                "/api/clone/review",
+                "/api/jobs/review",
                 files={"audio": ("source.wav", input_file, "audio/wav")},
-                data={"language": "English", "transcript": "   "},
+                data={"client_key": "blank", "language": "English", "transcript": "   "},
             )
 
     assert response.status_code == 400
@@ -363,27 +294,23 @@ def test_clone_review_rejects_blank_multipart_fields_as_json_error(tmp_path: Pat
     assert response.json()["error_code"] == "RequestValidationError"
 
 
-@patch(
-    "voices.workflow.clone_voice.prepare_clone_review",
-    side_effect=InvalidInputError("Recorded take must be at least 3s before transcript review."),
-)
-@patch("voices.workflow.clone_voice.normalize_upload_audio", return_value=2.0)
-def test_record_free_review_rejects_short_take(_mock_normalize, mock_prepare_review, tmp_path: Path):
+def test_a_free_recording_too_short_is_refused_before_any_review_is_queued(tmp_path: Path):
     client, _library, _out_dir = _client(tmp_path)
-    source_audio = tmp_path / "source.wav"
-    source_audio.write_bytes(b"RIFF" + b"\x00" * 200)
 
-    with client:
-        with source_audio.open("rb") as input_file:
-            response = client.post(
-                "/api/clone/review",
-                files={"audio": ("source.wav", input_file, "audio/wav")},
-                data={"language": "English", "review_policy": "record_free"},
-            )
+    with patch("voices.workflow.clone_voice.normalize_upload_audio", side_effect=decoder(seconds=2.0)), client:
+        response = client.post(
+            "/api/jobs/review",
+            files={"audio": ("take.webm", b"RIFF")},
+            data={"client_key": "short", "language": "English", "review_policy": "record_free"},
+        )
+        kept = client.get("/api/jobs").json()
 
     assert response.status_code == 400
-    assert response.json()["error_code"] == "InvalidInputError"
-    mock_prepare_review.assert_called_once()
+    assert response.json() == {
+        "error_code": "InvalidInputError",
+        "detail": "Recorded take must be at least 3s before transcript review.",
+    }
+    assert kept == []
 
 
 def test_delete_voice_updates_library(tmp_path: Path):

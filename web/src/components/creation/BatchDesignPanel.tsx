@@ -1,8 +1,10 @@
 import { useEffect, useId, useRef, useState } from 'react';
 
-import { batchDesignVoicePack } from '../../lib/api';
-import type { BatchDesignResult, BatchDesignRow, UiConfig, VoiceSaveOutcome } from '../../lib/types';
-import { cancelOperationToken } from './shared';
+import { parsePromptPack } from '../../lib/api';
+import { finishedStage, runJob, submitJob } from '../../lib/jobs';
+import type { JobView, PromptPackRow, UiConfig, VoiceSaveOutcome } from '../../lib/types';
+import { JobNotice } from '../JobNotice';
+import { creationFailure } from './shared';
 
 interface BatchDesignPanelProps {
   config: UiConfig;
@@ -11,12 +13,45 @@ interface BatchDesignPanelProps {
 }
 
 const MISSING_REFERENCE_TEXT = 'Missing: add "text" to this row or fill Shared text.';
+const NO_REFERENCE_TEXT = 'No reference text: add "text" to this row or fill Shared text.';
 const SAVE_NOTES: Record<VoiceSaveOutcome, string | null> = {
   create: null,
   replace: 'Replaces the saved voice with this id.',
   refuse:
     'Already in the library: a real run fails this row. Tick "Overwrite matches" to replace it, or change its id.',
 };
+
+/** One row of a run's outcome: a dry run shows what the row would design, a real run what became of it. */
+interface BatchDesignRow {
+  voice_id: string;
+  name: string;
+  status: 'dry_run' | 'ok' | 'error';
+  detail: string;
+  reference_text: string | null;
+  language: string | null;
+  save: VoiceSaveOutcome | null;
+}
+
+interface BatchDesignResult {
+  dry_run: boolean;
+  rows: BatchDesignRow[];
+}
+
+function previewRow(row: PromptPackRow): BatchDesignRow {
+  return { ...row, status: 'dry_run', detail: row.instruct };
+}
+
+function outcomeRow(row: PromptPackRow, status: 'ok' | 'error', detail: string): BatchDesignRow {
+  return {
+    voice_id: row.voice_id,
+    name: status === 'ok' ? row.name : '',
+    status,
+    detail,
+    reference_text: null,
+    language: null,
+    save: null,
+  };
+}
 
 function counted(count: number, singular: string, plural: string): string {
   return `${count} ${count === 1 ? singular : plural}`;
@@ -121,9 +156,9 @@ export function BatchDesignPanel({ config, onBatchCreated, onError }: BatchDesig
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<BatchDesignResult | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const requestIdRef = useRef(0);
-  const abortRef = useRef<AbortController | null>(null);
-  const operationTokenRef = useRef<string | null>(null);
+  const [job, setJob] = useState<JobView | null>(null);
+  // The run this panel follows; aborting it cancels its design job, so closing the dialog saves nothing late.
+  const runAbortRef = useRef<AbortController | null>(null);
   const runRef = useRef<HTMLDivElement>(null);
   const packHintId = useId();
 
@@ -133,14 +168,10 @@ export function BatchDesignPanel({ config, onBatchCreated, onError }: BatchDesig
 
   useEffect(
     () => () => {
-      requestIdRef.current += 1;
-      abortRef.current?.abort();
-      if (operationTokenRef.current) {
-        cancelOperationToken(operationTokenRef.current, onError);
-        operationTokenRef.current = null;
-      }
+      runAbortRef.current?.abort();
+      runAbortRef.current = null;
     },
-    [onError],
+    [],
   );
 
   useEffect(() => {
@@ -154,6 +185,51 @@ export function BatchDesignPanel({ config, onBatchCreated, onError }: BatchDesig
     setError(null);
   };
 
+  const stopRun = () => {
+    runAbortRef.current?.abort();
+    runAbortRef.current = null;
+    setBusy(false);
+    setJob(null);
+  };
+
+  /** Design every row that has its reference text as one job; report saved rows first, then failures in pack order. */
+  const designRows = async (rows: PromptPackRow[], signal: AbortSignal, owns: () => boolean) => {
+    const designed = rows.filter((row) => row.reference_text);
+    const view =
+      designed.length === 0
+        ? null
+        : await runJob(
+            () =>
+              submitJob('design', {
+                rows: designed.map((row) => ({
+                  voice_id: row.voice_id,
+                  name: row.name,
+                  instruct: row.instruct,
+                  text: row.reference_text,
+                  language: row.language,
+                })),
+                overwrite,
+              }),
+            {
+              signal,
+              onUpdate: (next) => {
+                if (owns()) setJob(next);
+              },
+              onCancelError: onError,
+            },
+          );
+    const outcomes = rows.map((row) => {
+      if (!row.reference_text || !view) return outcomeRow(row, 'error', NO_REFERENCE_TEXT);
+      try {
+        finishedStage(view, designed.indexOf(row));
+        return outcomeRow(row, 'ok', 'Created');
+      } catch (failure) {
+        return outcomeRow(row, 'error', creationFailure(failure, 'Not designed.', 'Overwrite matches'));
+      }
+    });
+    return [...outcomes.filter((row) => row.status === 'ok'), ...outcomes.filter((row) => row.status === 'error')];
+  };
+
   const handleRun = async () => {
     if (busy) {
       return;
@@ -163,53 +239,30 @@ export function BatchDesignPanel({ config, onBatchCreated, onError }: BatchDesig
       setError('Choose a prompt pack first.');
       return;
     }
-    requestIdRef.current += 1;
-    const requestId = requestIdRef.current;
-    abortRef.current?.abort();
-    if (operationTokenRef.current) {
-      cancelOperationToken(operationTokenRef.current, onError);
-    }
-    const operationToken = globalThis.crypto.randomUUID();
-    operationTokenRef.current = operationToken;
-    const abortController = new AbortController();
-    abortRef.current = abortController;
+    runAbortRef.current?.abort();
+    const controller = new AbortController();
+    runAbortRef.current = controller;
+    const owns = () => runAbortRef.current === controller;
     setBusy(true);
     onError(null);
     try {
-      const next = await batchDesignVoicePack({
-        file,
-        language,
-        text,
-        overwrite,
-        dryRun,
-        operationToken,
-        signal: abortController.signal,
-      });
-      if (requestId !== requestIdRef.current) {
+      const rows = await parsePromptPack({ file, language, text, overwrite });
+      if (!owns()) return;
+      if (dryRun) {
+        setResult({ dry_run: true, rows: rows.map(previewRow) });
         return;
       }
-      setResult(next);
-      if (!next.dry_run) {
-        const createdRows = next.rows.filter((row) => row.status === 'ok');
-        if (createdRows.length > 0) {
-          await onBatchCreated(createdRows[createdRows.length - 1]?.voice_id ?? null);
-        }
+      const outcome = await designRows(rows, controller.signal, owns);
+      if (!owns()) return;
+      setResult({ dry_run: false, rows: outcome });
+      const createdRows = outcome.filter((row) => row.status === 'ok');
+      if (createdRows.length > 0) {
+        await onBatchCreated(createdRows[createdRows.length - 1]?.voice_id ?? null);
       }
     } catch (caught) {
-      if (abortController.signal.aborted || requestId !== requestIdRef.current) {
-        return;
-      }
-      setError(caught instanceof Error ? caught.message : 'Unable to run the prompt pack.');
+      if (owns()) setError(caught instanceof Error ? caught.message : 'Unable to run the prompt pack.');
     } finally {
-      if (requestId === requestIdRef.current) {
-        setBusy(false);
-      }
-      if (abortRef.current === abortController) {
-        abortRef.current = null;
-      }
-      if (operationTokenRef.current === operationToken) {
-        operationTokenRef.current = null;
-      }
+      if (owns()) stopRun();
     }
   };
 
@@ -300,6 +353,7 @@ export function BatchDesignPanel({ config, onBatchCreated, onError }: BatchDesig
           <button type="button" className="ghost-button" aria-disabled={busy} onClick={handleRun}>
             {runLabel(dryRun, busy)}
           </button>
+          <JobNotice job={job} label="the prompt-pack run" onCancel={stopRun} />
           <div role="status" className={summary || error ? 'batch-outcome' : 'sr-only'}>
             {summary ? <p>{summary}</p> : null}
             {error ? <p className="edge-message">{error}</p> : null}

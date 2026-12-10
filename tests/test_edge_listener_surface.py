@@ -6,12 +6,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from fakes.engine import FakeEngine
 from fastapi.testclient import TestClient
 from starlette.types import Message, Receive, Scope, Send
 from starlette.websockets import WebSocketDisconnect
+from studio_app import studio_app
 
-from voices.edge.app import create_edge_app
 from voices.edge.listener_gate import GatePolicy, ListenerGate
 
 FRAMING = {"content-security-policy": "frame-ancestors 'none'", "x-frame-options": "DENY"}
@@ -23,8 +22,8 @@ def client(tmp_path: Path) -> Iterator[TestClient]:
     (web_dist / "assets").mkdir(parents=True)
     (web_dist / "index.html").write_text("<!doctype html><title>Voices</title>", encoding="utf-8")
     (web_dist / "assets" / "app.js").write_text("console.log('studio');", encoding="utf-8")
-    app = create_edge_app(
-        engine=FakeEngine(),
+    app = studio_app(
+        tmp_path,
         library=tmp_path / "library",
         out_dir=tmp_path / "outputs",
         web_dist=web_dist,
@@ -51,8 +50,8 @@ def test_no_interactive_api_pages_are_served(client: TestClient, path: str):
         ("GET", "/api/voices", {}, 200),
         ("GET", "/api/voices/missing_voice", {}, 404),
         ("GET", "/", {"Host": "evil.example:8765"}, 400),
-        ("POST", "/api/operations/x/cancel", {"Origin": "https://evil.example"}, 403),
-        ("POST", "/api/preview", {"Content-Length": str(2 * 1024 * 1024)}, 413),
+        ("POST", "/api/jobs/x/cancel", {"Origin": "https://evil.example"}, 403),
+        ("POST", "/api/jobs/preview", {"Content-Length": str(2 * 1024 * 1024)}, 413),
     ],
 )
 def test_every_response_refuses_to_be_framed_by_another_site(

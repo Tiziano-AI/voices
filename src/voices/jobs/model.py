@@ -9,6 +9,7 @@ Job states: ``queued`` (with a reason and the time it started waiting for it) un
 ``failed`` or ``cancelled``. Once a stage is ``publishing`` it is finished even if the job is cancelled meanwhile.
 """
 
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Literal
 
@@ -176,4 +177,35 @@ def failed_from(job: Job, index: int, error: StageError, now: datetime) -> Job:
     for stage in job.stages[index:]:
         if not stage.ended:
             job = with_stage(job, stage.index, now, state="failed", attempt=None, error=error)
+    return settled(job, now)
+
+
+def new_job(
+    *,
+    job_id: str,
+    kind: str,
+    client_key: str,
+    request_sha256: str,
+    sequence: int,
+    stages: Sequence[JsonObject | StageError],
+    now: datetime,
+) -> Job:
+    """A job just submitted: each stage waits with its captured input, or has already failed to capture one."""
+    job = Job(
+        id=job_id,
+        kind=kind,
+        client_key=client_key,
+        request_sha256=request_sha256,
+        sequence=sequence,
+        submitted_at=now,
+        state="queued",
+        since=now,
+        reason=WaitReason(code="behind_job", text=BEHIND_JOB_TEXT, since=now),
+        stages=tuple(
+            Stage(index=index, state="failed", since=now, error=stage)
+            if isinstance(stage, StageError)
+            else Stage(index=index, state="pending", since=now, input=stage)
+            for index, stage in enumerate(stages)
+        ),
+    )
     return settled(job, now)

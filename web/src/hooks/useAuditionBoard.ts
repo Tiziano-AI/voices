@@ -1,13 +1,15 @@
 import { useCallback, useMemo, useRef, useState } from 'react';
 
-import { EdgeRequestError, exportPreview, previewVoice } from '../lib/api';
-import { freshnessReason, previewInput, samePreviewInput } from '../lib/previewInput';
+import { EdgeRequestError, exportPreviewTake } from '../lib/api';
+import { cancelJob, finishedStage, followJob, JobStageError, submitJob } from '../lib/jobs';
+import { freshnessReason, previewInput, previewJobRequest, samePreviewInput } from '../lib/previewInput';
 import type {
   AudioPlayResult,
   AudioSource,
   AuditionLanguageFilter,
   ClipCandidate,
   ClipPosition,
+  JobView,
   ModelIdentity,
   PreviewInput,
   VoiceSummary,
@@ -52,6 +54,7 @@ export interface AuditionBoardActions {
   moveCandidate: (id: string, position: ClipPosition) => void;
   resetLayout: () => void;
   removeCandidate: (id: string) => void;
+  cancelCandidate: (id: string) => void;
   clear: () => void;
   refresh: () => Promise<void>;
   playCandidate: (id: string) => Promise<void>;
@@ -64,6 +67,7 @@ export const AUDITION_CARD_GAP = 14;
 export const AUDITION_BOARD_PADDING = 14;
 const BOARD_COLS = 4;
 const GENERATION_BATCH_LIMIT = 8;
+const CARD_CANCELLED_MESSAGE = 'Cancelled before it was generated.';
 
 function positionForIndex(index: number): ClipPosition {
   return {
@@ -100,7 +104,8 @@ export function useAuditionBoard({
   const [candidates, setCandidates] = useState<ClipCandidate[]>([]);
   const [message, setMessage] = useState<string | null>(null);
   const [generationBusy, setGenerationBusy] = useState(false);
-  const generationAttempts = useRef(new Set<string>());
+  const runs = useRef(new Map<string, AbortController>());
+  const onBoard = useRef(new Set<string>());
   const exports = useRef(new Set<string>());
   const batchRunning = useRef(false);
 
@@ -121,34 +126,85 @@ export function useAuditionBoard({
     return { ...candidate, current: reason === null, freshnessReason: reason };
   });
 
-  const generateCandidate = async (candidate: ClipCandidate) => {
+  /** Stop following the jobs of one card (or of all, for null), cancelling them. */
+  const abandonRuns = useCallback((id: string | null) => {
+    for (const [attemptKey, controller] of runs.current) {
+      if (id === null || attemptKey.startsWith(`${id}:`)) {
+        controller.abort();
+        runs.current.delete(attemptKey);
+      }
+    }
+  }, []);
+
+  /** Queue one card's preview job; the card then follows it until it ends. */
+  const submitCandidate = async (candidate: ClipCandidate) => {
     const attemptKey = `${candidate.id}:${candidate.attempt}`;
-    if (generationAttempts.current.has(attemptKey)) return;
-    generationAttempts.current.add(attemptKey);
+    if (runs.current.has(attemptKey)) return null;
+    const controller = new AbortController();
+    runs.current.set(attemptKey, controller);
     const update = (change: Partial<ClipCandidate>) =>
       setCandidates((current) =>
         current.map((item) =>
           item.id === candidate.id && item.attempt === candidate.attempt ? { ...item, ...change } : item,
         ),
       );
-    try {
-      const clip = await previewVoice(candidate.requestedInput);
-      update({ clip, generationStatus: 'ready', generationError: null });
-    } catch (error) {
+    const fail = async (error: unknown) => {
+      runs.current.delete(attemptKey);
+      if (controller.signal.aborted) return;
       update({
+        job: null,
         generationStatus: 'failed',
         generationError: error instanceof Error ? error.message : 'Preview failed.',
       });
-      if (error instanceof EdgeRequestError && error.status === 409) {
+      if (
+        (error instanceof EdgeRequestError && error.status === 409) ||
+        (error instanceof JobStageError && error.code === 'input_conflict')
+      ) {
         try {
           await refreshInputs();
         } catch {
           setMessage('Input changed; refresh the studio before retrying.');
         }
       }
-    } finally {
-      generationAttempts.current.delete(attemptKey);
+    };
+    let view: JobView;
+    try {
+      view = await submitJob(
+        'preview',
+        previewJobRequest([candidate.requestedInput], candidate.requestedInput.language),
+      );
+    } catch (error) {
+      await fail(error);
+      return null;
     }
+    if (controller.signal.aborted) {
+      runs.current.delete(attemptKey);
+      void cancelJob(view.id).catch(() => undefined);
+      return null;
+    }
+    update({ job: view });
+    return async () => {
+      try {
+        const ended = await followJob(view, { signal: controller.signal, onUpdate: (next) => update({ job: next }) });
+        const clip = finishedStage(ended).clip;
+        runs.current.delete(attemptKey);
+        update({ job: null, clip, generationStatus: 'ready', generationError: null });
+      } catch (error) {
+        if (controller.signal.aborted) void cancelJob(view.id).catch(() => undefined);
+        await fail(error);
+      }
+    };
+  };
+
+  /** Queue every card in order, so each waits behind the one before it, then follow them all. */
+  const generateCandidates = async (next: ClipCandidate[]) => {
+    const follows: Array<() => Promise<void>> = [];
+    for (const candidate of next) {
+      if (!onBoard.current.has(candidate.id)) continue; // Removed or cleared before its turn to be queued.
+      const follow = await submitCandidate(candidate);
+      if (follow) follows.push(follow);
+    }
+    await Promise.all(follows.map((follow) => follow()));
   };
 
   const generate = async () => {
@@ -164,6 +220,7 @@ export function useAuditionBoard({
         requestedInput: input,
         attempt: 1,
         generationStatus: 'pending',
+        job: null,
         clip: null,
         generationError: null,
         position: positionForIndex(candidates.length + index),
@@ -177,8 +234,9 @@ export function useAuditionBoard({
     setGenerationBusy(true);
     setMessage(null);
     setCandidates((current) => [...current, ...next]);
+    for (const candidate of next) onBoard.current.add(candidate.id);
     try {
-      await Promise.all(next.map(generateCandidate));
+      await generateCandidates(next);
     } finally {
       batchRunning.current = false;
       setGenerationBusy(false);
@@ -187,7 +245,7 @@ export function useAuditionBoard({
 
   const retryCandidate = async (id: string) => {
     const previous = visibleCandidates.find((candidate) => candidate.id === id);
-    if (!previous?.current || previous.generationStatus !== 'failed' || generationAttempts.current.size > 0) return;
+    if (!previous?.current || previous.generationStatus !== 'failed' || runs.current.size > 0) return;
     const next: ClipCandidate = {
       ...previous,
       attempt: previous.attempt + 1,
@@ -197,10 +255,22 @@ export function useAuditionBoard({
     setGenerationBusy(true);
     setCandidates((current) => current.map((candidate) => (candidate.id === id ? next : candidate)));
     try {
-      await generateCandidate(next);
+      await generateCandidates([next]);
     } finally {
       setGenerationBusy(false);
     }
+  };
+
+  /** Stop following a card's job and cancel it; the card keeps its place, failed, so it can be retried. */
+  const cancelCandidate = (id: string) => {
+    abandonRuns(id);
+    setCandidates((current) =>
+      current.map((candidate) =>
+        candidate.id === id && candidate.generationStatus === 'pending'
+          ? { ...candidate, job: null, generationStatus: 'failed', generationError: CARD_CANCELLED_MESSAGE }
+          : candidate,
+      ),
+    );
   };
 
   const moveCandidate = useCallback((id: string, position: ClipPosition) => {
@@ -220,11 +290,19 @@ export function useAuditionBoard({
       current.map((candidate, index) => ({ ...candidate, position: positionForIndex(index) })),
     );
   }, []);
-  const removeCandidate = useCallback((id: string) => {
-    setCandidates((current) => current.filter((candidate) => candidate.id !== id || candidate.saveStatus === 'saving'));
-  }, []);
+  const removeCandidate = useCallback(
+    (id: string) => {
+      if (exports.current.has(id)) return;
+      abandonRuns(id);
+      onBoard.current.delete(id);
+      setCandidates((current) => current.filter((candidate) => candidate.id !== id));
+    },
+    [abandonRuns],
+  );
   const clear = () => {
     if (saving || exports.current.size > 0) return;
+    abandonRuns(null);
+    onBoard.current.clear();
     setCandidates([]);
     setMessage(null);
   };
@@ -236,15 +314,15 @@ export function useAuditionBoard({
   const renderCandidate = async (id: string) => {
     const candidate = candidates.find((item) => item.id === id);
     if (!candidate?.clip || exports.current.has(id)) return;
-    const token = candidate.clip.token;
+    const clip = candidate.clip;
     exports.current.add(id);
     const update = (change: Partial<ClipCandidate>) =>
       setCandidates((current) =>
-        current.map((item) => (item.id === id && item.clip?.token === token ? { ...item, ...change } : item)),
+        current.map((item) => (item.id === id && item.clip?.id === clip.id ? { ...item, ...change } : item)),
       );
     update({ saveStatus: 'saving', saveError: null });
     try {
-      const artifact = await exportPreview(token);
+      const artifact = await exportPreviewTake(clip);
       update({ saveStatus: 'saved', renderArtifact: artifact });
     } catch (error) {
       update({ saveStatus: 'failed', saveError: error instanceof Error ? error.message : 'Save failed.' });
@@ -278,6 +356,7 @@ export function useAuditionBoard({
       moveCandidate,
       resetLayout,
       removeCandidate,
+      cancelCandidate,
       clear,
       refresh: async () => {
         try {

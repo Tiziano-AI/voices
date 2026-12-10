@@ -1,4 +1,4 @@
-"""Partial comparison preserves independently useful performances through HTTP."""
+"""A compare is one preview job: each voice's take stands alone, through generation, reference and job-file failures."""
 
 import errno
 from pathlib import Path
@@ -7,19 +7,30 @@ import pytest
 from fakes.engine import FakeEngine
 from fastapi.testclient import TestClient
 from helpers import seed_voice
+from studio_app import BASE_URL, run, studio_app
 
 from voices.domain.errors import GenerationError
-from voices.edge import storage
-from voices.edge.app import create_edge_app
-from voices.edge.contracts import PreviewRequest
-from voices.edge.service import StudioContext, create_preview_clip
+from voices.jobs.store import JobStore
 from voices.store import library_store
+
+VOICES = ["alpha_voice", "beta_voice", "gamma_voice"]
+
+
+def _library(tmp_path: Path) -> Path:
+    library = tmp_path / "voices"
+    for voice_id in VOICES:
+        seed_voice(library, voice_id)
+    return library
+
+
+def _export(client: TestClient, clip: dict) -> dict:
+    response = client.post(f"/api/jobs/{clip['job_id']}/stages/{clip['stage']}/export")
+    assert response.status_code == 200, response.text
+    return response.json()
 
 
 def test_compare_keeps_successful_audio_and_export_when_another_voice_fails(tmp_path: Path):
-    library = tmp_path / "voices"
-    for voice_id in ("alpha_voice", "beta_voice", "gamma_voice"):
-        seed_voice(library, voice_id)
+    _library(tmp_path)
 
     def speak(**_arguments):
         # Calls are recorded before they run: the second voice's generation fails.
@@ -28,55 +39,36 @@ def test_compare_keeps_successful_audio_and_export_when_another_voice_fails(tmp_
         return engine.audio()
 
     engine = FakeEngine(speak=speak)
-    app = create_edge_app(library=library, out_dir=tmp_path / "outputs", engine=engine, web_dist=None)
-
-    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
-        response = client.post(
-            "/api/compare",
-            json={"voice_ids": ["alpha_voice", "beta_voice", "gamma_voice"], "text": "Keep every success."},
-        )
-        assert response.status_code == 200, response.text
-        alpha, beta, gamma = response.json()
-        assert [row["voice_id"] for row in (alpha, beta, gamma)] == ["alpha_voice", "beta_voice", "gamma_voice"]
-        assert alpha["error"] is None and gamma["error"] is None
-        assert beta == {
-            "voice_id": "beta_voice",
-            "clip": None,
-            "error": {"error_code": "GenerationError", "detail": "Synthetic generation failure."},
-        }
-        for result in (alpha, gamma):
-            clip = result["clip"]
-            audio = client.get(clip["audio_url"])
-            export = client.post(f"/api/previews/{clip['token']}/export")
-            assert audio.status_code == export.status_code == 200
-            assert client.get(export.json()["audio_url"]).content == audio.content
-            assert export.json()["record"]["voice_id"] == result["voice_id"]
+    with TestClient(studio_app(tmp_path, engine), base_url=BASE_URL) as client:
+        view = run(client, "preview", {"voice_ids": VOICES, "text": "Keep every success."})
+        alpha, beta, gamma = view["stages"]
+        assert view["state"] == "failed"
+        assert beta["clip"] is None
+        assert beta["error"] == {"code": "generation", "message": "Synthetic generation failure."}
+        for stage, voice_id in ((alpha, "alpha_voice"), (gamma, "gamma_voice")):
+            assert stage["error"] is None
+            audio = client.get(stage["clip"]["audio_url"])
+            export = _export(client, stage["clip"])
+            assert client.get(export["audio_url"]).content == audio.content
+            assert export["record"]["voice_id"] == voice_id
     assert len(engine.calls) == 3
 
 
-@pytest.mark.parametrize("failure", ["preview-write", "reference-directory", "reference-read"])
-def test_compare_keeps_successful_tokens_through_voice_io_failure(tmp_path, monkeypatch, failure):
-    library = tmp_path / "voices"
-    for voice_id in ("alpha_voice", "beta_voice", "gamma_voice"):
-        seed_voice(library, voice_id)
+@pytest.mark.parametrize("failure", ["job-file-write", "reference-directory", "reference-read"])
+def test_compare_keeps_successful_takes_through_voice_io_failure(tmp_path, monkeypatch, failure):
+    library = _library(tmp_path)
     engine = FakeEngine()
-    app = create_edge_app(library=library, out_dir=tmp_path / "outputs", engine=engine, web_dist=None)
-    failing = True
-    write_count = 0
-    write_wav = storage.write_wav
+    write_blob = JobStore.write_blob
     open_directory = library_store.os.open
     open_asset = library_store._open_voice_asset
 
-    def write_preview(path, audio, sample_rate):
-        nonlocal write_count
-        write_count += 1
-        if failing and failure == "preview-write" and write_count == 2:
-            path.write_bytes(b"incomplete WAV")
+    def write_take(store, job_id, name, data):
+        if name == "stage-1.wav":
             raise OSError(errno.ENOSPC, "No space left on device")
-        write_wav(path, audio, sample_rate)
+        return write_blob(store, job_id, name, data)
 
     def open_reference_directory(path, flags, *args, **kwargs):
-        if failing and failure == "reference-directory" and path == library / "beta_voice":
+        if path == library / "beta_voice":
             raise PermissionError(errno.EACCES, "Permission denied", str(path))
         return open_directory(path, flags, *args, **kwargs)
 
@@ -95,84 +87,50 @@ def test_compare_keeps_successful_tokens_through_voice_io_failure(tmp_path, monk
 
     def open_reference_asset(directory_fd, name, voice_id):
         handle = open_asset(directory_fd, name, voice_id)
-        if failing and failure == "reference-read" and voice_id == "beta_voice":
-            return Unreadable(handle)
-        return handle
+        return Unreadable(handle) if voice_id == "beta_voice" else handle
 
-    monkeypatch.setattr(storage, "write_wav", write_preview)
-    monkeypatch.setattr(library_store.os, "open", open_reference_directory)
-    monkeypatch.setattr(library_store, "_open_voice_asset", open_reference_asset)
-    with TestClient(app, base_url="http://127.0.0.1:8765", raise_server_exceptions=False) as client:
-        response = client.post(
-            "/api/compare",
-            json={"voice_ids": ["alpha_voice", "beta_voice", "gamma_voice"], "text": "Keep the successful audio."},
-        )
-        assert response.status_code == 200, response.text
-        alpha, beta, gamma = response.json()
-        assert beta["clip"] is None
-        expected_error = "PreviewStorageError" if failure == "preview-write" else "InvalidVoiceEntryError"
-        assert beta["error"]["error_code"] == expected_error
-        assert "beta_voice" in beta["error"]["detail"]
+    patches = {
+        "job-file-write": (JobStore, "write_blob", write_take),
+        "reference-directory": (library_store.os, "open", open_reference_directory),
+        "reference-read": (library_store, "_open_voice_asset", open_reference_asset),
+    }
+    with TestClient(studio_app(tmp_path, engine), base_url=BASE_URL) as client:
+        with monkeypatch.context() as patch:
+            patch.setattr(*patches[failure])
+            view = run(client, "preview", {"voice_ids": VOICES, "text": "Keep the successful audio."})
+        alpha, beta, gamma = view["stages"]
+        expected_code = "internal" if failure == "job-file-write" else "invalid_voice_entry"
+        assert beta["clip"] is None and beta["error"]["code"] == expected_code
         expected_cause = {
-            "preview-write": "No space left on device",
+            "job-file-write": "No space left on device",
             "reference-directory": "Permission denied",
             "reference-read": "Input/output error",
         }[failure]
-        assert expected_cause in beta["error"]["detail"]
-        assert str(library) not in beta["error"]["detail"]
-        assert "Check" in beta["error"]["detail"]
-        assert len(list(app.state.context.asset_store.root.glob("*.wav"))) == 2
-        generation_count = len(engine.calls)
-        assert generation_count == (3 if failure == "preview-write" else 2)
-        for result in (alpha, gamma):
-            assert result["error"] is None
-            clip = result["clip"]
-            audio = client.get(clip["audio_url"])
-            export = client.post(f"/api/previews/{clip['token']}/export")
-            assert audio.status_code == export.status_code == 200
-            assert client.get(export.json()["audio_url"]).content == audio.content
-        assert len(engine.calls) == generation_count
-        if failure == "preview-write":
-            write_count = 1
-        preview = client.post("/api/preview", json={"voice_id": "beta_voice", "text": "Still unavailable."})
-        assert preview.status_code == (503 if failure == "preview-write" else 409)
-        assert preview.json()["error_code"] == expected_error
-        calls_before_retry = len(engine.calls)
-        failing = False
-        retried = client.post("/api/compare", json={"voice_ids": ["beta_voice"], "text": "Keep the successful audio."})
-        assert retried.status_code == 200
-        assert retried.json()[0]["voice_id"] == "beta_voice" and retried.json()[0]["error"] is None
-        assert len(engine.calls) == calls_before_retry + 1
+        assert expected_cause in beta["error"]["message"]
+        if failure != "job-file-write":
+            assert "beta_voice" in beta["error"]["message"] and "Check" in beta["error"]["message"]
+            assert str(library) not in beta["error"]["message"]
+        assert len(engine.calls) == (3 if failure == "job-file-write" else 2)
+        for stage in (alpha, gamma):
+            audio = client.get(stage["clip"]["audio_url"])
+            assert client.get(_export(client, stage["clip"])["audio_url"]).content == audio.content
+        retried = run(client, "preview", {"voice_ids": ["beta_voice"], "text": "Keep the successful audio."})
+        assert retried["state"] == "done"
         assert client.get(alpha["clip"]["audio_url"]).status_code == 200
 
 
-@pytest.mark.parametrize("boundary", ["reference", "preview"])
-@pytest.mark.parametrize("error_type", [TypeError, KeyboardInterrupt])
-def test_voice_io_boundaries_do_not_hide_programming_errors_or_interrupts(tmp_path, monkeypatch, boundary, error_type):
+def test_a_programming_error_while_capturing_a_reference_is_not_hidden_as_a_voice_error(tmp_path, monkeypatch):
     library = tmp_path / "voices"
     seed_voice(library, "alpha_voice")
-    context = StudioContext(
-        library=library,
-        out_dir=tmp_path / "outputs",
-        asset_store=storage.StudioAssetStore(tmp_path / "studio"),
-        engine=FakeEngine(),
-    )
     open_directory = library_store.os.open
-
-    def fail_preview(*_args):
-        raise error_type("Synthetic non-I/O failure.")
 
     def open_reference_directory(path, flags, *args, **kwargs):
         if path == library / "alpha_voice":
-            raise error_type("Synthetic non-I/O failure.")
+            raise TypeError("Synthetic non-I/O failure.")
         return open_directory(path, flags, *args, **kwargs)
 
-    if boundary == "preview":
-        monkeypatch.setattr(storage, "write_wav", fail_preview)
-    else:
-        monkeypatch.setattr(library_store.os, "open", open_reference_directory)
-    try:
-        with pytest.raises(error_type, match="Synthetic non-I/O failure"):
-            create_preview_clip(context, PreviewRequest(voice_id="alpha_voice", text="Do not hide this error."))
-    finally:
-        context.asset_store.cleanup()
+    monkeypatch.setattr(library_store.os, "open", open_reference_directory)
+    with TestClient(studio_app(tmp_path), base_url=BASE_URL) as client, pytest.raises(TypeError, match="non-I/O"):
+        client.post(
+            "/api/jobs/preview", json={"client_key": "bug", "request": {"voice_ids": ["alpha_voice"], "text": "x"}}
+        )

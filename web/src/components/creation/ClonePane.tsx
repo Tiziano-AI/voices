@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 
-import { reviewClone, saveClone } from '../../lib/api';
+import { useReviewJob } from '../../hooks/useReviewJob';
+import { saveClone } from '../../lib/api';
 import type { CloneReviewDraft } from '../../lib/types';
+import { JobNotice } from '../JobNotice';
 import { type CreationPaneProps, displayNameFromVoiceId } from './shared';
 
 export function ClonePane({ config, onCreated, onError, onPlayReviewAudio }: CreationPaneProps) {
@@ -11,19 +13,17 @@ export function ClonePane({ config, onCreated, onError, onPlayReviewAudio }: Cre
   const [cloneVoiceId, setCloneVoiceId] = useState('');
   const [cloneTranscript, setCloneTranscript] = useState('');
   const [cloneOverwrite, setCloneOverwrite] = useState(false);
-  const [cloneBusy, setCloneBusy] = useState(false);
+  const reviewJob = useReviewJob();
   const [cloneReview, setCloneReview] = useState<CloneReviewDraft | null>(null);
   const [reviewName, setReviewName] = useState('');
   const [reviewVoiceId, setReviewVoiceId] = useState('');
   const [reviewTranscript, setReviewTranscript] = useState('');
   const [saveBusy, setSaveBusy] = useState(false);
-  const reviewRequestIdRef = useRef(0);
   const saveRequestIdRef = useRef(0);
   const saveAbortControllerRef = useRef<AbortController | null>(null);
 
   useEffect(
     () => () => {
-      reviewRequestIdRef.current += 1;
       saveRequestIdRef.current += 1;
       saveAbortControllerRef.current?.abort();
       saveAbortControllerRef.current = null;
@@ -36,12 +36,9 @@ export function ClonePane({ config, onCreated, onError, onPlayReviewAudio }: Cre
       onError('Choose an audio file first.');
       return;
     }
-    reviewRequestIdRef.current += 1;
-    const requestId = reviewRequestIdRef.current;
-    setCloneBusy(true);
     onError(null);
     try {
-      const review = await reviewClone({
+      const review = await reviewJob.review({
         file: cloneFile,
         language: cloneLanguage,
         reviewPolicy: 'import',
@@ -49,7 +46,7 @@ export function ClonePane({ config, onCreated, onError, onPlayReviewAudio }: Cre
         name: cloneName || null,
         voiceId: cloneVoiceId || null,
       });
-      if (requestId !== reviewRequestIdRef.current) {
+      if (!review) {
         return;
       }
       setCloneReview(review);
@@ -57,14 +54,7 @@ export function ClonePane({ config, onCreated, onError, onPlayReviewAudio }: Cre
       setReviewName(cloneName || displayNameFromVoiceId(review.suggested_voice_id));
       setReviewTranscript(review.transcript);
     } catch (error) {
-      if (requestId !== reviewRequestIdRef.current) {
-        return;
-      }
       onError(error instanceof Error ? error.message : 'Unable to review the clone source.');
-    } finally {
-      if (requestId === reviewRequestIdRef.current) {
-        setCloneBusy(false);
-      }
     }
   };
 
@@ -80,7 +70,7 @@ export function ClonePane({ config, onCreated, onError, onPlayReviewAudio }: Cre
     onError(null);
     try {
       const detail = await saveClone({
-        reviewToken: cloneReview.review_token,
+        reviewJobId: cloneReview.job_id,
         voiceId: reviewVoiceId,
         name: reviewName,
         transcript: reviewTranscript,
@@ -154,9 +144,10 @@ export function ClonePane({ config, onCreated, onError, onPlayReviewAudio }: Cre
           />
           <span>Overwrite existing voice</span>
         </label>
-        <button type="button" className="primary-button" onClick={handleCloneReview} disabled={cloneBusy}>
-          {cloneBusy ? 'Reviewing…' : 'Review transcript'}
+        <button type="button" className="primary-button" onClick={handleCloneReview} disabled={reviewJob.busy}>
+          {reviewJob.busy ? 'Reviewing…' : 'Review transcript'}
         </button>
+        <JobNotice job={reviewJob.job} label="the transcript review" onCancel={reviewJob.stop} />
       </section>
     );
   }
@@ -169,7 +160,7 @@ export function ClonePane({ config, onCreated, onError, onPlayReviewAudio }: Cre
           className="ghost-button"
           onClick={() =>
             onPlayReviewAudio({
-              id: `review:${cloneReview.review_token}`,
+              id: `review:${cloneReview.job_id}`,
               kind: 'review',
               label: reviewName || cloneReview.suggested_voice_id,
               url: cloneReview.audio_url,

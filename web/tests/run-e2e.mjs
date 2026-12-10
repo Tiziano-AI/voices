@@ -109,4 +109,5 @@ await runFixture('seeded', 'tests/studio-creation.spec.ts');
 await runFixture('seeded', 'tests/studio-batch.spec.ts');
 await runFixture('seeded', 'tests/studio-record.spec.ts');
 await runFixture('seeded', 'tests/studio-record-recovery.spec.ts');
-await runFixture('slow-design', 'tests/studio-cancel.spec.ts');
+await runFixture('slow', 'tests/studio-cancel.spec.ts');
+await runFixture('slow', 'tests/studio-jobs.spec.ts');

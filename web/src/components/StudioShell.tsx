@@ -1,4 +1,5 @@
 import type { StudioController } from '../hooks/studioControllerTypes';
+import { STUDIO_CONNECTION_LOST_MESSAGE } from '../lib/api';
 import { AuditionBoard } from './AuditionBoard';
 import { BlockingStates } from './BlockingStates';
 import { CreationStudio } from './CreationStudio';
@@ -28,6 +29,11 @@ export function StudioShell({ controller }: StudioShellProps) {
   return (
     <div className="studio-shell">
       <div className="studio-background" />
+      {state.jobConnectionLost ? (
+        <p className="connection-banner" role="alert">
+          {STUDIO_CONNECTION_LOST_MESSAGE} Queued and running work carries on once it is back.
+        </p>
+      ) : null}
       {state.uiConfig.compute_backend === 'dgx' ? (
         <div role="status">DGX compute · reference library, review and exports stay on this Mac</div>
       ) : null}
@@ -83,12 +89,14 @@ export function StudioShell({ controller }: StudioShellProps) {
               renderBusy={state.renderBusy}
               compareRenderBusy={state.compareRenderBusy}
               renderArtifact={state.renderArtifact}
+              jobs={state.deckJobs}
               edgeMessage={state.creationOpen ? null : state.edgeMessage}
               audioSession={state.audioSession}
               onPreview={() => void actions.preview()}
               onCompare={() => void actions.compare()}
               onRender={() => void actions.render()}
               onRenderCompareSet={() => void actions.renderCompareSet()}
+              onCancelJob={actions.cancelDeckJob}
               onPlayAudio={(source) => void actions.playAudio(source)}
               onStopAudio={actions.stopAudio}
               onOpenCreate={actions.openCreation}

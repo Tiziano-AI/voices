@@ -1,4 +1,4 @@
-import { cancelOperation } from '../../lib/api';
+import { JobStageError } from '../../lib/jobs';
 import type { AudioSource, UiConfig, VoiceDetail } from '../../lib/types';
 
 export interface CreationPaneProps {
@@ -15,8 +15,10 @@ export function displayNameFromVoiceId(voiceId: string): string {
     .replace(/\b\w/g, (match) => match.toUpperCase());
 }
 
-export function cancelOperationToken(operationToken: string, onError: (message: string | null) => void) {
-  void cancelOperation(operationToken).catch((error: unknown) => {
-    onError(error instanceof Error ? error.message : 'Unable to cancel the in-flight request.');
-  });
+/** A job's failure in words, with this form's own way out when the voice id is taken: its overwrite checkbox. */
+export function creationFailure(error: unknown, fallback: string, overwriteCheckbox: string): string {
+  if (error instanceof JobStageError && error.code === 'voice_already_exists') {
+    return `${error.message} Tick "${overwriteCheckbox}" to replace it.`;
+  }
+  return error instanceof Error ? error.message : fallback;
 }

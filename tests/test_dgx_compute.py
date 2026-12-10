@@ -14,11 +14,11 @@ import pytest
 from fakes.engine import FakeEngine
 from fastapi.testclient import TestClient
 from helpers import seed_voice
+from studio_app import BASE_URL, preview, studio_app
 
 from voices.adapter import dgx_compute, dgx_worker
 from voices.compute import DGX_MODELS, ComputeSelection
 from voices.domain.errors import GenerationError, InvalidInputError
-from voices.edge.app import create_edge_app
 from voices.runtime_identity import RuntimeIdentity
 from voices.workflow import synthesize_voice
 
@@ -250,18 +250,18 @@ def test_studio_dgx_preview_binds_reference_and_saves_exact_preview_once(tmp_pat
         return_value=dgx_compute.ComputeResult({}, runtime, np.ones(2400, dtype=np.float32) * 0.1, 24000)
     )
     monkeypatch.setattr(synthesize_voice, "execute", execute)
-    app = create_edge_app(
+    app = studio_app(
+        tmp_path,
+        FakeEngine.refusing("MLX fallback"),
         library=library,
         out_dir=outputs,
-        engine=FakeEngine.refusing("MLX fallback"),
-        web_dist=None,
         compute=ComputeSelection("dgx", "dgx-b"),
     )
-    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+    with TestClient(app, base_url=BASE_URL) as client:
         assert client.get("/api/ui-config").json()["compute_backend"] == "dgx"
-        clip = client.post("/api/preview", json={"voice_id": "test_voice", "text": "Una nuova frase."}).json()
+        clip = preview(client, "test_voice", text="Una nuova frase.")
         wav = client.get(clip["audio_url"]).content
-        url = f"/api/previews/{clip['token']}/export"
+        url = f"/api/jobs/{clip['job_id']}/stages/0/export"
         first, second = client.post(url), client.post(url)
         assert first.status_code == second.status_code == 200
         assert first.json() == second.json()

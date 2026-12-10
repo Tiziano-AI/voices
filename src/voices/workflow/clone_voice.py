@@ -52,11 +52,11 @@ def _review_draft_from_transcript(transcript: str, language: str, duration_secon
     )
 
 
-def _minimum_duration_seconds(review_policy: str) -> float | None:
-    """Resolve the product minimum duration for one review policy."""
-    if review_policy == "record_free":
-        return config.FREE_RECORD_MINIMUM_SECONDS
-    return None
+def _require_minimum_duration(review_policy: str, duration_seconds: float) -> None:
+    """Refuse a free recording shorter than the product minimum before any transcript review."""
+    minimum = config.FREE_RECORD_MINIMUM_SECONDS if review_policy == "record_free" else None
+    if minimum is not None and duration_seconds < minimum:
+        raise InvalidInputError(f"Recorded take must be at least {minimum:.0f}s before transcript review.")
 
 
 def _require_decoded_audio(audio: np.ndarray) -> np.ndarray:
@@ -76,8 +76,14 @@ def clone_reference_voice(
     library: Path,
     overwrite: bool,
     engine: Engine,
+    publication_id: str | None = None,
+    keep_receipt: bool = False,
 ) -> VoiceRecord:
-    """Create and persist one cloned reference voice from imported or recorded audio, for this home's Base."""
+    """Create and persist one cloned reference voice from imported or recorded audio, for this home's Base.
+
+    ``publication_id`` names the save (a new name when omitted): repeating it with the same voice returns the first
+    save (see ``voices.store.publication``); ``keep_receipt`` keeps that answer until the caller recorded the result.
+    """
     voice_id = require_voice_id(voice_id)
     language = require_supported_language(language)
     transcript = require_non_empty_text("reference text", transcript)
@@ -98,7 +104,8 @@ def clone_reference_voice(
         finalize_voice_record(voice_draft, reference_wav),
         reference_wav,
         overwrite=overwrite,
-        publication_id=publication.new_publication_id(),
+        publication_id=publication_id or publication.new_publication_id(),
+        keep_receipt=keep_receipt,
     )
 
 
@@ -143,6 +150,24 @@ def suggest_voice_id(library: Path, name: str) -> str:
     return candidate
 
 
+def review_take(
+    *,
+    audio_path: Path,
+    duration_seconds: float,
+    library: Path,
+    request: CloneReviewRequest,
+    engine: Engine,
+    compute: ComputeSelection = LOCAL_COMPUTE,
+) -> tuple[TranscriptionDraft, str]:
+    """Transcribe a decoded take, or keep the transcript supplied, and suggest a free voice id for it."""
+    if request.transcript is None:
+        draft = transcribe_clone_audio(audio_path=audio_path, language=request.language, engine=engine, compute=compute)
+    else:
+        draft = _review_draft_from_transcript(request.transcript, request.language, duration_seconds)
+    requested_name = request.requested_name or request.fallback_name
+    return draft, request.requested_voice_id or suggest_voice_id(library, requested_name)
+
+
 def prepare_clone_review(
     *,
     audio_path: Path,
@@ -154,22 +179,16 @@ def prepare_clone_review(
     """Normalize one imported or recorded clip and project the canonical review payload."""
     normalized_audio = _require_decoded_audio(convert_to_reference_audio(audio_path, config.FALLBACK_SAMPLE_RATE))
     duration_seconds = float(normalized_audio.shape[0]) / float(config.FALLBACK_SAMPLE_RATE)
-    minimum_duration_seconds = _minimum_duration_seconds(request.review_policy)
-    if minimum_duration_seconds is not None and duration_seconds < minimum_duration_seconds:
-        raise InvalidInputError(
-            f"Recorded take must be at least {minimum_duration_seconds:.0f}s before transcript review."
-        )
-    if request.transcript is None:
-        draft = transcribe_clone_audio(audio_path=audio_path, language=request.language, engine=engine, compute=compute)
-    else:
-        draft = _review_draft_from_transcript(request.transcript, request.language, duration_seconds)
-    requested_name = request.requested_name or request.fallback_name
-    suggested_voice_id = request.requested_voice_id or suggest_voice_id(library, requested_name)
-    return PreparedCloneReview(
-        draft=draft,
-        normalized_audio=normalized_audio,
-        suggested_voice_id=suggested_voice_id,
+    _require_minimum_duration(request.review_policy, duration_seconds)
+    draft, suggested_voice_id = review_take(
+        audio_path=audio_path,
+        duration_seconds=duration_seconds,
+        library=library,
+        request=request,
+        engine=engine,
+        compute=compute,
     )
+    return PreparedCloneReview(draft=draft, normalized_audio=normalized_audio, suggested_voice_id=suggested_voice_id)
 
 
 def upload_decoded_max_bytes() -> int:
@@ -177,25 +196,27 @@ def upload_decoded_max_bytes() -> int:
     return normalized_upload_max_bytes(config.FALLBACK_SAMPLE_RATE, config.MAX_UPLOAD_AUDIO_SECONDS)
 
 
-def prepare_upload_clone_review(
-    *,
-    upload: Path,
-    workdir: Path,
-    library: Path,
-    request: CloneReviewRequest,
-    engine: Engine,
-    compute: ComputeSelection = LOCAL_COMPUTE,
-) -> PreparedCloneReview:
-    """Review one untrusted upload: decode it in the bounded CPU child into ``workdir``, then read only that WAV.
+@dataclass(frozen=True, slots=True)
+class UploadedTake:
+    """An untrusted upload decoded to the 24 kHz mono 16-bit WAV that review and save read."""
 
-    The CLI's ``clone review --audio`` reads the operator's own file through :func:`prepare_clone_review` instead.
+    wav: bytes
+    duration_seconds: float
+
+
+def decode_upload_take(*, upload: Path, workdir: Path, review_policy: str) -> UploadedTake:
+    """Decode one untrusted upload in the bounded CPU child into ``workdir`` and keep only that WAV.
+
+    A free recording shorter than the product minimum is refused here, before any review is queued. The CLI's
+    ``clone review --audio`` reads the operator's own file through :func:`prepare_clone_review` instead.
     """
     normalized = workdir / "normalized.wav"
-    normalize_upload_audio(
+    duration_seconds = normalize_upload_audio(
         upload,
         normalized,
         sample_rate=config.FALLBACK_SAMPLE_RATE,
         max_seconds=config.MAX_UPLOAD_AUDIO_SECONDS,
         timeout_seconds=config.UPLOAD_DECODE_TIMEOUT_SECONDS,
     )
-    return prepare_clone_review(audio_path=normalized, library=library, request=request, engine=engine, compute=compute)
+    _require_minimum_duration(review_policy, duration_seconds)
+    return UploadedTake(normalized.read_bytes(), duration_seconds)

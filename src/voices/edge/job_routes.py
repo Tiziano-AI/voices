@@ -1,0 +1,199 @@
+"""The Studio's job routes: submit engine work, watch it, cancel it, play and publish what it produced.
+
+- ``POST /api/jobs/{kind}`` queues a ``preview``, ``render`` or ``design`` job from ``{client_key, request}``;
+  ``POST /api/jobs/review`` queues a review from an uploaded take (multipart). Both answer 202 with the job's
+  view; the same client key and request return the job already made.
+- ``GET /api/jobs/{id}`` returns a job's view; with ``wait`` (at most 25 seconds) it answers once the job ends or
+  its ``revision`` differs from the one given. ``GET /api/jobs`` lists kept jobs (``active=true``: those not
+  ended); with ``watch=<id>:<revision>,...`` and ``wait`` it answers once any watched job changed, so one request
+  watches all of a page's jobs.
+- ``POST /api/jobs/{id}/cancel`` cancels a job; ``GET .../stages/{i}/audio`` plays a stage's WAV;
+  ``POST .../stages/{i}/export`` saves a preview take to the outputs once; ``POST /api/clone/save`` saves a
+  finished review's take as a voice once.
+- ``GET /api/service`` says what serves the Studio; ``POST /api/service/release`` asks the home to give its
+  accelerator back once idle (nothing to give on the Mac).
+
+Waits poll the runner from the event loop, so watching browsers hold no worker thread, and end when the browser
+leaves.
+"""
+
+import asyncio
+import re
+from typing import Literal
+
+from fastapi import APIRouter, File, Form, Request, Response, UploadFile, status
+from starlette.concurrency import run_in_threadpool
+
+from voices import __version__, config
+from voices.domain.errors import InvalidInputError
+from voices.edge.contracts import CloneReviewForm, CloneSaveRequest, QueueView, RenderArtifact, ServiceView, VoiceDetail
+from voices.edge.job_views import JobSubmission, JobView, job_views
+from voices.edge.service import StudioContext, decode_review_upload, export_preview_take, save_reviewed_take
+from voices.home import current_home
+from voices.jobs.book import utc_clock
+from voices.jobs.model import Job
+from voices.jobs.stages import DesignJob, PreviewJob, RenderJob
+
+REVIEW_JOB_PATH = "/api/jobs/review"
+MAX_WAIT_SECONDS = 25.0
+POLL_SECONDS = 0.1
+UPLOAD_FIELD_MAX_BYTES = 64 * 1024
+_WATCHED = re.compile(r"([0-9a-f]{32}):(\d{1,9})")
+_RANGE = re.compile(r"bytes=(\d*)-(\d*)")
+
+
+def job_router(context: StudioContext, source_sha256: str) -> APIRouter:
+    """Build the job routes over one Studio's runner; ``source_sha256`` names the source this process loaded."""
+    router = APIRouter()
+    runner = context.runner
+
+    def views(selected: list[Job]) -> list[JobView]:
+        return job_views(runner.jobs(), selected, context.out_dir, utc_clock())
+
+    @router.post(
+        REVIEW_JOB_PATH,
+        status_code=status.HTTP_202_ACCEPTED,
+        form_limits={"max_files": 1, "max_fields": 6, "max_part_size": UPLOAD_FIELD_MAX_BYTES},
+    )
+    async def submit_review(
+        request: Request,
+        audio: UploadFile = File(...),
+        client_key: str = Form(...),
+        language: str = Form(config.DEFAULT_LANGUAGE),
+        review_policy: Literal["import", "record_guided", "record_free"] = Form("import"),
+        transcript: str | None = Form(None),
+        name: str | None = Form(None),
+        voice_id: str | None = Form(None),
+    ) -> JobView:
+        form = CloneReviewForm(
+            client_key=client_key,
+            language=language,
+            review_policy=review_policy,
+            transcript=transcript,
+            name=name,
+            voice_id=voice_id,
+        )
+        review, take = await run_in_threadpool(decode_review_upload, context, audio, form)
+        if await request.is_disconnected():
+            raise InvalidInputError("The browser left before its take was queued for review.")
+        job = await run_in_threadpool(runner.submit, review, client_key=form.client_key, attachment=take)
+        return views([job])[0]
+
+    @router.post("/api/jobs/{kind}", status_code=status.HTTP_202_ACCEPTED)
+    async def submit(kind: Literal["preview", "render", "design"], submission: JobSubmission) -> JobView:
+        job_request = _json_request(kind, submission.request)
+        job = await run_in_threadpool(runner.submit, job_request, client_key=submission.client_key)
+        return views([job])[0]
+
+    @router.get("/api/jobs")
+    async def jobs(
+        request: Request, active: bool = False, watch: str | None = None, wait: float = 0.0
+    ) -> list[JobView]:
+        if watch is None:
+            return views(runner.jobs(active=active))
+        watched = _parse_watch(watch)
+        deadline = asyncio.get_running_loop().time() + _wait_seconds(wait)
+        while True:
+            kept = {job.id: job for job in runner.jobs() if job.id in watched}
+            changed = len(kept) < len(watched) or any(kept[id_].revision != rev for id_, rev in watched.items())
+            if changed or not await _keep_waiting(request, deadline):
+                return views(list(kept.values()))
+
+    @router.get("/api/jobs/{job_id}")
+    async def job(request: Request, job_id: str, wait: float = 0.0, revision: int | None = None) -> JobView:
+        deadline = asyncio.get_running_loop().time() + _wait_seconds(wait)
+        while True:
+            current = runner.get(job_id)
+            moved = current.ended or (revision is not None and current.revision != revision)
+            if moved or not await _keep_waiting(request, deadline):
+                return views([current])[0]
+
+    @router.post("/api/jobs/{job_id}/cancel")
+    async def cancel(job_id: str) -> JobView:
+        return views([await run_in_threadpool(runner.cancel, job_id)])[0]
+
+    @router.get("/api/jobs/{job_id}/stages/{index}/audio")
+    async def stage_audio(job_id: str, index: int, request: Request) -> Response:
+        audio = await run_in_threadpool(runner.stage_audio, job_id, index)
+        return _wav_response(audio, request.headers.get("range"))
+
+    @router.post("/api/jobs/{job_id}/stages/{index}/export")
+    async def export(job_id: str, index: int) -> RenderArtifact:
+        return await run_in_threadpool(export_preview_take, context, job_id, index)
+
+    @router.post("/api/clone/save")
+    async def clone_save(request: CloneSaveRequest) -> VoiceDetail:
+        return await run_in_threadpool(save_reviewed_take, context, request)
+
+    def service() -> ServiceView:
+        kept = runner.jobs()
+        return ServiceView(
+            home=current_home(),
+            version=__version__,
+            source_sha256=source_sha256,
+            library=str(context.library),
+            outputs=str(context.out_dir),
+            queue=QueueView(
+                waiting=sum(job.state == "queued" for job in kept),
+                running=sum(job.state in ("running", "publishing") for job in kept),
+                ended=sum(job.ended for job in kept),
+            ),
+        )
+
+    @router.get("/api/service")
+    async def service_view() -> ServiceView:
+        return service()
+
+    @router.post("/api/service/release")
+    async def release() -> ServiceView:
+        await run_in_threadpool(runner.release_now)
+        return service()
+
+    return router
+
+
+def _json_request(kind: str, request: dict[str, object]) -> PreviewJob | RenderJob | DesignJob:
+    if kind == "preview":
+        return PreviewJob.model_validate(request)
+    if kind == "render":
+        return RenderJob.model_validate(request)
+    return DesignJob.model_validate(request)
+
+
+async def _keep_waiting(request: Request, deadline: float) -> bool:
+    """Sleep one poll unless the wait is over or the browser left; False ends the wait."""
+    if asyncio.get_running_loop().time() >= deadline or await request.is_disconnected():
+        return False
+    await asyncio.sleep(POLL_SECONDS)
+    return True
+
+
+def _wait_seconds(wait: float) -> float:
+    if not 0 <= wait <= MAX_WAIT_SECONDS:
+        raise InvalidInputError(f"wait is 0 to {MAX_WAIT_SECONDS:.0f} seconds.")
+    return wait
+
+
+def _parse_watch(watch: str) -> dict[str, int]:
+    """Read ``<job id>:<revision>`` pairs, comma separated."""
+    pairs = [_WATCHED.fullmatch(item) for item in watch.split(",")]
+    if not pairs or len(pairs) > 256 or any(pair is None for pair in pairs):
+        raise InvalidInputError("watch lists 1 to 256 '<job id>:<revision>' pairs, comma separated.")
+    return {pair.group(1): int(pair.group(2)) for pair in pairs if pair is not None}
+
+
+def _wav_response(audio: bytes, range_header: str | None) -> Response:
+    """Serve a WAV whole, or the one byte range a media element asks for."""
+    headers = {"Accept-Ranges": "bytes"}
+    match = _RANGE.fullmatch(range_header or "")
+    if match is None or match.groups() == ("", ""):
+        return Response(audio, media_type="audio/wav", headers=headers)
+    first, last, size = match.group(1), match.group(2), len(audio)
+    if first:
+        start, end = int(first), min(int(last), size - 1) if last else size - 1
+    else:
+        start, end = max(size - int(last), 0), size - 1
+    if start > end:
+        return Response(status_code=416, headers={**headers, "Content-Range": f"bytes */{size}"})
+    headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    return Response(audio[start : end + 1], status.HTTP_206_PARTIAL_CONTENT, media_type="audio/wav", headers=headers)

@@ -1,7 +1,8 @@
 import path from 'node:path';
-import { expect, type Page, type Route, test } from '@playwright/test';
+import { expect, type Page, test } from '@playwright/test';
 
-import type { ModelIdentity, PreviewInput, ReferenceIdentity, UiConfig, VoiceSummary } from '../src/lib/types';
+import type { UiConfig, VoiceSummary } from '../src/lib/types';
+import { fulfillFailedPreview, fulfillPreview, type PreviewJobRequest, previewOutcome, submittedRequest } from './jobs';
 import { installStudioBrowserMocks } from './support';
 
 const baseUrl = process.env.PLAYWRIGHT_BASE_URL;
@@ -23,33 +24,6 @@ async function observedInputs(page: Page) {
   await page.route('**/api/voices', (route) => route.fulfill({ json: observed.voices }));
   await page.route('**/api/ui-config', (route) => route.fulfill({ json: observed.config }));
   return { observed, voices, config };
-}
-
-async function fulfillPerformance(route: Route, token: string) {
-  const payload = route.request().postDataJSON() as {
-    voice_id: string;
-    text: string;
-    language: string;
-    expected_reference: ReferenceIdentity;
-    expected_model: ModelIdentity;
-  };
-  const input: PreviewInput = {
-    voice_id: payload.voice_id,
-    text: payload.text,
-    language: payload.language,
-    ...payload.expected_reference,
-    ...payload.expected_model,
-  };
-  await route.fulfill({
-    json: {
-      token,
-      voice_id: input.voice_id,
-      kind: 'generated',
-      language: input.language,
-      input,
-      audio_url: `/api/assets/${token}.wav`,
-    },
-  });
 }
 
 test.beforeEach(async ({ page }) => {
@@ -106,9 +80,9 @@ test('observed reference WAV, transcript, language and model changes each invali
 test('multiple A performances never cover B and a removed voice remains explicitly original', async ({ page }) => {
   const { observed, voices } = await observedInputs(page);
   const requested: string[] = [];
-  await page.route('**/api/preview', async (route) => {
-    requested.push(route.request().postDataJSON().voice_id);
-    await fulfillPerformance(route, `coverage-${requested.length}`);
+  await page.route('**/api/jobs/preview', async (route) => {
+    requested.push(...submittedRequest<PreviewJobRequest>(route.request()).voice_ids);
+    await fulfillPreview(route);
   });
   await page.goto(baseUrl);
   await page.getByLabel('Audition text').fill('One target per voice, not one target per card.');
@@ -135,11 +109,11 @@ test('pending and failed targets are not ready; retry owns the same occurrence',
   await observedInputs(page);
   const response = gate();
   let requests = 0;
-  await page.route('**/api/preview', async (route) => {
+  await page.route('**/api/jobs/preview', async (route) => {
     requests += 1;
     if (requests === 1) {
       await response.promise;
-      await route.fulfill({ status: 503, json: { detail: 'A recoverable generation failure.' } });
+      await fulfillFailedPreview(route, 'A recoverable generation failure.');
     } else await route.continue();
   });
   await page.goto(baseUrl);
@@ -160,7 +134,7 @@ test('pending and failed targets are not ready; retry owns the same occurrence',
 test('late generation retains original identity and a removed pending card never returns', async ({ page }) => {
   await observedInputs(page);
   const response = gate();
-  await page.route('**/api/preview', async (route) => {
+  await page.route('**/api/jobs/preview', async (route) => {
     await response.promise;
     await route.continue();
   });
@@ -174,7 +148,7 @@ test('late generation retains original identity and a removed pending card never
   await expect(page.locator('.audition-card')).toHaveAttribute('data-current', 'false');
   await expect(page.locator('.candidate-text')).toHaveText('Original pending text.');
   const secondResponse = gate();
-  await page.route('**/api/preview', async (route) => {
+  await page.route('**/api/jobs/preview', async (route) => {
     await secondResponse.promise;
     await route.continue();
   });
@@ -192,17 +166,18 @@ test('an export survives text and voice changes and keeps the original exact WAV
   const { observed, voices } = await observedInputs(page);
   const exporting = gate();
   const arrived = gate();
-  await page.route('**/api/previews/*/export', async (route) => {
+  await page.route('**/api/jobs/*/stages/*/export', async (route) => {
     arrived.release();
     await exporting.promise;
     await route.continue();
   });
   await page.goto(baseUrl);
   await page.getByLabel('Audition text').fill('Keep this original performance, not the edited text.');
-  const generated = page.waitForResponse('**/api/preview');
+  const generated = page.waitForResponse('**/api/jobs/preview');
   await page.getByRole('button', { name: 'Generate 1', exact: true }).click();
-  const clip = await (await generated).json();
+  const clip = await previewOutcome(page.request, baseUrl, await generated);
   const card = page.locator('.audition-card');
+  await expect(card).toHaveAttribute('data-generation', 'ready');
   await card.getByRole('button', { name: 'Save clip', exact: true }).click();
   await arrived.promise;
   await page.getByLabel('Audition text').fill('Different text while export is in flight.');
@@ -224,14 +199,14 @@ test('an export survives text and voice changes and keeps the original exact WAV
   await page.screenshot({ path: path.join(screenshotDir, 'story-board-original-saved.png'), fullPage: true });
 });
 
-test('an expired original board token never triggers replacement synthesis', async ({ page }) => {
+test('an original board take the Studio no longer keeps never triggers replacement synthesis', async ({ page }) => {
   await observedInputs(page);
   const generated: string[] = [];
   page.on('request', (request) => {
     const pathname = new URL(request.url()).pathname;
-    if (pathname === '/api/preview' || pathname === '/api/render') generated.push(pathname);
+    if (pathname === '/api/jobs/preview' || pathname === '/api/jobs/render') generated.push(pathname);
   });
-  await page.route('**/api/previews/*/export', (route) =>
+  await page.route('**/api/jobs/*/stages/*/export', (route) =>
     route.fulfill({ status: 404, json: { detail: 'Original preview expired.' } }),
   );
   await page.goto(baseUrl);
@@ -244,7 +219,7 @@ test('an expired original board token never triggers replacement synthesis', asy
   await expect(card).toHaveAttribute('data-save', 'failed');
   await expect(card.getByText('Original preview expired.')).toBeVisible();
   await expect(card).toHaveAttribute('data-generation', 'ready');
-  expect(generated).toEqual(['/api/preview']);
+  expect(generated).toEqual(['/api/jobs/preview']);
   await expect(card.getByRole('button', { name: 'Save original clip' })).toBeVisible();
   await page.screenshot({ path: path.join(screenshotDir, 'story-board-original-save-failed.png'), fullPage: true });
 });
@@ -252,15 +227,12 @@ test('an expired original board token never triggers replacement synthesis', asy
 test('an input conflict refreshes observation without retrying synthesis automatically', async ({ page }) => {
   const { observed, voices } = await observedInputs(page);
   let requests = 0;
-  await page.route('**/api/preview', async (route) => {
+  await page.route('**/api/jobs/preview', async (route) => {
     requests += 1;
     if (requests === 1) {
       observed.voices = [{ ...voices[0], reference_text_sha256: '5'.repeat(64) }];
-      await route.fulfill({
-        status: 409,
-        json: { error_code: 'InputConflictError', detail: 'Reference changed before synthesis.' },
-      });
-    } else await fulfillPerformance(route, 'after-conflict');
+      await fulfillFailedPreview(route, 'Reference changed before synthesis.', 'input_conflict');
+    } else await fulfillPreview(route);
   });
   await page.goto(baseUrl);
   await page.getByLabel('Audition text').fill('Conflicts are observations, not permission to substitute.');

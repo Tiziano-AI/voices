@@ -8,9 +8,11 @@ from fakes.clock import FakeClock
 from fakes.engine import FAKE_SAMPLE_RATE, FakeEngine
 from fakes.lane import FakeLane
 
+from voices.jobs.kind import StageContext
 from voices.jobs.runner import KEEP_ENDED, JobRunner
 from voices.jobs.stages import DesignJob, DesignRow, PreviewJob, RenderJob
 from voices.jobs.store import JobStore
+from voices.jobs.takes import JobLimits
 from voices.store.library_store import encode_wav
 
 RENDER = RenderJob(voice_id="test_voice", text="Hello from the queue.")
@@ -29,14 +31,12 @@ def runner(
     *,
     lane: FakeLane | None = None,
     clock: FakeClock | None = None,
-    durable: bool = False,
     keep: timedelta = KEEP_ENDED,
+    limits: JobLimits = JobLimits(),
 ) -> JobRunner:
     """A runner whose jobs, library and outputs live under ``base``: what a Studio or the service would build."""
-    store = JobStore(base / "jobs", durable=durable)
-    return JobRunner(
-        store, engine, lane, clock or FakeClock(), library=base / "library", out_dir=base / "outputs", keep=keep
-    )
+    context = StageContext(engine, base / "library", base / "outputs")
+    return JobRunner(JobStore(base / "jobs"), context, lane, clock or FakeClock(), keep=keep, limits=limits)
 
 
 def drain(jobs: JobRunner) -> int:

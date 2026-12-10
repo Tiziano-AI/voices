@@ -6,8 +6,7 @@ record holds. A new job is written under a hidden name and appears in one rename
 a hidden temporary over it; a removed job is renamed hidden before its files go. Loading clears what an interrupted
 step left hidden and reports each record it cannot read, leaving that folder as it is.
 
-The DGX Spark keeps jobs across restarts, so its store is ``durable``: each step is flushed before the next. The
-Mac keeps its jobs in a temporary folder for the life of its Studio and skips the flushes. Both change the disk only
+Both homes keep their jobs across restarts, so each step is flushed before the next, and both change the disk only
 through ``voices.store.durable``'s effects: one code path.
 """
 
@@ -51,11 +50,10 @@ class LoadedJobs:
 
 
 class JobStore:
-    """One home's job folders under ``root``; ``durable`` flushes every step (the Spark), or skips flushes (the Mac)."""
+    """One home's job folders under ``root``, every step flushed before the next."""
 
-    def __init__(self, root: Path, *, durable: bool) -> None:
+    def __init__(self, root: Path) -> None:
         self.root = root.expanduser().resolve(strict=False)
-        self.durable = durable
 
     def load(self) -> LoadedJobs:
         """Read every job, creating the root when missing; clear hidden leftovers of interrupted steps."""
@@ -136,6 +134,12 @@ class JobStore:
                 durable.unlink(job_fd, name)
                 self._flush_directory(job_fd)
 
+    def size(self, job_id: str) -> int:
+        """Count the bytes of a job's regular files."""
+        with self._job(job_id) as job_fd:
+            entries = (durable.entry(job_fd, name) for name in os.listdir(job_fd))
+            return sum(entry.st_size for entry in entries if entry is not None and durable.is_regular_file(entry))
+
     def remove(self, job_id: str) -> None:
         """Remove a job and its files: its name goes in one rename, then everything under it."""
         hidden = f".gone-{job_id}"
@@ -182,12 +186,10 @@ class JobStore:
 
     def _write(self, dir_fd: int, name: str, data: bytes) -> None:
         durable.write_file(dir_fd, name, data)
-        if self.durable:
-            durable.sync_file(dir_fd, name)
+        durable.sync_file(dir_fd, name)
 
     def _flush_directory(self, dir_fd: int) -> None:
-        if self.durable:
-            durable.sync_directory(dir_fd)
+        durable.sync_directory(dir_fd)
 
 
 @contextmanager

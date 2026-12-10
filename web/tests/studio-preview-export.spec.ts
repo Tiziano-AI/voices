@@ -1,6 +1,7 @@
 import { expect, type Page, test } from '@playwright/test';
 
-import type { VoiceSummary } from '../src/lib/types';
+import type { PreviewClip, VoiceSummary } from '../src/lib/types';
+import { fulfillPreview, jobOutcome, type PreviewJobRequest, previewOutcome, submittedRequest } from './jobs';
 import { installStudioBrowserMocks, playedAudioUrls } from './support';
 
 const baseUrl = process.env.PLAYWRIGHT_BASE_URL;
@@ -25,27 +26,32 @@ test('compare pins each observed effective language even without a shared langua
   }));
   await page.route('**/api/voices', (route) => route.fulfill({ json: observed }));
   // This boundary test observes the submitted preconditions without running synthesis.
-  await page.route('**/api/compare', (route) => route.fulfill({ json: [] }));
+  await page.route('**/api/jobs/preview', (route) => fulfillPreview(route));
   await prepareCompare(page);
-  const requested = page.waitForRequest('**/api/compare');
+  const requested = page.waitForRequest('**/api/jobs/preview');
   await page.getByRole('button', { name: /Compare 2/ }).click();
-  const payload = (await requested).postDataJSON();
+  const payload = submittedRequest<PreviewJobRequest>(await requested);
+  expect(payload.voice_ids).toEqual(['noir_narrator', 'radio_spark']);
   expect(payload.language).toBeNull();
   expect(payload.expected_languages).toEqual({ noir_narrator: 'English', radio_spark: 'Italian' });
 });
 
-test('saving a preview uses its token and downloads its exact WAV', async ({ page }) => {
+function exportPath(clip: PreviewClip): string {
+  return `/api/jobs/${clip.job_id}/stages/${clip.stage}/export`;
+}
+
+test('saving a preview exports its take and downloads its exact WAV', async ({ page }) => {
   const renders: string[] = [];
   page.on('request', (request) => {
-    if (new URL(request.url()).pathname === '/api/render') renders.push(request.url());
+    if (new URL(request.url()).pathname === '/api/jobs/render') renders.push(request.url());
   });
   await page.goto(baseUrl);
   await page.getByLabel('Line').fill('This is the performance to keep.');
-  const generated = page.waitForResponse('**/api/preview');
+  const generated = page.waitForResponse('**/api/jobs/preview');
   await page.getByRole('button', { name: 'Play preview' }).click();
-  const clip = await (await generated).json();
+  const clip = await previewOutcome(page.request, baseUrl, await generated);
   const auditioned = await (await page.request.get(`${baseUrl}${clip.audio_url}`)).body();
-  const exported = page.waitForResponse(`**/api/previews/${clip.token}/export`);
+  const exported = page.waitForResponse(`**${exportPath(clip)}`);
   await page.getByRole('button', { name: 'Save preview' }).click();
   expect((await exported).status()).toBe(200);
   const download = page.getByRole('link', { name: 'Download WAV' });
@@ -60,15 +66,15 @@ test('a direct render completed after edits remains an explicitly original artif
   const gate = new Promise<void>((resolve) => {
     release = resolve;
   });
-  await page.route('**/api/render', async (route) => {
+  await page.route('**/api/jobs/render', async (route) => {
     await gate;
     await route.continue();
   });
   await page.goto(baseUrl);
   await page.getByLabel('Line').fill('The original directly rendered line.');
-  const requested = page.waitForRequest('**/api/render');
+  const requested = page.waitForRequest('**/api/jobs/render');
   await page.getByRole('button', { name: 'Render export' }).click();
-  const originalVoice = (await requested).postDataJSON().voice_id;
+  const originalVoice = submittedRequest<{ voice_id: string }>(await requested).voice_id;
   await page.getByLabel('Line').fill('Edited before the original export completed.');
   const nextVoice = originalVoice === 'matteo' ? 'radio_spark' : 'matteo';
   await page.getByRole('button', { name: `Select Test Voice (${nextVoice})`, exact: true }).click();
@@ -86,7 +92,7 @@ test('a preview export completed after edits retains its original performance an
   const gate = new Promise<void>((resolve) => {
     release = resolve;
   });
-  await page.route('**/api/previews/*/export', async (route) => {
+  await page.route('**/api/jobs/*/stages/*/export', async (route) => {
     await gate;
     await route.continue();
   });
@@ -94,7 +100,7 @@ test('a preview export completed after edits retains its original performance an
   await page.getByLabel('Line').fill('The original preview line.');
   await page.getByRole('button', { name: 'Play preview' }).click();
   await expect(page.getByRole('button', { name: 'Save preview' })).toBeEnabled();
-  const requested = page.waitForRequest('**/api/previews/*/export');
+  const requested = page.waitForRequest('**/api/jobs/*/stages/*/export');
   await page.getByRole('button', { name: 'Save preview' }).click();
   await requested;
   await page.getByLabel('Line').fill('Edited during the preview export.');
@@ -106,13 +112,13 @@ test('a preview export completed after edits retains its original performance an
   await expect(page.getByRole('button', { name: 'Save original clip', exact: true })).toBeEnabled();
 });
 
-test('saving a board winner promotes that occurrence, never /api/render', async ({ page }) => {
-  const exportedTokens: string[] = [];
+test('saving a board winner promotes that occurrence, never a render', async ({ page }) => {
+  const exported: string[] = [];
   const renders: string[] = [];
   page.on('request', (request) => {
     const path = new URL(request.url()).pathname;
-    if (path === '/api/render') renders.push(path);
-    if (path.endsWith('/export')) exportedTokens.push(path);
+    if (path === '/api/jobs/render') renders.push(path);
+    if (path.endsWith('/export')) exported.push(path);
   });
   await page.goto(baseUrl);
   await page.getByLabel('Audition text').fill('Keep this board winner.');
@@ -124,54 +130,54 @@ test('saving a board winner promotes that occurrence, never /api/render', async 
   await winner.getByRole('button', { name: 'Save clip' }).click();
   const wav = winner.getByRole('link', { name: 'WAV', exact: true });
   await expect(wav).toBeVisible();
-  expect(exportedTokens).toHaveLength(1);
-  const token = exportedTokens[0].split('/')[3];
-  expect(played.some((url) => url.includes(`/api/assets/${token}.wav`))).toBe(true);
+  expect(exported).toHaveLength(1);
+  const take = exported[0].replace(/\/export$/, '/audio');
+  expect(played.some((url) => url.endsWith(take))).toBe(true);
   expect(await (await page.request.get(`${baseUrl}${await wav.getAttribute('href')}`)).body()).toEqual(
-    await (await page.request.get(`${baseUrl}/api/assets/${token}.wav`)).body(),
+    await (await page.request.get(`${baseUrl}${take}`)).body(),
   );
   expect(renders).toEqual([]);
 });
 
-test('expired preview reports the failure without silently synthesizing again', async ({ page }) => {
+test('a take the Studio no longer keeps reports the failure without synthesizing again', async ({ page }) => {
   const renders: string[] = [];
   page.on('request', (request) => {
-    if (new URL(request.url()).pathname === '/api/render') renders.push(request.url());
+    if (new URL(request.url()).pathname === '/api/jobs/render') renders.push(request.url());
   });
-  await page.route('**/api/previews/*/export', async (route) => {
+  await page.route('**/api/jobs/*/stages/*/export', async (route) => {
     await route.fulfill({
       status: 404,
       contentType: 'application/json',
-      body: JSON.stringify({
-        error_code: 'VoiceNotFoundError',
-        detail: 'Preview expired or not found. Generate a new preview.',
-      }),
+      body: JSON.stringify({ error_code: 'JobNotFoundError', detail: 'This preview is no longer kept.' }),
     });
   });
   await page.goto(baseUrl);
   await page.getByLabel('Line').fill('Do not substitute a new performance.');
   await page.getByRole('button', { name: 'Play preview' }).click();
   await page.getByRole('button', { name: 'Save preview' }).click();
-  await expect(page.getByText('Preview expired or not found. Generate a new preview.')).toBeVisible();
+  await expect(page.getByText('This preview is no longer kept.')).toBeVisible();
   await expect(page.getByRole('link', { name: 'Download WAV' })).toHaveCount(0);
   expect(renders).toEqual([]);
 });
 
 test('compare saves keep successful downloads through partial failure and retry', async ({ page }) => {
   await prepareCompare(page);
-  const compared = page.waitForResponse('**/api/compare');
+  const compared = page.waitForResponse('**/api/jobs/preview');
   await page.getByRole('button', { name: /Compare 2/ }).click();
-  const clips = (await (await compared).json()).map((result: { clip: { token: string } }) => result.clip);
+  const clips = (await jobOutcome(page.request, baseUrl, await compared)).stages.map((item) => item.clip);
+  if (!clips[0] || !clips[1]) throw new Error('Both compared takes must exist.');
+  const [first, second] = [clips[0], clips[1]];
+  await expect(page.locator('.compare-lane').getByRole('button', { name: 'Play' })).toHaveCount(2);
   let failFirst = true;
   const exportPaths: string[] = [];
   const renders: string[] = [];
   page.on('request', (request) => {
-    if (new URL(request.url()).pathname === '/api/render') renders.push(request.url());
+    if (new URL(request.url()).pathname === '/api/jobs/render') renders.push(request.url());
   });
-  await page.route('**/api/previews/*/export', async (route) => {
+  await page.route('**/api/jobs/*/stages/*/export', async (route) => {
     const path = new URL(route.request().url()).pathname;
     exportPaths.push(path);
-    if (failFirst && path.includes(clips[0].token)) {
+    if (failFirst && path === exportPath(first)) {
       await route.fulfill({
         status: 503,
         contentType: 'application/json',
@@ -193,11 +199,6 @@ test('compare saves keep successful downloads through partial failure and retry'
   expect(await downloads.evaluateAll((links) => links.map((link) => link.getAttribute('href')))).toContain(
     retainedHref,
   );
-  expect(exportPaths).toEqual([
-    `/api/previews/${clips[0].token}/export`,
-    `/api/previews/${clips[1].token}/export`,
-    `/api/previews/${clips[0].token}/export`,
-    `/api/previews/${clips[1].token}/export`,
-  ]);
+  expect(exportPaths).toEqual([exportPath(first), exportPath(second), exportPath(first), exportPath(second)]);
   expect(renders).toEqual([]);
 });

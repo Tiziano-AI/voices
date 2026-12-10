@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 
-import { designVoice } from '../../lib/api';
+import { fetchVoiceDetail } from '../../lib/api';
+import { finishedStage, runJob, submitJob } from '../../lib/jobs';
+import type { JobView } from '../../lib/types';
+import { JobNotice } from '../JobNotice';
 import { BatchDesignPanel } from './BatchDesignPanel';
-import { type CreationPaneProps, cancelOperationToken } from './shared';
+import { type CreationPaneProps, creationFailure } from './shared';
 
 interface DesignPaneProps extends CreationPaneProps {
   onBatchCreated: (preferredVoiceId: string | null) => Promise<void>;
@@ -16,9 +19,9 @@ export function DesignPane({ config, onBatchCreated, onCreated, onError }: Desig
   const [designLanguage, setDesignLanguage] = useState(config.default_language);
   const [designOverwrite, setDesignOverwrite] = useState(false);
   const [designBusy, setDesignBusy] = useState(false);
-  const designRequestIdRef = useRef(0);
-  const designAbortRef = useRef<AbortController | null>(null);
-  const designOperationTokenRef = useRef<string | null>(null);
+  const [designJob, setDesignJob] = useState<JobView | null>(null);
+  // The design job this form follows; aborting it cancels the job, so closing the form saves nothing late.
+  const designRunRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     setDesignLanguage(config.default_language);
@@ -26,62 +29,49 @@ export function DesignPane({ config, onBatchCreated, onCreated, onError }: Desig
 
   useEffect(
     () => () => {
-      designRequestIdRef.current += 1;
-      designAbortRef.current?.abort();
-      if (designOperationTokenRef.current) {
-        cancelOperationToken(designOperationTokenRef.current, onError);
-        designOperationTokenRef.current = null;
-      }
+      designRunRef.current?.abort();
+      designRunRef.current = null;
     },
-    [onError],
+    [],
   );
 
+  const stopDesign = () => {
+    designRunRef.current?.abort();
+    designRunRef.current = null;
+    setDesignBusy(false);
+    setDesignJob(null);
+  };
+
   const handleDesignSubmit = async () => {
-    designRequestIdRef.current += 1;
-    const requestId = designRequestIdRef.current;
-    designAbortRef.current?.abort();
-    if (designOperationTokenRef.current) {
-      cancelOperationToken(designOperationTokenRef.current, onError);
-    }
-    const operationToken = globalThis.crypto.randomUUID();
-    designOperationTokenRef.current = operationToken;
-    const abortController = new AbortController();
-    designAbortRef.current = abortController;
+    designRunRef.current?.abort();
+    const controller = new AbortController();
+    designRunRef.current = controller;
+    const owns = () => designRunRef.current === controller;
     setDesignBusy(true);
     onError(null);
+    const row = {
+      voice_id: designVoiceId.trim() || null,
+      name: designName.trim() || null,
+      instruct: designInstruct,
+      text: designText,
+      language: designLanguage,
+    };
     try {
-      const detail = await designVoice({
-        name: designName,
-        voiceId: designVoiceId || null,
-        instruct: designInstruct,
-        text: designText,
-        language: designLanguage,
-        overwrite: designOverwrite,
-        operationToken,
-        signal: abortController.signal,
+      const view = await runJob(() => submitJob('design', { rows: [row], overwrite: designOverwrite }), {
+        signal: controller.signal,
+        onUpdate: (next) => {
+          if (owns()) setDesignJob(next);
+        },
+        onCancelError: onError,
       });
-      if (requestId !== designRequestIdRef.current) {
-        return;
-      }
-      onCreated(detail);
+      const voiceId = finishedStage(view).voice_id;
+      if (!voiceId) throw new Error('The voice was designed, but the Studio did not say its id.');
+      const detail = await fetchVoiceDetail(voiceId);
+      if (owns()) onCreated(detail);
     } catch (error) {
-      if (abortController.signal.aborted) {
-        return;
-      }
-      if (requestId !== designRequestIdRef.current) {
-        return;
-      }
-      onError(error instanceof Error ? error.message : 'Unable to design the voice.');
+      if (owns()) onError(creationFailure(error, 'Unable to design the voice.', 'Overwrite existing voice'));
     } finally {
-      if (requestId === designRequestIdRef.current) {
-        setDesignBusy(false);
-      }
-      if (designAbortRef.current === abortController) {
-        designAbortRef.current = null;
-      }
-      if (designOperationTokenRef.current === operationToken) {
-        designOperationTokenRef.current = null;
-      }
+      if (owns()) stopDesign();
     }
   };
 
@@ -146,6 +136,7 @@ export function DesignPane({ config, onBatchCreated, onCreated, onError }: Desig
           {designBusy ? 'Creating…' : 'Create voice'}
         </button>
       </div>
+      <JobNotice job={designJob} label="the voice design" onCancel={stopDesign} />
 
       <BatchDesignPanel config={config} onBatchCreated={onBatchCreated} onError={onError} />
     </section>

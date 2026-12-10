@@ -4,8 +4,7 @@ import pytest
 from fakes.engine import FakeEngine, repinned
 from fastapi.testclient import TestClient
 from helpers import MOCK_AUDIO, make_design_draft, save_voice, seed_voice
-
-from voices.edge.app import create_edge_app
+from studio_app import BASE_URL, run, studio_app
 
 
 @pytest.fixture
@@ -13,8 +12,7 @@ def studio(tmp_path):
     library = tmp_path / "library"
     seed_voice(library)
     engine = FakeEngine()
-    app = create_edge_app(library=library, out_dir=tmp_path / "outputs", engine=engine, web_dist=None)
-    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+    with TestClient(studio_app(tmp_path, engine, library=library), base_url=BASE_URL) as client:
         yield client, library, engine
 
 
@@ -30,12 +28,22 @@ def selected_input(client):
     }
 
 
+def as_preview(request):
+    """The same selection as a preview job's request: one voice, its reference expected by id."""
+    voice_id = request["voice_id"]
+    return {
+        "voice_ids": [voice_id],
+        "text": request["text"],
+        "language": request["language"],
+        "expected_references": {voice_id: request["expected_reference"]},
+        "expected_model": request["expected_model"],
+    }
+
+
 def test_preview_returns_effective_input_and_export_keeps_it(studio):
     client, _library, engine = studio
     request = selected_input(client)
-    response = client.post("/api/preview", json=request)
-    assert response.status_code == 200, response.text
-    clip = response.json()
+    clip = run(client, "preview", as_preview(request))["stages"][0]["clip"]
     assert clip["input"] == {
         "voice_id": request["voice_id"],
         "text": request["text"].strip(),
@@ -45,12 +53,12 @@ def test_preview_returns_effective_input_and_export_keeps_it(studio):
     }
     [speak] = engine.arguments("speak")
     assert (speak["text"], speak["revision"]) == (clip["input"]["text"], clip["input"]["base_model_revision"])
-    artifact = client.post(f"/api/previews/{clip['token']}/export").json()["record"]
+    artifact = client.post(f"/api/jobs/{clip['job_id']}/stages/0/export").json()["record"]
     for key, value in clip["input"].items():
         assert artifact[key] == value
 
 
-@pytest.mark.parametrize("route", ["preview", "render", "compare"])
+@pytest.mark.parametrize("route", ["preview", "render"])
 @pytest.mark.parametrize("changed", ["audio", "transcript", "model"])
 def test_changed_selection_fails_before_inference(studio, route, changed):
     client, library, engine = studio
@@ -65,14 +73,11 @@ def test_changed_selection_fails_before_inference(studio, route, changed):
             24000,
             overwrite=True,
         )
-    if route == "compare":
-        request["voice_ids"] = [request.pop("voice_id")]
-        request["expected_references"] = {"test_voice": request.pop("expected_reference")}
-    response = client.post(f"/api/{route}", json=request)
-    assert response.status_code == (200 if route == "compare" else 409), response.text
-    error = response.json()[0]["error"] if route == "compare" else response.json()
-    assert error["error_code"] == "InputConflictError"
-    assert "Refresh" in error["detail"]
+    view = run(client, route, as_preview(request) if route == "preview" else request)
+    assert view["state"] == "failed"
+    error = view["stages"][0]["error"]
+    assert error["code"] == "input_conflict"
+    assert "Refresh" in error["message"]
     assert engine.calls == []
 
 
@@ -80,8 +85,7 @@ def test_display_name_change_does_not_invalidate_selection(studio):
     client, library, engine = studio
     request = selected_input(client)
     save_voice(library, make_design_draft(name="Renamed narrator"), MOCK_AUDIO, 24000, overwrite=True)
-    response = client.post("/api/preview", json=request)
-    assert response.status_code == 200, response.text
+    assert run(client, "preview", as_preview(request))["state"] == "done"
     assert len(engine.calls) == 1
 
 
@@ -89,9 +93,10 @@ def test_compare_resolves_saved_languages_and_carries_each_reference(studio):
     client, library, engine = studio
     save_voice(library, make_design_draft("second", language="Italian"), MOCK_AUDIO, 24000)
     voices = client.get("/api/voices").json()
-    response = client.post(
-        "/api/compare",
-        json={
+    view = run(
+        client,
+        "preview",
+        {
             "voice_ids": [voice["id"] for voice in voices],
             "text": "Say this.",
             "expected_references": {
@@ -102,8 +107,7 @@ def test_compare_resolves_saved_languages_and_carries_each_reference(studio):
             "expected_languages": {voice["id"]: voice["language"] for voice in voices},
         },
     )
-    assert response.status_code == 200, response.text
-    assert [result["clip"]["input"]["language"] for result in response.json()] == ["English", "Italian"]
+    assert [stage["clip"]["input"]["language"] for stage in view["stages"]] == ["English", "Italian"]
     assert [speak["language"] for speak in engine.arguments("speak")] == ["English", "Italian"]
 
 
@@ -111,9 +115,10 @@ def test_compare_rejects_changed_saved_language_before_runtime_admission(studio)
     client, library, engine = studio
     selected = selected_input(client)
     save_voice(library, make_design_draft(language="Italian"), MOCK_AUDIO, 24000, overwrite=True)
-    response = client.post(
-        "/api/compare",
-        json={
+    view = run(
+        client,
+        "preview",
+        {
             "voice_ids": [selected["voice_id"]],
             "text": selected["text"],
             "expected_references": {selected["voice_id"]: selected["expected_reference"]},
@@ -121,20 +126,19 @@ def test_compare_rejects_changed_saved_language_before_runtime_admission(studio)
             "expected_languages": {selected["voice_id"]: selected["language"]},
         },
     )
-    assert response.status_code == 200, response.text
-    result = response.json()[0]
-    assert result["clip"] is None
-    assert result["error"]["error_code"] == "InputConflictError"
-    assert "language changed" in result["error"]["detail"]
+    stage = view["stages"][0]
+    assert stage["clip"] is None
+    assert stage["error"]["code"] == "input_conflict"
+    assert "language changed" in stage["error"]["message"]
     assert engine.calls == []
 
 
 def test_compare_rejects_invalid_expected_language_without_inference(studio):
     client, _library, engine = studio
-    response = client.post(
-        "/api/compare",
-        json={"voice_ids": ["test_voice"], "text": "Say this.", "expected_languages": {"test_voice": "not-a-language"}},
+    view = run(
+        client,
+        "preview",
+        {"voice_ids": ["test_voice"], "text": "Say this.", "expected_languages": {"test_voice": "not-a-language"}},
     )
-    assert response.status_code == 400
-    assert response.json()["error_code"] == "InvalidInputError"
+    assert view["stages"][0]["error"]["code"] == "invalid_input"
     assert engine.calls == []

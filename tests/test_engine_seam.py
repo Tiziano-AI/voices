@@ -272,7 +272,9 @@ def test_the_studio_offers_the_base_checkpoint_of_its_engine(tmp_path):
     from voices.edge.app import create_edge_app
 
     engine = FakeEngine(repinned("base", model_id="seam/base", revision="9" * 40))
-    studio = create_edge_app(library=tmp_path / "voices", out_dir=tmp_path / "outputs", engine=engine)
+    studio = create_edge_app(
+        library=tmp_path / "voices", out_dir=tmp_path / "outputs", engine=engine, job_root=tmp_path / "jobs"
+    )
     with TestClient(studio, base_url="http://127.0.0.1:8765") as client:
         config = client.get("/api/ui-config").json()
     assert (config["base_model_id"], config["base_model_revision"]) == ("seam/base", "9" * 40)

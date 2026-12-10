@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 
 import { STUDIO_CONNECTION_LOST_MESSAGE } from '../src/lib/api';
+import { fulfillFailedPreview, type PreviewJobRequest, submittedRequest } from './jobs';
 import { installStudioBrowserMocks } from './support';
 
 const baseUrl = process.env.PLAYWRIGHT_BASE_URL;
@@ -19,20 +20,12 @@ test('audition board generates a large library in bounded batches and keeps movi
   const requestedVoiceIds: string[] = [];
   const failedVoiceId = 'batch_voice_00';
 
-  await page.route('**/api/preview', async (route) => {
-    const payload = route.request().postDataJSON() as { voice_id?: string; text?: string; language?: string | null };
-    const voiceId = payload.voice_id ?? 'missing_voice';
-    requestedVoiceIds.push(voiceId);
+  await page.route('**/api/jobs/preview', async (route) => {
+    const voiceIds = submittedRequest<PreviewJobRequest>(route.request()).voice_ids;
+    requestedVoiceIds.push(...voiceIds);
 
-    if (voiceId === failedVoiceId) {
-      await route.fulfill({
-        status: 503,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          error_code: 'GenerationError',
-          detail: 'Synthetic first voice failure.',
-        }),
-      });
+    if (voiceIds.includes(failedVoiceId)) {
+      await fulfillFailedPreview(route, 'Synthetic first voice failure.');
       return;
     }
 
@@ -65,7 +58,7 @@ test('audition board retries connection-loss cards without overlapping the grid'
   let serverAvailable = false;
   let previewRequestCount = 0;
 
-  await page.route('**/api/preview', async (route) => {
+  await page.route('**/api/jobs/preview', async (route) => {
     previewRequestCount += 1;
     if (!serverAvailable) {
       await route.abort('failed');

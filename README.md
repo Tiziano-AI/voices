@@ -78,8 +78,8 @@ Doctor checks readiness without loading a model. In the studio:
 2. Save the voice, enter a line you actually want to use, and preview it.
 3. Listen, then choose **Save preview** to keep that exact WAV and its JSON sidecar.
 
-Stop the studio with Ctrl-C in its terminal. Unsaved previews are temporary;
-saved voices live under `~/.voices` and exports under `./outputs` by default.
+Stop the studio with Ctrl-C; it keeps queued work and unsaved takes for a day.
+Voices live under `~/.voices` and exports under `./outputs` by default.
 
 For the same path in the terminal, preview with `--dry-run`, then create the
 voice and render a line. Generation may download models:
@@ -315,7 +315,7 @@ to compare the same line across voices and retain individual performances.
 - **Design**, **Clone file** and **Record live** share the CLI's voice library.
 - **Save preview**, **Save clip** and **Save compared clips** keep the WAVs you
   heard and their original provenance. Retrying a save reuses its output pair;
-  an expired preview fails rather than being synthesized again.
+  a take no longer kept fails rather than being synthesized again.
 - Editing inputs keeps earlier clips and links. **Save original clip** explicitly
   retains a performance that no longer matches the current inputs.
 - If a comparison fails for one voice, the other clips remain playable and
@@ -324,7 +324,8 @@ to compare the same line across voices and retain individual performances.
 - Removing the last saved voice keeps session clips, board cards and downloads
   accessible; select or create a voice before generating new audio.
 - **Render export** without a preview generates a new performance.
-- Unsaved previews, compare clips and board positions last only for the session.
+- Queued work says why it waits and how long; **Cancel** stops it.
+- Board positions last only for the page.
 
 If transcript review fails after recording, **Retry review** uses the same take
 and **Download take** keeps its bytes. Resetting or closing the panel discards
@@ -347,7 +348,7 @@ fail integrity checks.
 Renders write `outputs/<voice_id>/<timestamp>__<slug>.{wav,json}` by default.
 Collisions append `-2`, `-3`, and so on to both files. The sidecar names its
 matching WAV basename; writes and downloads reject symlinked or non-directory
-output owners. Previews and comparisons remain temporary, not saved renders.
+output owners. Unsaved studio takes are not renders.
 
 ## Language handling
 

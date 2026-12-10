@@ -1,4 +1,4 @@
-import { startTransition, useCallback, useEffect, useRef, useState } from 'react';
+import { startTransition, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 
 import { deleteVoice, fetchUiConfig, fetchVoiceDetail, fetchVoices } from '../lib/api';
 import {
@@ -8,6 +8,7 @@ import {
   resolveInitialTheme,
   THEME_STORAGE_KEY,
 } from '../lib/appState';
+import { jobConnectionLost, subscribeJobConnection } from '../lib/jobs';
 import type { StudioThemeId } from '../lib/themes';
 import type { CreationMode, UiConfig, VoiceDetail, VoiceSummary } from '../lib/types';
 import type { StudioController } from './studioControllerTypes';
@@ -34,6 +35,7 @@ export function useStudioController(): StudioController {
   const [appLoading, setAppLoading] = useState(true);
   const [overrideLanguage, setOverrideLanguage] = useState<string | null>(null);
   const detailRequestIdRef = useRef(0);
+  const connectionLost = useSyncExternalStore(subscribeJobConnection, jobConnectionLost);
   const selectedVoice = voices.find((voice) => voice.id === selectedVoiceId);
   const activeVoiceDetail = selectedVoiceDetail?.summary.id === selectedVoiceId ? selectedVoiceDetail : null;
 
@@ -187,6 +189,8 @@ export function useStudioController(): StudioController {
       compareClips: performance.compareClips,
       compareArtifacts: performance.compareArtifacts,
       renderArtifact: performance.renderArtifact,
+      deckJobs: performance.jobs,
+      jobConnectionLost: connectionLost,
       previewBusy: performance.previewBusy,
       compareBusy: performance.compareBusy,
       renderBusy: performance.renderBusy,
@@ -226,6 +230,7 @@ export function useStudioController(): StudioController {
       compare: performance.generateCompare,
       render: performance.savePreview,
       renderCompareSet: performance.saveCompare,
+      cancelDeckJob: performance.cancelJob,
       toggleCompare: performance.toggleCompare,
       deleteVoice: handleDeleteVoice,
       voiceCreated: handleVoiceCreated,

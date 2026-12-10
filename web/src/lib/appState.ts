@@ -4,6 +4,7 @@ import { DEFAULT_THEME_ID, isStudioThemeId } from './themes';
 import type { UiConfig } from './types';
 
 export const FALLBACK_CONFIG: UiConfig = {
+  home: 'mac',
   base_model_id: '',
   base_model_revision: '',
   supported_languages: ['English'],

@@ -24,7 +24,7 @@ from voices.edge.contracts import CloneReviewDraft, RenderArtifact, ServiceView,
 from voices.edge.job_views import JobView
 from voices.jobs.stages import DesignJob, DesignRow, RenderJob
 from voices.spark.client import LostConnection, ServiceClient
-from voices.spark.follow import Body, Follower, Say, finished_stage, stage_failure
+from voices.spark.follow import Body, Follower, Say, finished_stage, new_client_key, stage_failure
 from voices.store.output_store import OutputArtifact
 
 SUMMARIES: Final = TypeAdapter(list[VoiceSummary])
@@ -56,10 +56,13 @@ class Remote:
         path = f"/api/voices/{quote(require_voice_id(voice_id), safe='')}"
         return _parsed(VoiceDetail, self.client.request("GET", path).content).record
 
-    def delete(self, voice_id: str) -> None:
-        """Delete one saved voice; a lost answer leaves it unknown whether it went."""
+    def delete(self, record: VoiceRecord) -> None:
+        """Delete the saved voice ``record`` was read from, never one saved again under its id since; a lost answer
+        leaves it unknown whether it went."""
+        voice_id = require_voice_id(record.id)
+        params = {"generation": record.generation, "client_key": new_client_key()}
         try:
-            self.client.request("DELETE", f"/api/voices/{quote(require_voice_id(voice_id), safe='')}")
+            self.client.request("DELETE", f"/api/voices/{quote(voice_id, safe='')}", params=params)
         except LostConnection as error:
             raise LostConnection(f"{error} It may have deleted '{voice_id}': `voices show {voice_id}` says.") from None
 

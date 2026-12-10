@@ -33,7 +33,15 @@ generation; historical missing provenance remains unknown/null, without edits.
 ## HTTP input contract
 
 UI config includes `base_model_id/base_model_revision`. Voice summaries include
-`reference_sha256/reference_text_sha256`. A preview stage's `clip` carries an
+`reference_sha256/reference_text_sha256` and `generation`, the SHA-256 of the
+whole saved record (its creation time included), worked out on reading and
+never stored. `DELETE /api/voices/{id}?generation=&client_key=` deletes only
+the voice its caller read as that generation, once per key: a voice saved again
+under the id since is refused with 409 `publication_conflict` and left as it
+is, and a repeat of the key (its answer lost) is answered 204 from the first
+delete's receipt in the library's journal, kept 24 hours, never removing a
+later voice. The page keeps a delete's key until the Studio answers it;
+`voices delete` names the generation it read too. A preview stage's `clip` carries an
 `input` object derived from the generation draft, with:
 
 - `voice_id`, `text`, `language`
@@ -110,9 +118,17 @@ or export nor read one back. `voices.edge.local_admission` holds the rules.
   `same-origin` or `none` before lookup, `HEAD` and `Range` included.
   `same-site` is refused too, because another port on 127.0.0.1 or a sibling
   subdomain is same-site. No fetch metadata means a local client, admitted by
-  authority alone. `/api` responses carry `Cross-Origin-Resource-Policy:
-  same-origin` and `Cache-Control: private, no-store`; the page shell outside
-  `/api` serves cross-site navigations without them.
+  authority alone. Every route that returns library, job, transcript or
+  output data is under `/api`, whose responses all carry
+  `Cross-Origin-Resource-Policy: same-origin` and `Cache-Control: private,
+  no-store`, as do refusals on any path; the page shell outside `/api` serves
+  cross-site navigations without them.
+- **Downloads.** An outputs file is opened once, its folder and the file each
+  without following a symlink and the file without waiting on a pipe, checked
+  to be a regular file and sent from that descriptor, whole or one byte
+  `Range`, so a name changed after the check changes nothing sent. A `Range`
+  the Studio does not read (several ranges, numbers past 18 digits) gets the
+  whole file, as a kept take's audio does.
 - **Every response** (shell, errors, unhandled 500s) carries
   `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options:
   DENY`. WebSocket handshakes get 403 and other non-HTTP connections raise.
@@ -120,5 +136,6 @@ or export nor read one back. `voices.edge.local_admission` holds the rules.
 - **Bodies.** A declared `Content-Length` past the route's cap is refused
   before any byte is read, and received bytes are counted, past the cap or
   the declared length (1 MiB outside uploads; uploads per
-  [capture](audio-inference.md#browser-uploads)). Oversize is 413
-  `RequestTooLarge` in the browser envelope.
+  [capture](audio-inference.md#browser-uploads)). A declared length past 18
+  digits, leading zeros aside, is past every cap and never converted. Oversize
+  is 413 `RequestTooLarge` in the browser envelope.

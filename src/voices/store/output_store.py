@@ -1,5 +1,7 @@
 """Reader and path owner for render output artifacts; every write goes through ``voices.store.publication``."""
 
+import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -7,6 +9,8 @@ from pydantic import ValidationError
 
 from voices.domain.contracts import OutputRecord, require_voice_id, validate_output_artifact_name
 from voices.domain.errors import InvalidInputError, InvalidOutputEntryError, VoiceNotFoundError, VoicesError
+
+_NO_LINK = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +67,43 @@ def resolve_output_path(out_dir: Path, voice_id: str, filename: str) -> Path:
     if not candidate.is_file():
         raise VoiceNotFoundError(f"Output '{filename}' for voice '{voice_id}' not found.")
     return candidate
+
+
+def open_output_file(out_dir: Path, voice_id: str, filename: str) -> tuple[int, int]:
+    """Open one persisted render artifact for reading and return its descriptor and size, its folder and file each
+    opened without following a symlink; whoever serves it reads that descriptor, never the name again, so a name
+    swapped after this check cannot change what is served. The caller closes the descriptor."""
+    target_directory = output_directory(out_dir, voice_id)
+    artifact_name = _validated_artifact_name(filename)
+    missing = VoiceNotFoundError(f"Output '{filename}' for voice '{voice_id}' not found.")
+    try:
+        root_fd = os.open(target_directory.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except FileNotFoundError:
+        raise missing from None
+    try:
+        directory_fd = os.open(voice_id, _NO_LINK | os.O_DIRECTORY, dir_fd=root_fd)
+    except FileNotFoundError:
+        raise missing from None
+    except OSError as exc:
+        raise InvalidInputError(f"output voice id '{voice_id}' must be a real directory") from exc
+    finally:
+        os.close(root_fd)
+    try:
+        fd = os.open(artifact_name, _NO_LINK | os.O_NONBLOCK, dir_fd=directory_fd)
+    except FileNotFoundError:
+        raise missing from None
+    except OSError as exc:
+        raise InvalidInputError("Output file must not be a symlink") from exc
+    finally:
+        os.close(directory_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise missing
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, info.st_size
 
 
 def _load_output_record(sidecar_path: Path) -> OutputRecord:

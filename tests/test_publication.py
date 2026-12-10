@@ -10,7 +10,15 @@ from pathlib import Path
 
 import pytest
 from fakes.crashing_disk import Crash, CrashingDisk, disk_state
-from publication_scenarios import PUBLICATION_ID, RENDER_TIMESTAMP, SCENARIOS, VOICE_ID, Scenario, render_draft
+from publication_scenarios import (
+    PUBLICATION_ID,
+    RENDER_TIMESTAMP,
+    SCENARIOS,
+    VOICE_ID,
+    Scenario,
+    prepared_generation,
+    render_draft,
+)
 
 from voices.store import publication, publication_render
 
@@ -164,7 +172,8 @@ def test_the_next_publication_in_a_root_finishes_or_undoes_a_crashed_one(run):
             nxt = publication.publish_render(run.root(base), draft, b"RIFF-next", publication_id="next")
             extra = {f"{VOICE_ID}/{nxt.wav_path.name}", f"{VOICE_ID}/{nxt.sidecar_path.name}"}
         else:
-            publication.delete_voice(run.root(base), "other_voice", publication_id="next")
+            other = prepared_generation("other_voice")
+            publication.delete_voice(run.root(base), "other_voice", generation=other, publication_id="next")
             extra = set()
         state = {name: data for name, data in disk_state(run.root(base)).items() if name not in extra}
         if run.scenario.root_name == "library":

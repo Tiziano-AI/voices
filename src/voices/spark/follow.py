@@ -6,8 +6,11 @@ so a submit whose answer was lost is sent again, never queued twice. It then wai
 soon as either changes. In human mode each change of why the job waits (the GPU lane's reasons, a paused queue) or
 of what it runs is one line on stderr; in JSON mode nothing is. A connection lost while submitting or following is
 tried again for ``RECONNECT_SECONDS`` (a restarted service runs the job again from its store) before the command
-gives up, naming the job for ``voices jobs wait``. Ctrl-C asks the service to cancel the job and follows it to its
-end; a second Ctrl-C stops following. ``docs/spark-cli.md`` owns this contract.
+gives up, naming the job for ``voices jobs wait``; once a connection was lost, nothing more is sent until the
+listener proves to be the same Voices service (:meth:`ServiceClient.connect`). Ctrl-C asks the service to cancel the
+job and follows it to its end; a second Ctrl-C stops following. Ctrl-C before the submit was answered looks the job
+up by its key (a read) and cancels it if the submit made it, never sending the submit again. ``docs/spark-cli.md``
+owns this contract.
 """
 
 import time
@@ -17,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Final
 
 import httpx
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from voices.domain.errors import (
     EXIT_INTERNAL,
@@ -28,6 +31,7 @@ from voices.domain.errors import (
     ServiceControlError,
     ServiceNotRunningError,
     ServiceVersionMismatchError,
+    VoicesError,
     error_class,
 )
 from voices.edge.job_views import QUEUE_STALLED, JobView, StageView
@@ -49,6 +53,7 @@ DOING: Final[dict[str, str]] = {
 }
 Say = Callable[[str], None]
 Body = dict[str, object]
+JOB_LIST: Final = TypeAdapter(list[JobView])
 
 
 def new_client_key() -> str:
@@ -104,15 +109,17 @@ class Follower:
     pause: Callable[[float], None] = time.sleep
     reconnect_seconds: float = RECONNECT_SECONDS
     _said: str | None = field(default=None, init=False)
+    _lost: bool = field(default=False, init=False)  # A connection was lost since the listener was last identified.
 
     def run(self, path: str, body: Callable[[str], Body]) -> JobView:
         """Submit ``body(key)`` to ``path`` under a new client key and follow the job to its end; Ctrl-C cancels
         it. The ended view is returned whatever its state; a cancel by Ctrl-C raises ``job_cancelled`` (130)."""
-        sent = body(new_client_key())
+        key = new_client_key()
+        sent = body(key)
         try:
             view = self._retrying(lambda: self._post(path, sent), None)
         except KeyboardInterrupt:
-            return self._cancel_unsent(path, sent)
+            return self._cancel_unanswered(key)
         try:
             return self.follow(view)
         except KeyboardInterrupt:
@@ -157,37 +164,50 @@ class Follower:
         self._tell(f"Job {job_id} had already {'finished' if view.state == 'done' else 'failed'}.")
         return view
 
-    def _cancel_unsent(self, path: str, sent: Body) -> JobView:
-        """Ctrl-C came while the submit was on its way: send it again under its key to learn the job it made, if
-        any (a repeat makes none), and cancel that."""
+    def _cancel_unanswered(self, key: str) -> JobView:
+        """Ctrl-C came before the submit was answered: identify the listener, look the job up by its key (a read,
+        which waits for a submission of the key under way, and after which one whose caller left makes none) and
+        cancel it if the submit made it. Nothing that could make the job is sent again."""
         try:
-            view = self._post(path, sent)
-        except ServiceNotRunningError as error:
-            raise CommandInterruptedError(
-                f"Stopped. {error} It is not known whether it queued the job first; its Studio's queue shows it."
-            ) from None
+            self.client.connect()
+            self._lost = False
+            found = keyed_job(self.client, key)
         except KeyboardInterrupt:
             raise CommandInterruptedError(
                 "Stopped before the Voices service said whether it queued the job; its Studio's queue shows it."
             ) from None
-        return self.cancel_and_follow(view.id)
+        except VoicesError as error:
+            raise CommandInterruptedError(
+                f"Stopped. {error} It is not known whether it queued the job first; its Studio's queue shows it."
+            ) from None
+        if found is None:
+            raise CommandInterruptedError(
+                "Stopped before the Voices service queued the job: it has no job from this command, and nothing more "
+                "was sent."
+            )
+        return self.cancel_and_follow(found.id)
 
     def _post(self, path: str, sent: Body) -> JobView:
         return _job(self.client.request("POST", path, timeout=SUBMIT_TIMEOUT, **sent))
 
     def _retrying[T](self, action: Callable[[], T], job_id: str | None) -> T:
-        """Run ``action``; while the listener does not answer, try again for the reconnect window."""
+        """Run ``action``; while the listener does not answer, try again for the reconnect window. Once a connection
+        was lost, the listener is identified before ``action`` sends anything to it again: another Voices, or one
+        that runs other source, gets nothing."""
         lost_at: float | None = None
         while True:
             try:
-                result = action()
-                if lost_at is not None:
-                    self.client.connect()  # What answers again may be another Voices.
+                if self._lost:
+                    self.client.connect()
+                    self._lost = False
                     self._tell("The Voices service answers again.")
-                return result
+                return action()
             except ServiceVersionMismatchError as error:
                 raise ServiceVersionMismatchError(f"{error}{_kept(job_id)}") from None
+            except ServiceControlError as error:
+                raise ServiceControlError(f"{error}{_kept(job_id)}") from None
             except ServiceNotRunningError as error:
+                self._lost = True
                 now = self.clock()
                 if lost_at is None:
                     lost_at = now
@@ -218,6 +238,20 @@ def cancelled_words(view: JobView) -> str:
     kept = [stage.voice_id or f"step {stage.index + 1}" for stage in view.stages if stage.state == "done"]
     done = f" What finished before it is kept: {', '.join(kept)}." if kept else ""
     return f"Cancelled job {view.id}.{held}{done}"
+
+
+def keyed_job(client: ServiceClient, key: str) -> JobView | None:
+    """The job a client key made on the listener, if it keeps one; asking makes none."""
+    response = client.request("GET", "/api/jobs", params={"client_key": key})
+    try:
+        found = JOB_LIST.validate_json(response.content)
+    except ValidationError as error:
+        raise ServiceControlError(
+            f"The Voices listener answered with something that is not a job list: {error}"
+        ) from None
+    if len(found) > 1:
+        raise ServiceControlError(f"The Voices listener answered {len(found)} jobs for one client key.")
+    return found[0] if found else None
 
 
 def _kept(job_id: str | None) -> str:

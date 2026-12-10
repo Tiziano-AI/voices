@@ -156,6 +156,22 @@ def _open_voice_asset(directory_fd: int, name: str, voice_id: str) -> BinaryIO:
         raise
 
 
+def saved_record(directory_fd: int, voice_id: str) -> VoiceRecord:
+    """Read the record of the saved voice whose directory ``directory_fd`` holds open, never following links."""
+    try:
+        with _open_voice_asset(directory_fd, VOICE_METADATA_NAME, voice_id) as handle:
+            metadata = handle.read()
+    except OSError as exc:
+        raise InvalidVoiceEntryError(f"Voice '{voice_id}' {VOICE_METADATA_NAME} could not be read: {exc}") from exc
+    try:
+        record = VoiceRecord.model_validate(_read_json(metadata, voice_id))
+    except ValidationError as exc:
+        raise InvalidVoiceEntryError(f"Voice '{voice_id}' failed schema validation: {exc}") from exc
+    if record.id != voice_id:
+        raise InvalidVoiceEntryError(f"Voice '{voice_id}' metadata id does not match its directory name.")
+    return record
+
+
 def load_voice_snapshot(library: Path, voice_id: str) -> VoiceSnapshot:
     """Read one anchored asset set, or fail before synthesis if an overwrite retires it."""
     try:

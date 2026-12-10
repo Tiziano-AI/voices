@@ -170,3 +170,19 @@ def test_partial_copy_failure_cleans_staging_and_keeps_preview_retryable(studio,
     assert [path.name for path in (context.out_dir / ".publications").iterdir()] == [".lock"]
     monkeypatch.setattr(durable, "write_file", write_file)
     assert client.post(export_url(clip)).status_code == 200
+
+
+def test_a_repeated_export_answers_with_the_pair_it_published_even_once_that_pair_is_gone(studio):
+    """Before, a repeat read the outputs folder again, so a pair moved or removed since made the repeat fail."""
+    client, context, _voice, _identity, engine = studio
+    clip = preview(client)
+    first = client.post(export_url(clip))
+    for published in (context.out_dir / "test_voice").iterdir():
+        published.unlink()
+
+    repeated = client.post(export_url(clip))
+
+    assert first.status_code == repeated.status_code == 200
+    assert repeated.json() == first.json()
+    assert list((context.out_dir / "test_voice").iterdir()) == []  # Nothing published again.
+    assert len(engine.calls) == 1

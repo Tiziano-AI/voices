@@ -76,6 +76,13 @@ KEEP_ENDED = timedelta(hours=24)
 _CLIENT_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 
 
+def require_client_key(client_key: str) -> str:
+    """Accept a caller's key for one request: 1 to 128 letters, digits, '_', '.', ':' or '-'."""
+    if _CLIENT_KEY.fullmatch(client_key) is None:
+        raise InvalidInputError("A client key is 1 to 128 letters, digits, '_', '.', ':' or '-'.")
+    return client_key
+
+
 class JobRunner:
     """Queue, run and recover one home's jobs; ``lane`` is None on the Mac, whose engine runs in this process.
 
@@ -123,26 +130,30 @@ class JobRunner:
         """The jobs whose cancel is honoured but not yet recorded, because the store could not record it."""
         return self._book.held()
 
-    def submit(self, request: JobRequest, *, client_key: str, attachment: bytes | None = None) -> Job:
+    def submit(
+        self,
+        request: JobRequest,
+        *,
+        client_key: str,
+        attachment: bytes | None = None,
+        waiting: Callable[[], bool] | None = None,
+    ) -> Job:
         """Queue a request once per client key: the same key and request return the job it already made.
 
         ``attachment`` is the file a request carries with it (a review's take), named in the request by digest.
+        ``waiting`` says whether the caller still waits for the answer; asked in the key's turn just before a new job
+        is made, it orders a caller that left against a lookup of its key (:meth:`keyed`): the lookup either finds
+        the job or this submit makes none.
         """
-        if _CLIENT_KEY.fullmatch(client_key) is None:
-            raise InvalidInputError("A client key is 1 to 128 letters, digits, '_', '.', ':' or '-'.")
         digest = request_digest(request)
-        with self._book.submitting(client_key):
-            known = self._book.keyed(client_key)
+        with self._book.submitting(require_client_key(client_key)):
+            known = self._known(client_key)
             if known is not None:
                 if known.request_sha256 != digest:
                     raise JobKeyConflictError(f"Client key '{client_key}' already submitted a different request.")
                 return known
-            damaged = self._book.damaged(client_key)
-            if damaged is not None:
-                raise JobRecordError(
-                    f"Client key '{client_key}' already made the job in {damaged}, whose record cannot be read, so "
-                    "Voices cannot tell whether this request already ran. Look at that folder, then remove it."
-                )
+            if waiting is not None and not waiting():
+                raise InvalidInputError("Nothing was queued: the caller had gone, or could not be reached in time.")
             captured = capture(request, self.context, attachment)
             stages = [StageError.of(stage.error) if stage.error else stage.input or {} for stage in captured.stages]
             job = new_job(
@@ -156,6 +167,23 @@ class JobRunner:
             )
             with self.takes.admitting(job, captured.blobs):
                 return self._book.add(job, captured.blobs)
+
+    def keyed(self, client_key: str) -> Job | None:
+        """The job a client key made, if it is kept, and None if it made none; makes no job. A submission of the key
+        under way finishes first, and one whose write raised is settled."""
+        with self._book.submitting(require_client_key(client_key)):
+            return self._known(client_key)
+
+    def _known(self, client_key: str) -> Job | None:
+        """The key's job, holding its turn; refused while a job it may have made cannot be read."""
+        known = self._book.keyed(client_key)
+        damaged = None if known is not None else self._book.damaged(client_key)
+        if damaged is not None:
+            raise JobRecordError(
+                f"Client key '{client_key}' already made the job in {damaged}, whose record cannot be read, so "
+                "Voices cannot tell whether this request already ran. Look at that folder, then remove it."
+            )
+        return known
 
     def cancel(self, job_id: str) -> Job:
         """End a waiting job at once; cancel the running one's attempt; let a publishing stage finish.

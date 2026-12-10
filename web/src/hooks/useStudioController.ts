@@ -168,7 +168,7 @@ export function useStudioController(): StudioController {
   const handleDeleteVoice = async (voice: VoiceSummary) => {
     if (!window.confirm(`Delete voice '${voice.name}'?`)) return;
     try {
-      await deleteVoice(voice.id);
+      await deleteVoice(voice);
       performance.abandonGeneration();
       performance.removeCompareVoice(voice.id);
       setInspectorOpen(false);

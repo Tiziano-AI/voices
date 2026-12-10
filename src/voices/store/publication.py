@@ -19,6 +19,7 @@ after that is a new publication.
 """
 
 import hashlib
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -49,6 +50,8 @@ from voices.store.publication_journal import (
     require_publication_id,
 )
 
+_GENERATION = re.compile(r"[0-9a-f]{64}")
+
 __all__ = [
     "Receipt",
     "RecoveredPublication",
@@ -56,6 +59,7 @@ __all__ = [
     "Unfinished",
     "delete_voice",
     "forget",
+    "forget_older",
     "new_publication_id",
     "publish_render",
     "publish_voice",
@@ -177,11 +181,17 @@ def publish_voice(
     return record
 
 
-def delete_voice(library: Path, voice_id: str, *, publication_id: str, keep_receipt: bool = False) -> None:
-    """Delete one saved voice: its name disappears in one rename, then its files are removed."""
+def delete_voice(
+    library: Path, voice_id: str, *, generation: str, publication_id: str, keep_receipt: bool = False
+) -> None:
+    """Delete one saved voice, the one its caller read as ``generation`` (``VoiceRecord.generation``): its name
+    disappears in one rename, then its files are removed. A voice saved again under that id since is refused
+    untouched with :class:`PublicationConflictError`."""
     publication_id = require_publication_id(publication_id)
     directory = voice_directory(library, voice_id)
-    payload = payload_digest("delete", voice_id=voice_id)
+    if _GENERATION.fullmatch(generation) is None:
+        raise InvalidInputError("A voice's generation is the 64 hexadecimal digits of its record's digest.")
+    payload = payload_digest("delete", voice_id=voice_id, generation=generation)
     if not directory.parent.is_dir():
         raise VoiceNotFoundError(f"Voice '{voice_id}' not found.")
     with locked_journal(directory.parent) as journal:
@@ -190,7 +200,12 @@ def delete_voice(library: Path, voice_id: str, *, publication_id: str, keep_rece
                 journal,
                 publication_id,
                 lambda: library_steps.begin_delete(
-                    journal, voice_id, publication_id=publication_id, payload_sha256=payload, keep_receipt=keep_receipt
+                    journal,
+                    voice_id,
+                    generation=generation,
+                    publication_id=publication_id,
+                    payload_sha256=payload,
+                    keep_receipt=keep_receipt,
                 ),
                 lambda current: _recover_entry(journal, current),
             )
@@ -250,6 +265,22 @@ def forget(root: Path, publication_id: str) -> None:
         if entry.state != "done":
             raise PublicationRecoveryError(f"Publication '{publication_id}' is unfinished; recover it first.")
         journal.remove(publication_id)
+
+
+def forget_older(root: Path, stem: str, *, before: float) -> None:
+    """Drop every receipt of a finished publication beneath ``stem`` (``<stem>.…``) last written before ``before``
+    (seconds since the epoch), once no caller asks for it any more; unfinished ones stay for recovery. Creates
+    nothing."""
+    stem = require_publication_id(stem)
+    with existing_journal(root.expanduser().resolve(strict=False)) as journal:
+        if journal is None:
+            return
+        for publication_id in journal.publication_ids():
+            if not publication_id.startswith(f"{stem}."):
+                continue
+            entry = journal.read(publication_id)
+            if entry is not None and entry.state == "done" and journal.written(publication_id) < before:
+                journal.remove(publication_id)
 
 
 def release(root: Path, stem: str) -> None:

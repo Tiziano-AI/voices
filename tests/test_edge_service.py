@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from helpers import MOCK_AUDIO
+from helpers import MOCK_AUDIO, make_clone_draft, save_voice
 from studio_app import decoder, finished, review, studio_client
 
 from voices.edge import service
@@ -191,3 +191,18 @@ def test_a_take_still_under_review_cannot_be_saved(tmp_path):
     assert early.status_code == 400
     assert early.json()["detail"] == "This take's review has not finished, so it cannot be saved yet."
     assert not (tmp_path / "voices" / "stage_voice").exists()
+
+
+def test_a_repeated_save_answers_with_the_voice_it_saved_even_once_another_holds_its_id(tmp_path, ticking_clock):
+    """Before, a repeat read the library again, so a voice saved over it since came back as this take's."""
+    with studio_client(tmp_path) as client:
+        view = finished(client, review(client))
+        body = {"review_job_id": view["id"], **SAVE}
+        saved = client.post("/api/clone/save", json=body)
+        save_voice(tmp_path / "voices", make_clone_draft("stage_voice", name="Someone Else"), overwrite=True)
+        repeated = client.post("/api/clone/save", json=body)
+
+    assert saved.status_code == repeated.status_code == 200
+    assert repeated.json() == saved.json()
+    assert repeated.json()["record"]["name"] == "Stage Voice"
+    assert _created_at(tmp_path / "voices", "stage_voice") == "2026-04-08T12:00:00Z"  # The other voice stays.

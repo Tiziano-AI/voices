@@ -2,6 +2,7 @@
 
 import shutil
 import threading
+from concurrent.futures import ThreadPoolExecutor, wait
 
 import pytest
 from fakes.engine import FakeEngine
@@ -10,6 +11,7 @@ from job_scenarios import PREVIEW, RENDER, drain, runner
 
 from voices.domain.errors import InvalidInputError, JobKeyConflictError, JobRecordError
 from voices.domain.speech_contracts import SpeechReferenceIdentity
+from voices.jobs import runner as runner_module
 from voices.jobs.stages import PreviewJob, RenderJob, request_digest
 
 
@@ -122,3 +124,53 @@ def test_a_request_is_recognized_by_its_content_whatever_order_its_maps_were_bui
     assert request_digest(one) == request_digest(two)
     assert request_digest(one) != request_digest(one.model_copy(update={"text": "Hello."}))
     assert request_digest(one) != request_digest(one.model_copy(update={"voice_ids": voices[::-1]}))
+
+
+def test_a_key_is_looked_up_without_making_a_job(tmp_path, library):
+    jobs = runner(tmp_path, FakeEngine())
+    assert jobs.keyed("render-1") is None
+    made = jobs.submit(RENDER, client_key="render-1")
+    assert jobs.keyed("render-1") == made
+    assert [job.id for job in jobs.jobs()] == [made.id]
+    with pytest.raises(InvalidInputError, match="client key"):
+        jobs.keyed("has space")
+
+
+def test_a_key_whose_job_record_cannot_be_read_is_not_looked_up_as_no_job(tmp_path, library):
+    """A lookup that said 'no job' here would let its caller believe the request never landed."""
+    damaged = runner(tmp_path, FakeEngine()).submit(RENDER, client_key="render-1")
+    (tmp_path / "jobs" / damaged.id / "job.json").write_bytes(b"{not json")
+
+    with pytest.raises(JobRecordError, match="Look at that folder, then remove it."):
+        runner(tmp_path, FakeEngine()).keyed("render-1")
+
+
+def test_a_submit_whose_caller_has_gone_makes_no_job(tmp_path, library):
+    jobs = runner(tmp_path, FakeEngine())
+    with pytest.raises(InvalidInputError, match="Nothing was queued"):
+        jobs.submit(RENDER, client_key="render-1", waiting=lambda: False)
+    assert jobs.keyed("render-1") is None
+    assert list((tmp_path / "jobs").iterdir()) == []
+    kept = jobs.submit(RENDER, client_key="render-1", waiting=lambda: True)  # A retry of the key still lands.
+    assert jobs.keyed("render-1") == kept
+
+
+def test_a_lookup_during_a_submit_waits_for_it_and_finds_its_job(tmp_path, library, monkeypatch):
+    """The lookup takes the key's turn, so it never answers 'no job' while a submit of that key is making one."""
+    jobs = runner(tmp_path, FakeEngine())
+    capturing, release = threading.Event(), threading.Event()
+    real_capture = runner_module.capture
+
+    def held_capture(*arguments):
+        capturing.set()
+        assert release.wait(10)
+        return real_capture(*arguments)
+
+    monkeypatch.setattr(runner_module, "capture", held_capture)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        submitted = pool.submit(jobs.submit, RENDER, client_key="render-1", waiting=lambda: True)
+        assert capturing.wait(10)
+        looked_up = pool.submit(jobs.keyed, "render-1")
+        assert not wait([looked_up], timeout=0.3).done  # Held behind the submit's turn, not answered "no job".
+        release.set()
+        assert looked_up.result(10) == submitted.result(10)

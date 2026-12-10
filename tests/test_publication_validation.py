@@ -140,6 +140,7 @@ HOSTILE: list[tuple[str, tuple[str, str, tuple[str, ...]], Callable[[Entry], obj
     ("delete climbs out", DELETE_COMMITTED, lambda e: e.update(voice_id="../../bait"), "is not one voice id"),
     ("delete of another voice", DELETE_COMMITTED, lambda e: e.update(voice_id="other_voice"), "payload_sha256"),
     ("delete said to be staging", DELETE_COMMITTED, lambda e: e.update(state="staging"), "never stages"),
+    ("delete of no generation", DELETE_COMMITTED, lambda e: e.update(generation="G" * 64), "generation is not"),
 ]
 
 
@@ -163,8 +164,12 @@ def test_a_consistent_render_record_naming_another_voice_finds_nothing_of_its_ow
 def test_a_consistent_delete_record_naming_another_voice_leaves_that_voice_alone(tmp_path):
     root = crashed(DELETE_COMMITTED, tmp_path)
     other = disk_state(root / "other_voice")
-    digest = payload_digest("delete", voice_id="other_voice")
-    rewrite(root, lambda entry: entry.update(voice_id="other_voice", payload_sha256=digest))
+
+    def renamed(entry: Entry) -> None:
+        digest = payload_digest("delete", voice_id="other_voice", generation=entry["generation"])
+        entry.update(voice_id="other_voice", payload_sha256=digest)
+
+    rewrite(root, renamed)
     assert publication.recover(root) == [RecoveredPublication(P, "delete", "finished")]
     assert disk_state(root / "other_voice") == other  # Its folder is not the one the record recorded.
     assert (root / VOICE_ID / "voice.json").exists()

@@ -139,6 +139,26 @@ def test_a_malformed_content_length_is_refused_before_reading(untouched: TestCli
     assert response.json()["error_code"] == "RequestNotAdmitted"
 
 
+@pytest.mark.parametrize("path", ["/api/jobs/preview", "/api/jobs/review"])
+def test_a_content_length_too_long_to_convert_is_refused_in_the_envelope(untouched: TestClient, path: str):
+    """Before, a declared length of more than 4300 digits made the gate's conversion raise instead of refusing."""
+    headers = [(b"Content-Type", b"application/json"), (b"Content-Length", b"9" * 5000)]
+    response = untouched.post(path, content=b"{}", headers=headers)
+
+    assert response.status_code == 413
+    assert response.json() == {"error_code": "RequestTooLarge", "detail": response.json()["detail"]}
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.headers["x-frame-options"] == "DENY"
+
+
+def test_leading_zeros_do_not_make_a_short_content_length_long(untouched: TestClient):
+    headers = [(b"Content-Type", b"application/json"), (b"Content-Length", b"0" * 5000 + b"2")]
+    response = untouched.post("/api/jobs/preview", content=b"{}", headers=headers)
+
+    assert response.status_code == 400  # Admitted at the gate; the empty request is the route's to refuse.
+    assert response.json()["error_code"] == "RequestValidationError"
+
+
 @pytest.mark.parametrize(("path", "field"), UPLOAD_ROUTES)
 @pytest.mark.parametrize(
     ("files", "data", "detail"),

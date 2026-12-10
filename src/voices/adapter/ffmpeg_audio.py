@@ -139,26 +139,40 @@ def normalize_upload_audio(
 
 
 def _run_bounded(command: list[str], timeout_seconds: float) -> str | None:
-    """Run one child to exit or deadline, keeping only its diagnostic tail; return that tail on failure."""
+    """Run one child to exit or deadline, keeping only its diagnostic tail; return that tail on failure.
+
+    From the moment the child exists, every way out of here (its diagnostics reader failing to start included) ends
+    it and reaps it before returning or raising, so an upload's reservation never outlives its decoder.
+    """
     process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     tail = bytearray()
-    reader = threading.Thread(target=_keep_tail, args=(process.stderr, tail), daemon=True)
-    reader.start()
+    reader: threading.Thread | None = None
     returncode: int | None = None
     try:
+        started = threading.Thread(target=_keep_tail, args=(process.stderr, tail), daemon=True)
+        started.start()
+        reader = started
         returncode = process.wait(timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
         pass
     finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait()
-        reader.join()
-        if process.stderr is not None:
-            process.stderr.close()
+        _end(process, reader)
     if returncode is None:
         raise AudioConversionError(f"Decoding the upload took longer than {timeout_seconds:g}s and was stopped.")
     return None if returncode == 0 else tail.decode(errors="replace")
+
+
+def _end(process: subprocess.Popen[bytes], reader: threading.Thread | None) -> None:
+    """Kill the child unless it has exited and reap it, then let its diagnostics reader finish and close the pipe."""
+    try:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+    finally:
+        if reader is not None:
+            reader.join()
+        if process.stderr is not None:
+            process.stderr.close()
 
 
 def _keep_tail(stream: IO[bytes], tail: bytearray) -> None:

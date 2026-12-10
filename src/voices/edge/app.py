@@ -12,9 +12,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import uvicorn
-from fastapi import FastAPI, File, Form, Response, UploadFile, status
+from fastapi import FastAPI, File, Form, Request, Response, UploadFile, status
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
@@ -36,6 +36,7 @@ from voices.edge.contracts import (
     VoiceDetail,
 )
 from voices.edge.errors import edge_payload_for_error, edge_status_for_error
+from voices.edge.file_response import OpenedFileResponse
 from voices.edge.job_routes import (
     ALIGN_JOB_PATH,
     REVIEW_JOB_PATH,
@@ -64,7 +65,7 @@ from voices.jobs.runner import JobRunner
 from voices.jobs.store import JobStore
 from voices.jobs.takes import JobLimits
 from voices.runtime_identity import source_sha256
-from voices.store.output_store import resolve_output_path
+from voices.store.output_store import open_output_file
 from voices.studio_bundle import resolve_web_dist
 from voices.workflow.clone_voice import upload_decoded_max_bytes
 from voices.workflow.synthesize_voice import speech_checkpoints
@@ -239,11 +240,12 @@ def create_edge_app(
         return await run_in_threadpool(list_outputs, context.out_dir, voice, name)
 
     @app.get("/api/outputs/{voice_id}/{filename}")
-    async def output_file(voice_id: str, filename: str) -> FileResponse:
+    async def output_file(voice_id: str, filename: str, request: Request) -> Response:
         target = OutputDownloadTarget(voice_id=voice_id, filename=filename)
-        path = resolve_output_path(context.out_dir, target.voice_id, target.filename)
-        media_type = "application/json" if path.suffix == ".json" else "audio/wav"
-        return FileResponse(path=path, media_type=media_type, filename=path.name)
+        fd, size = await run_in_threadpool(open_output_file, context.out_dir, target.voice_id, target.filename)
+        media_type = "application/json" if target.filename.endswith(".json") else "audio/wav"
+        range_header = request.headers.get("range")
+        return OpenedFileResponse(fd, size, media_type=media_type, filename=target.filename, range_header=range_header)
 
     @app.post(PROMPT_PACK_PATH, form_limits={"max_files": 1, "max_fields": 3, "max_part_size": UPLOAD_FIELD_MAX_BYTES})
     async def prompt_pack(
@@ -270,8 +272,8 @@ def create_edge_app(
         return await run_in_threadpool(save_clone_file, context, audio, form)
 
     @app.delete("/api/voices/{voice_id}", status_code=status.HTTP_204_NO_CONTENT)
-    async def voice_delete(voice_id: str) -> Response:
-        await run_in_threadpool(delete_voice, context, voice_id)
+    async def voice_delete(voice_id: str, generation: str, client_key: str) -> Response:
+        await run_in_threadpool(delete_voice, context, voice_id, generation=generation, client_key=client_key)
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     origin = None if public_origin is None else public_origin.origin

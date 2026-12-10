@@ -213,7 +213,9 @@ def test_capture_survives_lock_wait_overwrite_and_exports_original_bytes(tmp_pat
     preview_path = tmp_path / "preview.wav"
     library_store.write_wav(preview_path, generated.audio, generated.sample_rate)
     preview_bytes = preview_path.read_bytes()
-    publication.delete_voice(library, "test_voice", publication_id=publication.new_publication_id())
+    publication.delete_voice(
+        library, "test_voice", generation=replacement.generation, publication_id=publication.new_publication_id()
+    )
     path = publication.publish_render(
         outputs, generated.output_draft, preview_bytes, publication_id=publication.new_publication_id()
     ).wav_path

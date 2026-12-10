@@ -1,6 +1,7 @@
 """Validated persisted and API contracts for the voices product."""
 
 import hashlib
+import json
 import re
 from datetime import UTC, datetime
 from pathlib import Path
@@ -237,6 +238,13 @@ class VoiceRecord(BaseModel):
         """Identify the exact normalized transcript consumed by synthesis."""
         return hashlib.sha256(self.reference_text.encode("utf-8")).hexdigest()
 
+    @property
+    def generation(self) -> str:
+        """Identify this voice as saved: a digest of its whole record, so a voice saved again under the same id is
+        another generation unless every field, its creation time included, is the same. Not persisted."""
+        document = json.dumps(self.model_dump(mode="json"), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return hashlib.sha256(document.encode("utf-8")).hexdigest()
+
     def description(self) -> str:
         """Return the canonical human-readable source description."""
         if isinstance(self.source, DesignVoiceSource):
@@ -413,6 +421,10 @@ class OutputDraft(BaseModel):
     def validate_reference_sha256(cls, value: str) -> str:
         """Require SHA-256 digests for render provenance."""
         return _validate_sha256(value)
+
+    def record(self, output_audio: str) -> OutputRecord:
+        """The schema-v2 sidecar record of this render once its WAV is named ``output_audio``."""
+        return OutputRecord(output_audio=output_audio, **self.model_dump())
 
 
 class DesignPromptInput(BaseModel):

@@ -7,18 +7,20 @@ Engine work is queued as jobs (``voices.jobs``); this module reaches it only thr
 
 import hashlib
 import json
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from fastapi import UploadFile
+from pydantic import ValidationError
 
 from voices import config
 from voices.domain.contracts import VoiceRecord, require_non_empty_text
 from voices.domain.errors import (
     InvalidInputError,
-    InvalidOutputEntryError,
     InvalidPromptFileError,
     JobNotFoundError,
+    JobRecordError,
 )
 from voices.edge.contracts import (
     CloneFileForm,
@@ -31,14 +33,14 @@ from voices.edge.contracts import (
     VoiceDetail,
     VoiceSummary,
 )
-from voices.edge.job_views import output_artifact
+from voices.edge.job_views import recorded_artifact
 from voices.edge.storage import StudioSpool
 from voices.jobs.kind import parse_stage
 from voices.jobs.model import Job, JsonObject
 from voices.jobs.recognition import AlignJob, TranscribeJob
 from voices.jobs.review import ReviewJob, ReviewStageOutput
-from voices.jobs.runner import JobRunner
-from voices.jobs.stages import VoiceToSave, publish_speech, save_voice
+from voices.jobs.runner import KEEP_ENDED, JobRunner, require_client_key
+from voices.jobs.stages import SpeechStageOutput, VoiceToSave, publish_speech, save_voice
 from voices.jobs.store import sha256
 from voices.jobs.takes import Purpose, TakeIntent
 from voices.store import publication
@@ -58,6 +60,7 @@ from voices.workflow.transcribe_speech import decode_upload_16k
 MISSING_TXT_SHARED_TEXT = "A .txt prompt pack needs Shared text: every row uses it as its reference text."
 EXPORTED_ELSEWHERE = "This take was already exported."
 SAVED_DIFFERENTLY = "This take was already saved as a voice. Record or import it again to save it differently."
+DELETE_STEM = "delete"  # A delete's publication id is ``delete.<32 hex of its client key's digest>``.
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +98,7 @@ def summary_from_record(record: VoiceRecord) -> VoiceSummary:
         created_at=record.created_at,
         reference_sha256=record.reference_sha256,
         reference_text_sha256=record.reference_text_sha256,
+        generation=record.generation,
     )
 
 
@@ -259,8 +263,10 @@ def list_outputs(out_dir: Path, voice_id: str, name: str | None) -> list[RenderA
 
 
 def export_preview_take(context: StudioContext, job_id: str, index: int) -> RenderArtifact:
-    """Save one preview take to the outputs exactly as it was generated, once; a repeat returns that pair."""
-    if context.runner.get(job_id).kind != "preview":
+    """Save one preview take to the outputs exactly as it was generated, once; a repeat returns the pair the first
+    export published, as recorded, even once that pair has been moved or removed."""
+    job = context.runner.get(job_id)
+    if job.kind != "preview":
         raise JobNotFoundError(f"Job {job_id} is not a preview, so it has no take to export.")
     stages = context.runner.context
     export = Purpose(
@@ -270,10 +276,8 @@ def export_preview_take(context: StudioContext, job_id: str, index: int) -> Rend
         publish=lambda intent, publication_id: publish_speech(intent.record, intent.audio, publication_id, stages),
         spent=EXPORTED_ELSEWHERE,
     )
-    artifact = output_artifact(context.out_dir, context.runner.takes.publish(job_id, index, "export", export))
-    if artifact is None:
-        raise InvalidOutputEntryError("The exported take is no longer in the outputs folder.")
-    return artifact
+    published = context.runner.takes.publish(job_id, index, "export", export)
+    return recorded_artifact(parse_stage(SpeechStageOutput, job.stages[index].output or {}).draft, published)
 
 
 def save_reviewed_take(context: StudioContext, request: CloneSaveRequest) -> VoiceDetail:
@@ -304,15 +308,16 @@ def save_reviewed_take(context: StudioContext, request: CloneSaveRequest) -> Voi
         saving = VoiceToSave(voice=voice.record, overwrite=request.overwrite)
         return TakeIntent(saving.model_dump(mode="json"), voice.reference_wav)
 
-    save = Purpose(
-        name="save",
-        root=context.library,
-        prepare=prepare,
-        publish=lambda intent, publication_id: save_voice(intent.record, intent.audio, publication_id, stages),
-        spent=SAVED_DIFFERENTLY,
-    )
+    def publish(intent: TakeIntent, publication_id: str) -> JsonObject:
+        """Save the voice, recording it whole: a repeat answers with this voice, whatever holds its id by then."""
+        return {**save_voice(intent.record, intent.audio, publication_id, stages), "voice": intent.record["voice"]}
+
+    save = Purpose(name="save", root=context.library, prepare=prepare, publish=publish, spent=SAVED_DIFFERENTLY)
     saved = context.runner.takes.publish(job.id, 0, hashlib.sha256(asked.encode()).hexdigest(), save)
-    return load_voice_detail(context.library, str(saved["voice_id"]))
+    try:
+        return detail_from_record(VoiceRecord.model_validate(saved.get("voice")))
+    except ValidationError as exc:
+        raise JobRecordError(f"Job {job.id} recorded a saved voice this Studio cannot read: {exc}") from exc
 
 
 def _finished_review(job: Job) -> Job:
@@ -323,9 +328,21 @@ def _finished_review(job: Job) -> Job:
     return job
 
 
-def delete_voice(context: StudioContext, voice_id: str) -> None:
-    """Delete one saved voice from the library."""
-    publication.delete_voice(context.library, voice_id, publication_id=publication.new_publication_id())
+def delete_voice(
+    context: StudioContext, voice_id: str, *, generation: str, client_key: str, now: float | None = None
+) -> None:
+    """Delete the saved voice its caller read as ``generation``, once per ``client_key``.
+
+    A repeat of the key (its answer was lost) is answered from the first delete's receipt, so it never deletes a
+    voice saved again under that id since; a new key for a voice saved again is refused. Receipts go once they are
+    as old as an ended job (``now``, seconds since the epoch, is the clock).
+    """
+    key = hashlib.sha256(require_client_key(client_key).encode("utf-8")).hexdigest()[:32]
+    kept_since = (time.time() if now is None else now) - KEEP_ENDED.total_seconds()
+    publication.forget_older(context.library, DELETE_STEM, before=kept_since)
+    publication.delete_voice(
+        context.library, voice_id, generation=generation, publication_id=f"{DELETE_STEM}.{key}", keep_receipt=True
+    )
 
 
 def reference_audio_bytes(library: Path, voice_id: str) -> bytes:

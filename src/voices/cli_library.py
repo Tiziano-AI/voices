@@ -138,10 +138,11 @@ def register_library_commands(root: typer.Typer) -> None:
                     return
                 console.print(f"[yellow]Would delete:[/] {voice_id}")
                 return
-            if service is None:
-                publication.delete_voice(lib, voice_id, publication_id=publication.new_publication_id())
+            if service is None:  # Only the voice it read: one saved again since is refused untouched.
+                generation, key = record.generation, publication.new_publication_id()
+                publication.delete_voice(lib, voice_id, generation=generation, publication_id=key)
             else:
-                service.delete(voice_id)
+                service.delete(record)
             if context.json_output:
                 emit_json(payload)
                 return

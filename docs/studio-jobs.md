@@ -5,11 +5,11 @@
 
 | Route | Contract |
 | --- | --- |
-| `POST /api/jobs/{preview,render,design}` | `{client_key, request}`; 202 with the job's view once its record is durable, never waiting for another job's flush. A compare is one preview job, a stage per voice; a prompt-pack run is one design job over the rows `POST /api/design/pack` parsed. |
+| `POST /api/jobs/{preview,render,design}` | `{client_key, request}`; 202 with the job's view once its record is durable, never waiting for another job's flush. Every submit route, the multipart ones too, queues nothing (400) when its caller has gone by the time, in its key's turn, the job would be made. A compare is one preview job, a stage per voice; a prompt-pack run is one design job over the rows `POST /api/design/pack` parsed. |
 | `POST /api/jobs/review` | Multipart take with `client_key`, language, review policy and optional transcript, name and voice id; 202. |
 | `POST /api/jobs/{transcribe,align}` | Multipart clip with `client_key`, language and model revision (required to transcribe), and the text to align; a pin or text the job would refuse is refused before decoding; 202. |
 | `GET /api/jobs/{id}` | The view; with `wait` (at most 25 s) and `revision`, it answers at the next change or end. |
-| `GET /api/jobs` | Kept jobs (`active=true`: unended); with `watch=<id>:<revision>,...` and `wait`, it answers once any watched job changed or is gone. Either wait also answers once the queue's pause differs from `stalled=true` or `false`, what the caller last saw: a pause records nothing, so no revision shows it. |
+| `GET /api/jobs` | Kept jobs (`active=true`: unended); with `watch=<id>:<revision>,...` and `wait`, it answers once any watched job changed or is gone. Either wait also answers once the queue's pause differs from `stalled=true` or `false`, what the caller last saw: a pause records nothing, so no revision shows it. With `client_key` alone, the one job that key made or `[]`, making none; it waits for a submit of that key under way, so a caller whose submit got no answer learns whether it landed. |
 | `POST /api/jobs/{id}/cancel` | Cancels per [Cancelling](jobs.md#cancelling); returns the view, `cancel_held` while the cancel is held. |
 | `GET /api/jobs/{id}/stages/{i}/audio` | A kept take, whole or for one byte `Range` (206, or 416 past its end). |
 | `POST /api/jobs/{id}/stages/{i}/export` | Publishes a preview take to the outputs once. |
@@ -32,8 +32,9 @@ another request 409, a change the store cannot record 503 `JobStoreUnwritableErr
 
 Preview takes and review recordings stay in the store after their job ends, playable and publishable once on a
 person's word: an export (`<job>.<stage>.export`) or a clone save (`<job>.<stage>.save`). The stage records what was
-published with the request's digest, so a repeat returns that pair or voice, after a restart too, and another
-request against a spent take is refused. Before publishing, the stage records the intent under that purpose: the
+published with the request's digest (a save, the voice record whole), so a repeat returns that pair or voice as
+recorded, after a restart too, even once the pair was moved or another voice was saved under its id; another request
+against a spent take is refused. Before publishing, the stage records the intent under that purpose: the
 exact record (a voice with its creation time) and its WAV, kept as `<purpose>-<index>.wav` when it is not the take
 itself. A repeat after a crash publishes exactly that again and the receipt answers it, so the take ends published
 once; another request replaces a waiting intent only while `publication.published` shows nothing went out. A

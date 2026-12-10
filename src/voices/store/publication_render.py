@@ -18,7 +18,7 @@ import stat
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 
-from voices.domain.contracts import OutputDraft, OutputRecord
+from voices.domain.contracts import OutputDraft
 from voices.domain.errors import InvalidInputError, PublicationConflictError, PublicationRecoveryError
 from voices.store import durable
 from voices.store.publication_journal import Identity, Journal, RenderEntry
@@ -93,20 +93,7 @@ def _reserve(directory_fd: int, text: str) -> tuple[str, str]:
 
 def sidecar_bytes(draft: OutputDraft, wav_name: str) -> bytes:
     """Serialize the schema-v2 sidecar that names its WAV, byte for byte as Voices has always written it."""
-    record = OutputRecord(
-        schema_version=2,
-        voice_id=draft.voice_id,
-        created_at=draft.created_at,
-        language=draft.language,
-        base_model_id=draft.base_model_id,
-        base_model_revision=draft.base_model_revision,
-        runtime=draft.runtime,
-        text=draft.text,
-        output_audio=wav_name,
-        reference_voice_id=draft.reference_voice_id,
-        reference_sha256=draft.reference_sha256,
-        reference_text_sha256=draft.reference_text_sha256,
-    )
+    record = draft.record(wav_name)
     return (json.dumps(record.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 

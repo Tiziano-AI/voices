@@ -46,7 +46,8 @@ class UiConfigResponse(BaseModel):
 
 
 class VoiceSummary(BaseModel):
-    """Compact voice projection for the playable rack."""
+    """Compact voice projection for the playable rack; ``generation`` names this save of the voice, which a delete
+    gives back so it never removes a voice saved again under the same id."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -58,6 +59,7 @@ class VoiceSummary(BaseModel):
     created_at: str
     reference_sha256: str
     reference_text_sha256: str
+    generation: str
 
 
 class VoiceDetail(BaseModel):

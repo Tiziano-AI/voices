@@ -20,6 +20,10 @@ on, also when recovery finds it already made. While a folder refuses to be flush
 the caller gets the disk's error with a note that the publication stays recorded; a job stage then stays
 `publishing` and its queue pauses.
 
+A delete names the generation of the voice its caller read (`VoiceRecord.generation`, the digest of the whole
+record). It reads the voice through the one folder descriptor whose identity it records, and refuses
+(`publication_conflict`), untouched, a voice saved again under that id since.
+
 ## What recovery acts on
 
 Every publication first finishes or undoes the unfinished ones in its root; `recover()` does the same on its own and
@@ -32,7 +36,7 @@ is finished, uncommitted work undone. Recovery acts on a record only once it rea
   for a render a canonical `<timestamp>__<slug>[-N].wav` whose sidecar is the same stem's `.json`;
 - its fields agree with each other: a voice saved under its own id, a render's draft for the voice it names, and the
   digest of what it publishes recomputed from what it records (a render's draft and WAV digest; a saved voice, its
-  reference digest and whether it overwrites; the deleted voice's id);
+  reference digest and whether it overwrites; the deleted voice's id and generation);
 - its state fits its kind: a delete is never `staging`, a render never `cleaning`; past `staging`, the identities of
   what it staged are recorded; a save that does not overwrite replaces nothing.
 
@@ -52,7 +56,8 @@ change a name between the two.
 ## Receipts
 
 A caller that may repeat a publication after a crash asks for `keep_receipt` and calls `forget()` once it has
-recorded the result; `release()` drops every receipt beneath a stem as its owner goes. Repeating an id returns the
+recorded the result; `release()` drops every receipt beneath a stem as its owner goes, and `forget_older()` the
+finished ones beneath a stem last written before a time (the Studio's deletes, `delete.<key digest>`, after 24 hours). Repeating an id returns the
 first publication; one used for different content is refused. A repeat whose own record recovery undid (the voice an
 overwrite was told to replace changed) raises that refusal and never begins again. `receipt()` says where one
 publication stands without acting; `published()` settles it first.

@@ -1,15 +1,18 @@
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
 import wave
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
 
+from voices.adapter import ffmpeg_audio
 from voices.adapter.ffmpeg_audio import (
     convert_to_reference_audio,
     normalize_upload_audio,
@@ -307,3 +310,34 @@ def test_real_ffmpeg_refuses_playlists_that_would_read_other_files(tmp_path, lis
     with pytest.raises(InvalidInputError, match="Unsupported or unreadable audio"):
         normalize_upload_audio(source, tmp_path / "out.wav", sample_rate=24000, max_seconds=10, timeout_seconds=30)
     assert not (tmp_path / "out.wav").exists()
+
+
+def test_upload_decoder_is_ended_and_reaped_when_its_reader_cannot_start(fake_ffmpeg, tmp_path, monkeypatch):
+    """Before, the diagnostics reader started outside the cleanup guard: a failed start left the decoder running."""
+    spawned: list[subprocess.Popen[bytes]] = []
+    real_popen = subprocess.Popen
+
+    def popen(*args, **kwargs) -> subprocess.Popen[bytes]:
+        spawned.append(real_popen(*args, **kwargs))
+        return spawned[-1]
+
+    class NoThread:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def start(self) -> None:
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(ffmpeg_audio.subprocess, "Popen", popen)
+    monkeypatch.setattr(ffmpeg_audio, "threading", SimpleNamespace(Thread=NoThread))
+    try:
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            _normalize(tmp_path, "hang", monkeypatch)
+        [process] = spawned
+        assert process.returncode == -signal.SIGKILL  # Killed and reaped before the error left.
+        assert process.stderr is not None and process.stderr.closed
+    finally:
+        for process in spawned:
+            if process.poll() is None:
+                process.kill()
+                process.wait()

@@ -61,6 +61,7 @@ class ServiceClient:
         self.home: Home = home
         self._timeout = timeout
         self._transport = transport
+        self._first: ServiceView | None = None  # What answered this client's first connect.
 
     @property
     def not_running(self) -> str:
@@ -78,7 +79,9 @@ class ServiceClient:
         return self._view(self.request("POST", "/api/service/release"))
 
     def connect(self) -> ServiceView:
-        """Read the service and refuse one that runs other Voices source than this command."""
+        """Read the service and refuse one that runs other Voices source than this command; after this client's
+        first connect, also one that keeps another library or outputs folder: the listener changed, and a request
+        meant for the first one must not reach it."""
         view = self.service()
         version, source = voices.__version__, source_sha256(Path(voices.__file__).parent)
         if (view.version, view.source_sha256) != (version, source):
@@ -87,6 +90,13 @@ class ServiceClient:
                 f"{what} runs Voices {view.version} (source {view.source_sha256[:12]}), but this command is Voices "
                 f"{version} (source {source[:12]}). {RESTART[self.home]}"
             )
+        first = self._first
+        if first is not None and (view.library, view.outputs) != (first.library, first.outputs):
+            raise ServiceControlError(
+                f"Another Voices now answers on {self.base_url}: it keeps the library {view.library} and the outputs "
+                f"{view.outputs}, not {first.library} and {first.outputs}, so this command sent it nothing."
+            )
+        self._first = first or view
         return view
 
     def request(self, method: Method, path: str, *, timeout: float | None = None, **sent: object) -> httpx.Response:

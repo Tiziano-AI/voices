@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from fakes.crashing_disk import Crash, CrashingDisk
-from helpers import make_design_draft, save_voice
+from helpers import MOCK_AUDIO, make_design_draft, save_voice
 
 from voices.catalog import MAC
 from voices.domain.contracts import OutputDraft
@@ -97,6 +97,12 @@ def _voice_act(*, overwrite: bool, reference_text: str) -> Callable[[Path, bool]
     return act
 
 
+def prepared_generation(voice_id: str = VOICE_ID) -> str:
+    """The generation of a voice the scenarios prepare, as a caller that read it names it to delete it."""
+    draft = make_design_draft(voice_id, reference_text=f"Original {voice_id}.")
+    return finalize_voice_record(draft, encode_wav(MOCK_AUDIO, 24000)).generation
+
+
 def _library_with(*voice_ids: str) -> Callable[[Path], None]:
     def prepare(base: Path) -> None:
         for voice_id in voice_ids:
@@ -107,7 +113,11 @@ def _library_with(*voice_ids: str) -> Callable[[Path], None]:
 
 def _delete_act(base: Path, keep_receipt: bool) -> object:
     return publication.delete_voice(
-        base / "library", VOICE_ID, publication_id=PUBLICATION_ID, keep_receipt=keep_receipt
+        base / "library",
+        VOICE_ID,
+        generation=prepared_generation(),
+        publication_id=PUBLICATION_ID,
+        keep_receipt=keep_receipt,
     )
 
 

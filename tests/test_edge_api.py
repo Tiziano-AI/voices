@@ -315,12 +315,15 @@ def test_a_free_recording_too_short_is_refused_before_any_review_is_queued(tmp_p
 
 def test_delete_voice_updates_library(tmp_path: Path):
     client, library, _out_dir = _client(tmp_path)
-    seed_voice(library, "discard_me")
+    voice = seed_voice(library, "discard_me")
 
     with client:
-        delete_response = client.delete("/api/voices/discard_me")
+        listed = client.get("/api/voices").json()
+        params = {"generation": voice.generation, "client_key": "delete-discard_me"}
+        delete_response = client.delete("/api/voices/discard_me", params=params)
         list_response = client.get("/api/voices")
 
+    assert [summary["generation"] for summary in listed] == [voice.generation]
     assert delete_response.status_code == 204
     assert delete_response.content == b""
     assert list_response.json() == []

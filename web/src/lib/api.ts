@@ -207,9 +207,22 @@ export function saveClone(input: {
   });
 }
 
-export async function deleteVoice(voiceId: string): Promise<void> {
-  const response = await send(`/api/voices/${voiceId}`, { method: 'DELETE' });
-  if (!response.ok) {
-    await parseResponse(response);
+/** The key of each delete the Studio has not answered yet, by the voice save it names, so asking again is the same
+ * delete: a repeat after a lost answer is answered from the first, and never removes a voice saved again since. */
+const unansweredDeletes = new Map<string, string>();
+
+/** Delete the saved voice as this page read it; one saved again under its id since is refused, never deleted. */
+export async function deleteVoice(voice: VoiceSummary): Promise<void> {
+  const asked = `${voice.id}:${voice.generation}`;
+  const key = unansweredDeletes.get(asked) ?? crypto.randomUUID();
+  unansweredDeletes.set(asked, key);
+  const query = new URLSearchParams({ generation: voice.generation, client_key: key });
+  const response = await send(`/api/voices/${encodeURIComponent(voice.id)}?${query}`, { method: 'DELETE' });
+  try {
+    if (!response.ok) await parseResponse(response);
+  } catch (error) {
+    if (error instanceof EdgeRequestError) unansweredDeletes.delete(asked); // The Studio's own refusal answers it.
+    throw error;
   }
+  unansweredDeletes.delete(asked);
 }

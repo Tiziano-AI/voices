@@ -17,14 +17,20 @@ async function exposeSingleVoice(page: Page): Promise<void> {
   if (!voice) throw new Error('The seeded fixture must include noir_narrator.');
   let deleted = false;
   await page.route('**/api/voices', (route) => route.fulfill({ json: deleted ? [] : [voice] }));
-  await page.route(`**/api/voices/${voice.id}`, async (route) => {
-    if (route.request().method() !== 'DELETE') {
-      await route.continue();
-      return;
-    }
-    deleted = true;
-    await route.fulfill({ status: 204 });
-  });
+  await page.route(
+    (url) => url.pathname === `/api/voices/${voice.id}`,
+    async (route) => {
+      if (route.request().method() !== 'DELETE') {
+        await route.continue();
+        return;
+      }
+      const asked = new URL(route.request().url()).searchParams;
+      expect(asked.get('generation')).toBe(voice.generation); // It deletes only the voice it read.
+      expect(asked.get('client_key')).toBeTruthy();
+      deleted = true;
+      await route.fulfill({ status: 204 });
+    },
+  );
 }
 
 function exportPath(clip: PreviewClip): string {

@@ -21,6 +21,7 @@ FRAME_HEADERS = (("content-security-policy", "frame-ancestors 'none'"), ("x-fram
 PRIVATE_HEADERS = (("cross-origin-resource-policy", "same-origin"), ("cache-control", "private, no-store"))
 BODY_TOO_LARGE = "Request body is too large."
 LONGER_THAN_DECLARED = "The request body is longer than its Content-Length."
+MAX_LENGTH_DIGITS = 18  # Every body cap has fewer digits; Python refuses to convert past 4300.
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,7 +82,7 @@ class ListenerGate:
         if refusal is not None:
             await _refuse(scope, receive, _with_headers(send, private=True), refusal)
             return
-        declared = int(lengths[0]) if lengths else None
+        declared = _declared(lengths[0]) if lengths else None
         send = _with_headers(send, private=is_private_path(scope["path"]))
         receive = _counted(receive, cap=cap, declared=declared, too_large=too_large)
         if upload is None:
@@ -113,9 +114,16 @@ def _length_refusal(lengths: list[str], cap: int, too_large: str) -> Refusal | N
     """Refuse a malformed Content-Length, or a declared body past its cap, before any byte is read."""
     if len(lengths) > 1 or (lengths and not (lengths[0].isascii() and lengths[0].isdigit())):
         return Refusal(400, "Send at most one decimal Content-Length header.")
-    if lengths and int(lengths[0]) > cap:
+    if lengths and _declared(lengths[0]) > cap:
         return Refusal(413, too_large, "RequestTooLarge")
     return None
+
+
+def _declared(digits: str) -> int:
+    """The length a decimal Content-Length declares, converted only when it is short enough to be any cap's: a
+    longer one (leading zeros aside) is past every cap, and converting it would raise past this gate."""
+    significant = digits.lstrip("0") or "0"
+    return int(significant) if len(significant) <= MAX_LENGTH_DIGITS else 10**MAX_LENGTH_DIGITS
 
 
 def _counted(receive: Receive, *, cap: int, declared: int | None, too_large: str) -> Receive:

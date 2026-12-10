@@ -2,11 +2,15 @@
 
 from collections.abc import Iterator
 from pathlib import Path
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 import pytest
+from fastapi import FastAPI
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from helpers import seed_voice
+from starlette.routing import Mount, Route
 from studio_app import preview, studio_app
 
 from voices.edge.local_admission import parse_public_origin
@@ -48,7 +52,7 @@ def _lookups(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> dict[str, M
     """Replace every private lookup so a refused request can prove none of them ran."""
     mocks = {
         name: MagicMock(name=name)
-        for name in ("list_voice_summaries", "load_voice_detail", "reference_audio_bytes", "resolve_output_path")
+        for name in ("list_voice_summaries", "load_voice_detail", "reference_audio_bytes", "open_output_file")
     }
     for name, mock in mocks.items():
         monkeypatch.setattr(f"voices.edge.app.{name}", mock)
@@ -154,3 +158,14 @@ def test_studio_shell_is_not_private_but_still_needs_this_listeners_authority(cl
     assert shell.status_code == 200
     assert "cross-origin-resource-policy" not in shell.headers
     assert client.get("/", headers={"Host": "evil.example:8765"}).status_code == 400
+
+
+def test_every_route_but_the_page_bundle_is_under_api_so_its_answers_are_private(client: TestClient):
+    """The listener marks answers private by path: a data route outside /api would leave without those headers."""
+    app = cast(FastAPI, client.app)
+    documented = app.openapi()["paths"]
+    direct = [route.path for route in app.routes if isinstance(route, APIRoute | Route)]
+    mounts = [(route.name, type(route.app).__name__) for route in app.routes if isinstance(route, Mount)]
+
+    assert documented and all(path.startswith("/api/") for path in [*documented, *direct])
+    assert mounts == [("studio", "StaticFiles")]

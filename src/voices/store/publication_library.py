@@ -6,8 +6,9 @@ On disk, in the library root while its journal lock is held:
   ``reference.wav``, ``reference.txt`` and ``voice.json`` in it; sync it and the root; journal ``committing``; when
   overwriting, rename the saved ``<voice_id>/`` to ``.<id>.retired``; rename ``.<id>.voice`` to ``<voice_id>``; sync;
   when a voice was replaced, journal ``cleaning``, remove ``.<id>.retired`` and sync; close the entry.
-- Delete: journal ``committing``; rename ``<voice_id>/`` to ``.<id>.deleted``; sync; journal ``cleaning``; remove
-  ``.<id>.deleted``; sync; close the entry.
+- Delete: read the voice at ``<voice_id>/`` through one descriptor and refuse unless it is the generation asked for;
+  journal ``committing`` with that folder's identity; rename ``<voice_id>/`` to ``.<id>.deleted``; sync; journal
+  ``cleaning``; remove ``.<id>.deleted``; sync; close the entry.
 
 Between the two renames of an overwrite the id is briefly absent; a crash there is finished by recovery. A rename
 that recovery finds already made is flushed again before the entry moves on, so an entry never says more than the
@@ -31,7 +32,7 @@ from voices.domain.errors import (
     VoicesError,
 )
 from voices.store import durable
-from voices.store.library_store import REFERENCE_AUDIO_NAME, REFERENCE_TEXT_NAME, VOICE_METADATA_NAME
+from voices.store.library_store import REFERENCE_AUDIO_NAME, REFERENCE_TEXT_NAME, VOICE_METADATA_NAME, saved_record
 from voices.store.publication_journal import DeleteEntry, Identity, Journal, JournalEntry, VoiceEntry
 
 VOICE_DIRECTORY_MODE = 0o700
@@ -219,25 +220,45 @@ def _remove_staged(journal: Journal, entry: VoiceEntry) -> None:
 
 
 def begin_delete(
-    journal: Journal, voice_id: str, *, publication_id: str, payload_sha256: str, keep_receipt: bool
+    journal: Journal, voice_id: str, *, generation: str, publication_id: str, payload_sha256: str, keep_receipt: bool
 ) -> DeleteEntry:
-    """Record the delete of the saved voice now at ``voice_id`` as committing."""
+    """Record the delete of the saved voice now at ``voice_id`` as committing, only while it is ``generation``: a
+    voice saved again under that id since its caller read it is refused untouched."""
     current = durable.entry(journal.root_fd, voice_id)
     if current is not None and stat.S_ISLNK(current.st_mode):
         raise InvalidInputError(f"voice id '{voice_id}' must not be a symlink")
     if current is None or not durable.is_directory(current):
         raise VoiceNotFoundError(f"Voice '{voice_id}' not found.")
     _require_free(journal, publication_id, deleted_name(publication_id))
+    held, found = _saved_generation(journal, voice_id)
+    if found != generation:
+        raise PublicationConflictError(
+            f"Voice '{voice_id}' was saved again after it was read, so nothing was deleted. "
+            "Look at it again before deleting it."
+        )
     entry = DeleteEntry(
         publication_id=publication_id,
         state="committing",
         keep_receipt=keep_receipt,
         payload_sha256=payload_sha256,
         voice_id=voice_id,
-        deleted=Identity.of(current),
+        generation=generation,
+        deleted=held,
     )
     journal.write(entry)
     return entry
+
+
+def _saved_generation(journal: Journal, voice_id: str) -> tuple[Identity, str]:
+    """The folder at ``voice_id`` and the generation of the voice it holds, both read through one descriptor."""
+    try:
+        fd = durable.open_directory(voice_id, dir_fd=journal.root_fd)
+    except FileNotFoundError, NotADirectoryError:
+        raise VoiceNotFoundError(f"Voice '{voice_id}' not found.") from None
+    try:
+        return Identity.of(os.fstat(fd)), saved_record(fd, voice_id).generation
+    finally:
+        os.close(fd)
 
 
 def finish_delete(journal: Journal, entry: DeleteEntry) -> None:

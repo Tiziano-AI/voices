@@ -8,7 +8,10 @@
   its ``revision`` differs from the one given. ``GET /api/jobs`` lists kept jobs (``active=true``: those not
   ended); with ``watch=<id>:<revision>,...`` and ``wait`` it answers once any watched job changed, so one request
   watches all of a page's jobs. Either wait also answers once the queue's pause differs from ``stalled``, whether
-  the caller last saw it paused: a pause records nothing, so no revision shows it.
+  the caller last saw it paused: a pause records nothing, so no revision shows it. With ``client_key`` it lists
+  the one job that key made, or none, and makes none: a caller whose submit got no answer learns whether it landed.
+- A submit whose caller has left by the time it would be queued (asked in its key's turn) queues nothing, so a
+  lookup of the key either finds the job or no job is ever made by that request.
 - ``POST /api/jobs/{id}/cancel`` cancels a job, holding the cancel (``cancel_held``) while the store cannot record
   it; ``GET .../stages/{i}/audio`` plays a stage's WAV; ``POST .../stages/{i}/export`` saves a preview take to the
   outputs once; ``POST /api/clone/save`` saves a finished review's take as a voice once.
@@ -24,6 +27,7 @@ leaves.
 
 import asyncio
 import re
+from collections.abc import Callable
 from typing import Literal
 
 from fastapi import APIRouter, File, Form, Request, Response, UploadFile, status
@@ -42,6 +46,7 @@ from voices.edge.contracts import (
     ServiceView,
     VoiceDetail,
 )
+from voices.edge.file_response import bytes_response
 from voices.edge.job_views import JobSubmission, JobView, job_views
 from voices.edge.service import (
     StudioContext,
@@ -61,9 +66,9 @@ ALIGN_JOB_PATH = "/api/jobs/align"
 ALIGN_TEXT_MAX_BYTES = 256 * 1024  # The supplied text of one clip of at most MAX_UPLOAD_AUDIO_SECONDS.
 MAX_WAIT_SECONDS = 25.0
 POLL_SECONDS = 0.1
+DISCONNECT_CHECK = 5.0  # A shut-down event loop never answers whether the caller left.
 UPLOAD_FIELD_MAX_BYTES = 64 * 1024
 _WATCHED = re.compile(r"([0-9a-f]{32}):(\d{1,15})")  # A revision grows by voices.jobs.book.GAP at each start.
-_RANGE = re.compile(r"bytes=(\d*)-(\d*)")
 
 
 def job_router(context: StudioContext, source_sha256: str, public_origin: str | None = None) -> APIRouter:
@@ -103,16 +108,16 @@ def job_router(context: StudioContext, source_sha256: str, public_origin: str | 
             voice_id=voice_id,
         )
         review, take = await run_in_threadpool(decode_review_upload, context, audio, form)
-        if await request.is_disconnected():
-            raise InvalidInputError("The browser left before its take was queued for review.")
-        job = await run_in_threadpool(runner.submit, review, client_key=form.client_key, attachment=take)
+        job = await run_in_threadpool(
+            runner.submit, review, client_key=form.client_key, attachment=take, waiting=_still_waiting(request)
+        )
         return views([job])[0]
 
     async def submit_heard(request: Request, audio: UploadFile, form: HeardForm, kind: str) -> JobView:
         heard, decoded = await run_in_threadpool(decode_heard_upload, context, audio, form, kind)
-        if await request.is_disconnected():
-            raise InvalidInputError("The caller left before its audio was queued.")
-        job = await run_in_threadpool(runner.submit, heard, client_key=form.client_key, attachment=decoded)
+        job = await run_in_threadpool(
+            runner.submit, heard, client_key=form.client_key, attachment=decoded, waiting=_still_waiting(request)
+        )
         return views([job])[0]
 
     @router.post(
@@ -147,9 +152,13 @@ def job_router(context: StudioContext, source_sha256: str, public_origin: str | 
         return await submit_heard(request, audio, form, "align")
 
     @router.post("/api/jobs/{kind}", status_code=status.HTTP_202_ACCEPTED)
-    async def submit(kind: Literal["preview", "render", "design"], submission: JobSubmission) -> JobView:
+    async def submit(
+        request: Request, kind: Literal["preview", "render", "design"], submission: JobSubmission
+    ) -> JobView:
         job_request = _json_request(kind, submission.request)
-        job = await run_in_threadpool(runner.submit, job_request, client_key=submission.client_key)
+        job = await run_in_threadpool(
+            runner.submit, job_request, client_key=submission.client_key, waiting=_still_waiting(request)
+        )
         return views([job])[0]
 
     @router.get("/api/jobs")
@@ -159,7 +168,13 @@ def job_router(context: StudioContext, source_sha256: str, public_origin: str | 
         watch: str | None = None,
         wait: float = 0.0,
         stalled: bool | None = None,
+        client_key: str | None = None,
     ) -> list[JobView]:
+        if client_key is not None:
+            if watch is not None:
+                raise InvalidInputError("Look a job up by client_key or watch jobs, not both at once.")
+            found = await run_in_threadpool(runner.keyed, client_key)
+            return [] if found is None else views([found])
         if watch is None:
             return views(runner.jobs(active=active))
         watched = _parse_watch(watch)
@@ -188,7 +203,7 @@ def job_router(context: StudioContext, source_sha256: str, public_origin: str | 
     @router.get("/api/jobs/{job_id}/stages/{index}/audio")
     async def stage_audio(job_id: str, index: int, request: Request) -> Response:
         audio = await run_in_threadpool(runner.stage_audio, job_id, index)
-        return _wav_response(audio, request.headers.get("range"))
+        return bytes_response(audio, "audio/wav", request.headers.get("range"))
 
     @router.post("/api/jobs/{job_id}/stages/{index}/export")
     async def export(job_id: str, index: int) -> RenderArtifact:
@@ -229,6 +244,22 @@ def job_router(context: StudioContext, source_sha256: str, public_origin: str | 
     return router
 
 
+def _still_waiting(request: Request) -> Callable[[], bool]:
+    """Ask, from the worker thread that holds a client key's turn, whether the caller still waits for this answer:
+    the question runs on the event loop that owns the connection, and no answer in time counts as gone."""
+    loop = asyncio.get_running_loop()
+
+    def waiting() -> bool:
+        asked = asyncio.run_coroutine_threadsafe(request.is_disconnected(), loop)
+        try:
+            return not asked.result(DISCONNECT_CHECK)
+        except TimeoutError:
+            asked.cancel()
+            return False
+
+    return waiting
+
+
 def _json_request(kind: str, request: dict[str, object]) -> PreviewJob | RenderJob | DesignJob:
     if kind == "preview":
         return PreviewJob.model_validate(request)
@@ -257,20 +288,3 @@ def _parse_watch(watch: str) -> dict[str, int]:
     if not pairs or len(pairs) > 256 or any(pair is None for pair in pairs):
         raise InvalidInputError("watch lists 1 to 256 '<job id>:<revision>' pairs, comma separated.")
     return {pair.group(1): int(pair.group(2)) for pair in pairs if pair is not None}
-
-
-def _wav_response(audio: bytes, range_header: str | None) -> Response:
-    """Serve a WAV whole, or the one byte range a media element asks for."""
-    headers = {"Accept-Ranges": "bytes"}
-    match = _RANGE.fullmatch(range_header or "")
-    if match is None or match.groups() == ("", ""):
-        return Response(audio, media_type="audio/wav", headers=headers)
-    first, last, size = match.group(1), match.group(2), len(audio)
-    if first:
-        start, end = int(first), min(int(last), size - 1) if last else size - 1
-    else:
-        start, end = max(size - int(last), 0), size - 1
-    if start > end:
-        return Response(status_code=416, headers={**headers, "Content-Range": f"bytes */{size}"})
-    headers["Content-Range"] = f"bytes {start}-{end}/{size}"
-    return Response(audio[start : end + 1], status.HTTP_206_PARTIAL_CONTENT, media_type="audio/wav", headers=headers)

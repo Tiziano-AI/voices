@@ -21,8 +21,9 @@ from voices.store import durable, publication
 from voices.store.library_store import list_voice_records, load_voice_record
 
 
-def delete_voice(lib, voice_id):
-    publication.delete_voice(lib, voice_id, publication_id=publication.new_publication_id())
+def delete_voice(lib, voice_id, generation="0" * 64):
+    """Delete ``voice_id`` as a caller that read it as ``generation`` would; refusals come before that check."""
+    publication.delete_voice(lib, voice_id, generation=generation, publication_id=publication.new_publication_id())
 
 
 def _make_audio() -> np.ndarray:
@@ -249,8 +250,8 @@ def test_list_voices_fail_closed_on_malformed_metadata_json(tmp_path):
 
 def test_delete_voice(tmp_path):
     lib = tmp_path / "voices"
-    save_voice(lib, make_design_draft(), _make_audio(), 24000)
-    delete_voice(lib, "test_voice")
+    record = save_voice(lib, make_design_draft(), _make_audio(), 24000)
+    delete_voice(lib, "test_voice", record.generation)
     assert not (lib / "test_voice").exists()
 
 

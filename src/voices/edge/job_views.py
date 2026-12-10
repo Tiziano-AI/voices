@@ -17,7 +17,8 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
 from voices.domain.alignment_contracts import AlignmentResult
-from voices.domain.contracts import OutputRecord
+from voices.domain.contracts import OutputDraft, OutputRecord
+from voices.domain.errors import JobRecordError
 from voices.domain.speech_contracts import SpeechInput
 from voices.domain.transcription_contracts import TranscriptionResult
 from voices.edge.contracts import CloneReviewDraft, PreviewClip, RenderArtifact
@@ -126,6 +127,19 @@ def output_artifact(out_dir: Path, published: JsonValue) -> RenderArtifact | Non
         record=record,
         audio_url=f"/api/outputs/{voice_id}/{wav}",
         sidecar_url=f"/api/outputs/{voice_id}/{sidecar}",
+    )
+
+
+def recorded_artifact(draft: OutputDraft, published: JsonObject) -> RenderArtifact:
+    """The outputs pair a take's publication recorded, with the sidecar its draft made, read from no folder: what
+    was published then, wherever that pair is now."""
+    wav, sidecar = published.get("wav"), published.get("sidecar")
+    if not (isinstance(wav, str) and isinstance(sidecar, str)):
+        raise JobRecordError(f"A publication of {draft.voice_id}'s take recorded no outputs pair it can name.")
+    return RenderArtifact(
+        record=draft.record(wav),
+        audio_url=f"/api/outputs/{draft.voice_id}/{wav}",
+        sidecar_url=f"/api/outputs/{draft.voice_id}/{sidecar}",
     )
 
 

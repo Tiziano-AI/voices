@@ -17,6 +17,7 @@ from publication_scenarios import (
     SCENARIOS,
     VOICE_ID,
     crashed_before,
+    prepared_generation,
     render_draft,
 )
 
@@ -157,7 +158,7 @@ def test_recovery_leaves_a_journal_entry_it_cannot_read_and_publishes_nothing_pa
     with pytest.raises(PublicationRecoveryError, match="the record of an unfinished save"):
         publication.recover(root)
     with pytest.raises(PublicationRecoveryError):
-        publication.delete_voice(root, VOICE_ID, publication_id="next")
+        publication.delete_voice(root, VOICE_ID, generation=prepared_generation(), publication_id="next")
     assert disk_state(root) == before
 
 
@@ -190,7 +191,7 @@ def test_a_publication_id_used_again_for_different_content_is_refused_and_change
     with pytest.raises(PublicationConflictError, match="already used for different content"):
         publication.publish_voice(library, other, wav, overwrite=True, publication_id=P, keep_receipt=True)
     with pytest.raises(PublicationConflictError, match="already used for different content"):
-        publication.delete_voice(library, VOICE_ID, publication_id=P)
+        publication.delete_voice(library, VOICE_ID, generation=prepared_generation(), publication_id=P)
     with pytest.raises(PublicationConflictError, match="already used for different content"):
         publication.publish_render(outputs, render_draft("Different words."), wav, publication_id=P)
     assert disk_state(tmp_path) == before

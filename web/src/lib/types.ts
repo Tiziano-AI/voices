@@ -49,6 +49,8 @@ export interface VoiceSummary {
   created_at: string;
   reference_sha256: string;
   reference_text_sha256: string;
+  /** This save of the voice; a delete names it, so it never removes a voice saved again under the same id. */
+  generation: string;
 }
 
 export interface ReferenceIdentity {

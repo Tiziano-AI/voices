@@ -176,15 +176,21 @@ class VoiceEntry(_Entry):
 
 
 class DeleteEntry(_Entry):
-    """The saved voice at ``<library>/<voice_id>/`` removed: first renamed aside in one step, then cleared."""
+    """The saved voice at ``<library>/<voice_id>/`` removed: first renamed aside in one step, then cleared.
+
+    ``generation`` is the saved voice it was asked to delete (``VoiceRecord.generation``), the one ``deleted`` held.
+    """
 
     kind: Literal["delete"] = "delete"
+    generation: str
     deleted: Identity
 
     @model_validator(mode="after")
     def _consistent(self) -> Self:
         _require(self.state != "staging", "a delete never stages")
-        _require(payload_digest("delete", voice_id=self.voice_id) == self.payload_sha256, "payload_sha256 mismatch")
+        _require(_SHA256.fullmatch(self.generation) is not None, "generation is not a SHA-256 digest")
+        payload = payload_digest("delete", voice_id=self.voice_id, generation=self.generation)
+        _require(payload == self.payload_sha256, "payload_sha256 mismatch")
         return self
 
 
@@ -245,6 +251,11 @@ class Journal:
                 durable.unlink(self.fd, temporary)  # The entry it was replacing is still whole.
             raise
         durable.sync_directory(self.fd)
+
+    def written(self, publication_id: str) -> float:
+        """When one entry was last written, in seconds since the epoch; 0.0 when it has none."""
+        info = durable.entry(self.fd, f"{publication_id}{ENTRY_SUFFIX}")
+        return 0.0 if info is None else info.st_mtime
 
     def remove(self, publication_id: str) -> None:
         """Remove one entry durably."""

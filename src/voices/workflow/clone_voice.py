@@ -20,7 +20,8 @@ from voices.domain.contracts import (
 from voices.domain.create_contracts import CloneReviewRequest, TranscriptionDraft, TranscriptionSegment
 from voices.domain.engine_contracts import Engine
 from voices.domain.errors import AudioConversionError, InvalidInputError
-from voices.store.library_store import require_voice_save, save_voice_record, voice_exists
+from voices.store import publication
+from voices.store.library_store import encode_wav, finalize_voice_record, require_voice_save, voice_exists
 from voices.util.slug import display_name_from_voice_id, voice_id_from_name
 from voices.util.timestamps import utc_now
 
@@ -91,12 +92,13 @@ def clone_reference_voice(
         source=ClonedVoiceSource(kind="clone"),
     )
     audio = _require_decoded_audio(convert_to_reference_audio(audio_path, config.FALLBACK_SAMPLE_RATE))
-    return save_voice_record(
-        library=library,
-        voice_draft=voice_draft,
-        audio_data=audio,
-        sample_rate=config.FALLBACK_SAMPLE_RATE,
+    reference_wav = encode_wav(audio, config.FALLBACK_SAMPLE_RATE)
+    return publication.publish_voice(
+        library,
+        finalize_voice_record(voice_draft, reference_wav),
+        reference_wav,
         overwrite=overwrite,
+        publication_id=publication.new_publication_id(),
     )
 
 

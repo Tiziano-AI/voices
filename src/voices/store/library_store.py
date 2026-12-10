@@ -1,17 +1,15 @@
-"""Canonical persistence owner for saved voices and render artifacts."""
+"""Canonical reader of saved voices; every write goes through ``voices.store.publication``."""
 
 import hashlib
+import io
 import json
 import os
-import shutil
 import stat
-import tempfile
 import wave
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
-from uuid import uuid4
 
 import numpy as np
 from pydantic import TypeAdapter, ValidationError
@@ -23,9 +21,7 @@ from voices.domain.errors import (
     LibraryIntegrityError,
     VoiceAlreadyExistsError,
     VoiceNotFoundError,
-    VoicesError,
 )
-from voices.util.hashing import sha256_file
 
 REFERENCE_AUDIO_NAME = "reference.wav"
 REFERENCE_TEXT_NAME = "reference.txt"
@@ -51,28 +47,22 @@ class VoiceSnapshot:
         return self.record.reference_text_sha256
 
 
-def write_wav(path: Path, audio_data: np.ndarray, sample_rate: int) -> None:
-    """Write mono float32 audio as 16-bit PCM WAV."""
+def encode_wav(audio_data: np.ndarray, sample_rate: int) -> bytes:
+    """Encode mono float32 audio as 16-bit PCM WAV bytes."""
     clamped = np.clip(audio_data, -1.0, 1.0)
     pcm = (clamped * 32767).astype(np.int16)
-    with wave.open(str(path), "wb") as wav_file:
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav_file:
         wav_file.setnchannels(1)
         wav_file.setsampwidth(2)
         wav_file.setframerate(sample_rate)
         wav_file.writeframes(pcm.tobytes())
+    return buffer.getvalue()
 
 
-def _write_text(path: Path, text: str) -> None:
-    """Persist UTF-8 text with no extra serialization layer."""
-    path.write_text(text, encoding="utf-8")
-
-
-def _write_json(path: Path, payload: dict[str, object]) -> None:
-    """Persist deterministic JSON with UTF-8 encoding."""
-    path.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+def write_wav(path: Path, audio_data: np.ndarray, sample_rate: int) -> None:
+    """Write mono float32 audio as 16-bit PCM WAV to a scratch path outside the library and outputs."""
+    path.write_bytes(encode_wav(audio_data, sample_rate))
 
 
 def _read_json(data: bytes, voice_id: str) -> dict[str, object]:
@@ -99,19 +89,13 @@ def _directory_within_root(root: Path, voice_id: str, *, label: str) -> Path:
     return candidate
 
 
-def _voice_directory(library: Path, voice_id: str) -> Path:
-    """Resolve the directory that owns one voice id."""
+def voice_directory(library: Path, voice_id: str) -> Path:
+    """Resolve the directory that owns one voice id, under the canonical library root."""
     return _directory_within_root(library, voice_id, label="voice id")
 
 
-def _staging_directory(parent_directory: Path, *, prefix: str) -> Path:
-    """Create one hidden same-parent staging directory."""
-    parent_directory.mkdir(parents=True, exist_ok=True)
-    return Path(tempfile.mkdtemp(prefix=prefix, dir=parent_directory))
-
-
-def _finalized_voice_record(voice_draft: VoiceDraft, reference_audio_path: Path) -> VoiceRecord:
-    """Build one persisted voice record after the reference audio digest is known."""
+def finalize_voice_record(voice_draft: VoiceDraft, reference_wav: bytes) -> VoiceRecord:
+    """Build the persisted record of a voice once its reference WAV bytes, and so their digest, are known."""
     return VoiceRecord(
         schema_version=2,
         id=voice_draft.id,
@@ -120,79 +104,17 @@ def _finalized_voice_record(voice_draft: VoiceDraft, reference_audio_path: Path)
         language=voice_draft.language,
         base_model_id=voice_draft.base_model_id,
         reference_text=voice_draft.reference_text,
-        reference_sha256=sha256_file(reference_audio_path),
+        reference_sha256=hashlib.sha256(reference_wav).hexdigest(),
         source=voice_draft.source,
     )
 
 
-def _write_voice_directory(
-    voice_directory: Path,
-    voice_draft: VoiceDraft,
-    audio_data: np.ndarray,
-    sample_rate: int,
-) -> VoiceRecord:
-    """Write one complete voice directory in place and return its finalized record."""
-    reference_audio_path = voice_directory / REFERENCE_AUDIO_NAME
-    write_wav(reference_audio_path, audio_data, sample_rate)
-    _write_text(voice_directory / REFERENCE_TEXT_NAME, voice_draft.reference_text)
-    finalized_record = _finalized_voice_record(voice_draft, reference_audio_path)
-    _write_json(
-        voice_directory / VOICE_METADATA_NAME,
-        finalized_record.model_dump(mode="json"),
-    )
-    return finalized_record
-
-
-def _restore_backup_voice_directory(backup_directory: Path, voice_directory: Path) -> None:
-    """Restore one previous saved voice after a failed staged publish."""
-    try:
-        backup_directory.replace(voice_directory)
-    except OSError as restore_error:
-        raise OSError(
-            f"Failed to publish staged voice '{voice_directory.name}' and failed to restore the previous saved voice."
-        ) from restore_error
-
-
-def _publish_staged_voice_directory(staging_directory: Path, voice_directory: Path, *, overwrite: bool) -> None:
-    """Swap one staged voice directory into the canonical library path."""
-    if voice_directory.is_symlink():
-        raise InvalidInputError(f"Voice '{voice_directory.name}' must not be a symlink.")
-    if voice_directory.exists() and not voice_directory.is_dir():
-        raise InvalidInputError(f"Voice '{voice_directory.name}' path must be a directory.")
-    if not overwrite:
-        try:
-            staging_directory.rename(voice_directory)
-        except OSError as exc:
-            if voice_directory.exists() or voice_directory.is_symlink():
-                raise VoiceAlreadyExistsError(voice_directory.name) from exc
-            raise
-        return
-    backup_directory: Path | None = None
-    if voice_directory.exists():
-        backup_directory = voice_directory.parent / f".{voice_directory.name}-backup-{uuid4().hex}"
-        voice_directory.replace(backup_directory)
-    try:
-        staging_directory.replace(voice_directory)
-    except OSError:
-        if backup_directory is not None and backup_directory.exists():
-            _restore_backup_voice_directory(backup_directory, voice_directory)
-        raise
-    if backup_directory is not None and backup_directory.exists():
-        shutil.rmtree(backup_directory)
-
-
-def _cleanup_directory(path: Path) -> None:
-    """Remove one temp directory when it still exists."""
-    if path.exists():
-        shutil.rmtree(path)
-
-
 def voice_exists(library: Path, voice_id: str) -> bool:
     """Return whether the requested voice directory already exists."""
-    voice_directory = _voice_directory(library, voice_id)
-    if voice_directory.exists() and not voice_directory.is_dir():
+    directory = voice_directory(library, voice_id)
+    if directory.exists() and not directory.is_dir():
         raise InvalidInputError(f"Voice '{voice_id}' path must be a directory.")
-    return voice_directory.is_dir()
+    return directory.is_dir()
 
 
 def voice_save_outcome(library: Path, voice_id: str, *, overwrite: bool) -> VoiceSaveOutcome:
@@ -209,26 +131,6 @@ def require_voice_save(library: Path, voice_id: str, *, overwrite: bool) -> None
     """Refuse a save of an existing voice unless overwrite is set."""
     if voice_save_outcome(library, voice_id, overwrite=overwrite) == "refuse":
         raise VoiceAlreadyExistsError(voice_id)
-
-
-def save_voice_record(
-    library: Path,
-    voice_draft: VoiceDraft,
-    audio_data: np.ndarray,
-    sample_rate: int,
-    overwrite: bool = False,
-) -> VoiceRecord:
-    """Persist one reference voice and return the finalized record."""
-    require_voice_save(library, voice_draft.id, overwrite=overwrite)
-    voice_directory = _voice_directory(library, voice_draft.id)
-    staging_directory = _staging_directory(voice_directory.parent, prefix=f".{voice_draft.id}-staging-")
-    try:
-        finalized_record = _write_voice_directory(staging_directory, voice_draft, audio_data, sample_rate)
-        _publish_staged_voice_directory(staging_directory, voice_directory, overwrite=overwrite)
-    except OSError, ValidationError, VoicesError:
-        _cleanup_directory(staging_directory)
-        raise
-    return finalized_record
 
 
 def load_voice_record(library: Path, voice_id: str) -> VoiceRecord:
@@ -257,10 +159,10 @@ def _open_voice_asset(directory_fd: int, name: str, voice_id: str) -> BinaryIO:
 def load_voice_snapshot(library: Path, voice_id: str) -> VoiceSnapshot:
     """Read one anchored asset set, or fail before synthesis if an overwrite retires it."""
     try:
-        voice_directory = _voice_directory(library, voice_id)
+        directory = voice_directory(library, voice_id)
         with ExitStack() as stack:
             try:
-                directory_fd = os.open(voice_directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             except FileNotFoundError, NotADirectoryError:
                 raise VoiceNotFoundError(f"Voice '{voice_id}' not found.") from None
             stack.callback(os.close, directory_fd)
@@ -317,11 +219,3 @@ def list_voice_records(library: Path) -> list[VoiceRecord]:
         raise LibraryIntegrityError(f"Voice library '{library}' contains invalid entries:\n{issue_list}")
     records.sort(key=lambda item: (item[0].created_at, item[1], item[0].id))
     return [record for record, _metadata_mtime in records]
-
-
-def delete_voice_record(library: Path, voice_id: str) -> None:
-    """Delete one saved voice directory."""
-    voice_directory = _voice_directory(library, voice_id)
-    if not voice_directory.is_dir():
-        raise VoiceNotFoundError(f"Voice '{voice_id}' not found.")
-    shutil.rmtree(voice_directory)

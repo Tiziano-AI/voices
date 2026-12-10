@@ -3,14 +3,13 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
-from helpers import MOCK_AUDIO, make_design_draft, make_design_record, seed_voice
+from helpers import MOCK_AUDIO, make_design_draft, make_design_record, save_voice, seed_voice
 from typer.testing import CliRunner
 
 from voices.catalog import MAC
 from voices.cli import app
 from voices.cli_diagnostics import _readiness_value
 from voices.cli_support import select_voice_id
-from voices.store.library_store import save_voice_record
 
 runner = CliRunner()
 
@@ -38,7 +37,7 @@ def test_list_shows_full_description(tmp_path):
         "Calm documentary narrator with measured pacing, clean diction, and quiet authority that keeps "
         "the rhythm steady through long passages without sounding detached. SentinelTail"
     )
-    save_voice_record(
+    save_voice(
         lib,
         make_design_draft("long_voice", instruct=description),
         MOCK_AUDIO,
@@ -152,13 +151,13 @@ def test_say_empty_library_guidance_mentions_all_creation_paths(tmp_path):
 
 def test_say_default_voice_uses_latest_same_timestamp_save(tmp_path):
     lib = tmp_path / "voices"
-    save_voice_record(
+    save_voice(
         lib,
         make_design_draft("zulu", created_at="2026-04-08T12:00:00Z"),
         MOCK_AUDIO,
         24000,
     )
-    save_voice_record(
+    save_voice(
         lib,
         make_design_draft("alpha", created_at="2026-04-08T12:00:00Z"),
         MOCK_AUDIO,
@@ -198,7 +197,7 @@ def test_show_json_rejects_invalid_voice_id_with_error_payload(tmp_path):
 def test_list_json_filters_and_limits(tmp_path):
     lib = tmp_path / "voices"
     seed_voice(lib, "noir_voice")
-    save_voice_record(lib, make_design_draft("bright_voice", language="Italian"), MOCK_AUDIO, 24000)
+    save_voice(lib, make_design_draft("bright_voice", language="Italian"), MOCK_AUDIO, 24000)
 
     result = runner.invoke(
         app,

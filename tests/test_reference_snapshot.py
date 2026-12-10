@@ -12,20 +12,20 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 from fakes.engine import FakeEngine, repinned
-from helpers import MOCK_AUDIO, make_design_draft, seed_voice
+from helpers import MOCK_AUDIO, make_design_draft, save_voice, seed_voice
 
 from voices.adapter import mlx_engine, mlx_qwen, mlx_runtime
 from voices.adapter.mlx_engine import MlxEngine
 from voices.catalog import MAC
 from voices.domain.errors import InputConflictError, InvalidVoiceEntryError
 from voices.domain.speech_contracts import SpeechModelIdentity, SpeechReferenceIdentity
-from voices.store import library_store
-from voices.store.output_store import output_artifact_for_name, save_existing_output
+from voices.store import library_store, publication
+from voices.store.output_store import output_artifact_for_name
 from voices.workflow import synthesize_voice
 
 
 def overwrite(library, text="Reference B."):
-    return library_store.save_voice_record(
+    return save_voice(
         library, make_design_draft(reference_text=text), np.full(2400, 0.25, dtype=np.float32), 24000, overwrite=True
     )
 
@@ -47,13 +47,25 @@ import sys
 from pathlib import Path
 import numpy as np
 from voices.domain.contracts import VoiceDraft
-from voices.store.library_store import save_voice_record
+from voices.store import publication
+from voices.store.library_store import encode_wav, finalize_voice_record
 draft = VoiceDraft.model_validate_json(sys.argv[2])
-save_voice_record(Path(sys.argv[1]), draft, np.full(2400, .25, dtype=np.float32), 24000, overwrite=True)
+wav = encode_wav(np.full(2400, .25, dtype=np.float32), 24000)
+record = finalize_voice_record(draft, wav)
+publication.publish_voice(Path(sys.argv[1]), record, wav, overwrite=True, publication_id=sys.argv[3])
 """
                 draft = make_design_draft(reference_text="Reference B.")
                 subprocess.run(
-                    [sys.executable, "-c", code, str(library), draft.model_dump_json()], check=True, timeout=20
+                    [
+                        sys.executable,
+                        "-c",
+                        code,
+                        str(library),
+                        draft.model_dump_json(),
+                        publication.new_publication_id(),
+                    ],
+                    check=True,
+                    timeout=20,
                 )
             else:
                 overwrite(library)
@@ -146,7 +158,7 @@ def test_capture_closes_every_descriptor_on_success_and_failure(tmp_path, monkey
 
 def test_same_audio_with_changed_transcript_has_distinct_identity(tmp_path):
     first = seed_voice(tmp_path)
-    second = library_store.save_voice_record(
+    second = save_voice(
         tmp_path, make_design_draft(reference_text="A corrected transcript."), MOCK_AUDIO, 24000, overwrite=True
     )
     assert first.reference_sha256 == second.reference_sha256
@@ -201,8 +213,10 @@ def test_capture_survives_lock_wait_overwrite_and_exports_original_bytes(tmp_pat
     preview_path = tmp_path / "preview.wav"
     library_store.write_wav(preview_path, generated.audio, generated.sample_rate)
     preview_bytes = preview_path.read_bytes()
-    library_store.delete_voice_record(library, "test_voice")
-    path = save_existing_output(outputs, generated.output_draft, preview_path)
+    publication.delete_voice(library, "test_voice", publication_id=publication.new_publication_id())
+    path = publication.publish_render(
+        outputs, generated.output_draft, preview_bytes, publication_id=publication.new_publication_id()
+    ).wav_path
     assert path.read_bytes() == preview_bytes
     artifact = output_artifact_for_name(outputs, "test_voice", path.name)
     assert artifact.record.reference_sha256 == original.reference_sha256
@@ -223,9 +237,7 @@ def test_preconditions_refuse_changed_inputs_before_runtime_observation(tmp_path
     if change == "audio":
         overwrite(tmp_path, original.reference_text)
     elif change == "transcript":
-        library_store.save_voice_record(
-            tmp_path, make_design_draft(reference_text="Different words."), MOCK_AUDIO, 24000, overwrite=True
-        )
+        save_voice(tmp_path, make_design_draft(reference_text="Different words."), MOCK_AUDIO, 24000, overwrite=True)
     engine = MlxEngine(repinned("base", revision="d" * 40) if change == "model" else MAC)
     observe = MagicMock(side_effect=AssertionError("no runtime admission on conflict"))
     monkeypatch.setattr(mlx_engine, "get_runtime_identity", observe)

@@ -1,7 +1,6 @@
 """Exact preview publication through the real local edge and output store."""
 
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -13,7 +12,7 @@ from helpers import MOCK_AUDIO, seed_voice
 from voices.catalog import MAC
 from voices.edge.app import create_edge_app
 from voices.runtime_identity import RuntimeIdentity
-from voices.store import output_store
+from voices.store import durable
 from voices.workflow import synthesize_voice
 
 
@@ -123,15 +122,18 @@ def test_export_uses_output_root_safety_boundary(studio, tmp_path):
 def test_partial_copy_failure_cleans_staging_and_keeps_preview_retryable(studio, monkeypatch):
     client, context, _voice, _identity, _engine = studio
     clip = preview(client)
-    copy = output_store.shutil.copyfile
+    write_file = durable.write_file
 
-    def fail_copy(_source, destination):
-        Path(destination).write_bytes(b"partial")
-        raise OSError("synthetic copy failure")
+    def fail_wav_copy(dir_fd, name, data):
+        if name.endswith(".wav"):
+            write_file(dir_fd, name, data[:16])
+            raise OSError("synthetic copy failure")
+        write_file(dir_fd, name, data)
 
-    monkeypatch.setattr(output_store.shutil, "copyfile", fail_copy)
+    monkeypatch.setattr(durable, "write_file", fail_wav_copy)
     with pytest.raises(OSError, match="synthetic copy failure"):
         client.post(f"/api/previews/{clip['token']}/export")
     assert [path.name for path in (context.out_dir / "test_voice").iterdir()] == [".render.lock"]
-    monkeypatch.setattr(output_store.shutil, "copyfile", copy)
+    assert [path.name for path in (context.out_dir / ".publications").iterdir()] == [".lock"]
+    monkeypatch.setattr(durable, "write_file", write_file)
     assert client.post(f"/api/previews/{clip['token']}/export").status_code == 200

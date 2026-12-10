@@ -16,8 +16,8 @@ import numpy as np
 from voices.config import FALLBACK_SAMPLE_RATE
 from voices.domain.contracts import OutputDraft
 from voices.domain.errors import PreviewStorageError, VoiceNotFoundError
+from voices.store import publication
 from voices.store.library_store import write_wav
-from voices.store.output_store import save_existing_output
 
 
 def default_spool_parent() -> Path:
@@ -234,7 +234,9 @@ class StudioAssetStore:
             existing = self._preview_exports.get(token)
             if existing is not None:
                 return existing
-            exported = save_existing_output(out_dir, draft, audio_path)
+            exported = publication.publish_render(
+                out_dir, draft, audio_path.read_bytes(), publication_id=publication.new_publication_id()
+            ).wav_path
             self._preview_exports[token] = exported
             return exported
 

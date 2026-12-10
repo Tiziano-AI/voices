@@ -17,7 +17,8 @@ from voices.cli_support import EMPTY_LIBRARY_GUIDANCE, LibraryOption, console, r
 from voices.config import get_library_path
 from voices.domain.contracts import VoiceRecord, require_optional_supported_language
 from voices.domain.errors import InvalidInputError, VoiceNotFoundError
-from voices.store.library_store import delete_voice_record, list_voice_records, load_voice_record
+from voices.store import publication
+from voices.store.library_store import list_voice_records, load_voice_record
 
 
 def register_library_commands(root: typer.Typer) -> None:
@@ -128,7 +129,7 @@ def register_library_commands(root: typer.Typer) -> None:
                     return
                 console.print(f"[yellow]Would delete:[/] {voice_id}")
                 return
-            delete_voice_record(lib, voice_id)
+            publication.delete_voice(lib, voice_id, publication_id=publication.new_publication_id())
             if context.json_output:
                 emit_json(payload)
                 return

@@ -1,0 +1,132 @@
+"""The four publications the crash tests stop at every effect: a render, a new voice, an overwrite and a delete."""
+
+import shutil
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+from helpers import make_design_draft, save_voice
+
+from voices.catalog import MAC
+from voices.domain.contracts import OutputDraft
+from voices.runtime_identity import RuntimeIdentity
+from voices.store import publication
+from voices.store.library_store import encode_wav, finalize_voice_record, list_voice_records
+from voices.store.output_store import list_output_artifacts
+
+PUBLICATION_ID = "job-7.2"  # Shaped like a job stage's id, <job>.<stage>.
+VOICE_ID = "test_voice"
+RENDER_TIMESTAMP = "20261210T120000Z"
+NEW_AUDIO = np.linspace(-0.5, 0.5, 2400, dtype=np.float32)
+
+
+def render_draft(text: str = "Hello from the publication test.") -> OutputDraft:
+    return OutputDraft(
+        voice_id=VOICE_ID,
+        created_at="2026-12-10T12:00:00Z",
+        language="English",
+        base_model_id=MAC.pins["base"].model_id,
+        base_model_revision=MAC.pins["base"].revision,
+        runtime=RuntimeIdentity(
+            python="test-python",
+            executable="/test/python",
+            platform="test-platform",
+            voices_version="test-version",
+            source_sha256="b" * 64,
+            packages={"mlx-audio": "test-version"},
+        ),
+        text=text,
+        reference_voice_id=VOICE_ID,
+        reference_sha256="a" * 64,
+        reference_text_sha256="c" * 64,
+    )
+
+
+@dataclass(frozen=True)
+class Scenario:
+    """One publication, the root it changes, and what readers of that root see."""
+
+    name: str
+    root_name: str
+    prepare: Callable[[Path], None]
+    act: Callable[[Path, bool], object]
+    view: Callable[[Path], list[str]]
+
+    def root(self, base: Path) -> Path:
+        return base / self.root_name
+
+    def fresh_copy(self, template: Path, destination: Path) -> Path:
+        """Copy the prepared old state, so every run starts from the same disk."""
+        shutil.copytree(template, destination, symlinks=True)
+        return destination
+
+
+def _render_prepare(base: Path) -> None:
+    wav = encode_wav(np.full(1200, 0.25, dtype=np.float32), 24000)
+    publication.publish_render(base / "outputs", render_draft("An earlier take."), wav, publication_id="earlier")
+
+
+def _render_act(base: Path, keep_receipt: bool) -> object:
+    wav = encode_wav(NEW_AUDIO, 24000)
+    return publication.publish_render(
+        base / "outputs", render_draft(), wav, publication_id=PUBLICATION_ID, keep_receipt=keep_receipt
+    )
+
+
+def _render_view(root: Path) -> list[str]:
+    return [artifact.sidecar_path.name for artifact in list_output_artifacts(root, VOICE_ID)]
+
+
+def _voice_act(*, overwrite: bool, reference_text: str) -> Callable[[Path, bool], object]:
+    def act(base: Path, keep_receipt: bool) -> object:
+        wav = encode_wav(NEW_AUDIO, 24000)
+        record = finalize_voice_record(make_design_draft(VOICE_ID, reference_text=reference_text), wav)
+        return publication.publish_voice(
+            base / "library",
+            record,
+            wav,
+            overwrite=overwrite,
+            publication_id=PUBLICATION_ID,
+            keep_receipt=keep_receipt,
+        )
+
+    return act
+
+
+def _library_with(*voice_ids: str) -> Callable[[Path], None]:
+    def prepare(base: Path) -> None:
+        for voice_id in voice_ids:
+            save_voice(base / "library", make_design_draft(voice_id, reference_text=f"Original {voice_id}."))
+
+    return prepare
+
+
+def _delete_act(base: Path, keep_receipt: bool) -> object:
+    return publication.delete_voice(
+        base / "library", VOICE_ID, publication_id=PUBLICATION_ID, keep_receipt=keep_receipt
+    )
+
+
+def _library_view(root: Path) -> list[str]:
+    return [f"{record.id}: {record.reference_text}" for record in list_voice_records(root)]
+
+
+SCENARIOS = [
+    Scenario("render", "outputs", _render_prepare, _render_act, _render_view),
+    Scenario(
+        "new_voice",
+        "library",
+        _library_with("other_voice"),
+        _voice_act(overwrite=False, reference_text="A brand new voice."),
+        _library_view,
+    ),
+    Scenario(
+        "overwrite",
+        "library",
+        _library_with(VOICE_ID, "other_voice"),
+        _voice_act(overwrite=True, reference_text="The replacement voice."),
+        _library_view,
+    ),
+    Scenario("delete", "library", _library_with(VOICE_ID, "other_voice"), _delete_act, _library_view),
+]

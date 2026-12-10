@@ -45,7 +45,7 @@ Python manifests/lock and `web/package.json`/`web/pnpm-lock.yaml` own dependency
 | Alignment contract | `voices.domain.alignment_contracts` | Own audio/text/model identity, word timings, and explicit non-verification semantics. |
 | Transcription contract | `voices.domain.transcription_contracts`, `voices.domain.audio_contracts` | Recognized text/model/runtime; shared audio identity. No library writes. |
 | Audio adapter | `voices.adapter.ffmpeg_audio` | Owns import normalization, bounded upload decoding and FFmpeg microphone capture. |
-| Stores | `voices.store.library_store`, `voices.store.output_store` | Own schema-v2 voice assets and render artifact writes, reads, and path lookup. |
+| Stores | `voices.store.{library_store,output_store}`, `voices.store.publication` | Read and locate schema-v2 voices and renders; `publication` makes every write and delete. |
 | Workflows | `voices.workflow.design_voice`, `voices.workflow.clone_voice`, `voices.workflow.synthesize_voice`, `voices.workflow.align_speech`, `voices.workflow.transcribe_speech` | Own design, clone review/save (uploads via the bounded decoder), synthesis, supplied-text alignment, and independent audio-only recognition. |
 | Operator skill | `skills/voices-local-studio` | One canonical skill for portable/Claude plugins and explicit standalone sync; dev/release proof stays in docs/devtools. |
 | Public archives | `devtools/export_public.py`, `devtools/public-source-files.txt` | Export only named regular blobs from HEAD, excluding history, local state, historical release records and unadmitted media. |
@@ -91,13 +91,9 @@ The Vite license report travels with the bundle in wheel and sdist.
 
 The disk contract owns `reference.wav` and `reference.txt`. `voice.json` does not duplicate those fixed filenames.
 
-Persisted voice saves are staged inside the canonical library parent and swap into `~/.voices/<voice_id>/` only after `reference.wav`, `reference.txt`, and `voice.json` are durable. Overwrite never deletes the previous saved voice before the replacement is durable.
-
-Saved-library entries are real directories under the canonical library root. Symlinked voice directories are invalid for load, save, overwrite, and delete. Assets are regular files only. Missing assets, malformed metadata, mismatches, directories in place of files, or symlinked assets are corruption and fail closed.
+Every non-hidden library entry is a real voice directory, never skipped: a symlink, file or device at `~/.voices/<voice_id>` is corruption for reads and an invalid save, overwrite or delete target. Assets are regular files only. Missing assets, malformed metadata, mismatches, directories in place of files, or symlinked assets are corruption and fail closed.
 
 `load_voice_snapshot` owns coherent descriptor-based capture through consumption; HTTP audition returns captured bytes too. See [performance identity](docs/performance-identity.md).
-
-Non-hidden occupants at `~/.voices/<voice_id>` must be real directories. A plain file, device, or other non-directory entry at that canonical path is library corruption during reads and an invalid overwrite target during saves. The library never silently skips those occupants.
 
 ### Render output sidecar
 
@@ -105,9 +101,13 @@ Sidecars retain schema v2: `voice_id`, `created_at`, `language`, `base_model_id`
 
 No persisted output metadata stores fake relative paths back to the voice library.
 
-Output basenames are `<timestamp>__<slug>`, with `-2`, `-3`, etc. for collisions. The store reserves WAV and JSON names together; an orphan sidecar is a collision, not overwriteable debris.
+Output basenames are `<timestamp>__<slug>`, with `-2`, `-3`, etc. for collisions, concurrent renders included. The store reserves WAV and JSON names together; an orphan sidecar is a collision, not overwriteable debris.
 
-Render publication is serialized per `./outputs/<voice_id>/`; concurrent renders reserve one basename and publish either `<timestamp>__<slug>.{wav,json}` or the next `-N` pair. Sidecar names and `output_audio` must be matching canonical basenames. The output root, per-voice directory, and requested file must be real local paths; symlinks, non-directory owners, broken symlinks, and noncanonical artifact names fail closed.
+Sidecar names and `output_audio` must be matching canonical basenames. The output root, per-voice directory, and requested file must be real local paths; symlinks, non-directory owners, broken symlinks, and noncanonical artifact names fail closed.
+
+### Publication
+
+`voices.store.publication` makes every save, overwrite, delete, render and export. Under the root's `.publications/` lock it stages hidden `.<publication_id>.*` names, flushes them and journals `committing` (the commit point); one rename then installs a voice (an overwrite first moves the old aside, briefly leaving the id absent) or two no-clobber links show a render pair. Each publication and `recover()` finish committed work, undo the rest and refuse names they did not write; with `keep_receipt` a repeated id returns its first result. Its module docstrings give each exact sequence.
 
 ## CLI projection contracts
 

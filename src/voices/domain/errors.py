@@ -91,6 +91,20 @@ class LibraryIntegrityError(VoicesError):
     exit_code = EXIT_INTERNAL
 
 
+class PublicationConflictError(VoicesError):
+    """A publication did not happen: its id was reused for other content, or its target changed under it."""
+
+    code = "publication_conflict"
+    exit_code = EXIT_INPUT
+
+
+class PublicationRecoveryError(VoicesError):
+    """An unfinished publication cannot be finished or undone without touching what it did not write."""
+
+    code = "publication_unrecoverable"
+    exit_code = EXIT_INTERNAL
+
+
 class GenerationError(VoicesError):
     """Voice generation failed after entering the MLX runtime boundary."""
 

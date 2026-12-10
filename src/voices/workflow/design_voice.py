@@ -18,7 +18,8 @@ from voices.domain.contracts import (
 )
 from voices.domain.engine_contracts import Engine
 from voices.domain.errors import InvalidInputError, VoicesError
-from voices.store.library_store import require_voice_save, save_voice_record
+from voices.store import publication
+from voices.store.library_store import encode_wav, finalize_voice_record, require_voice_save
 from voices.util.slug import display_name_from_voice_id
 from voices.util.timestamps import utc_now
 
@@ -87,12 +88,13 @@ def save_prepared_designed_voice(
     overwrite: bool,
 ) -> VoiceRecord:
     """Persist a prepared design voice after the caller's final cancellation gate."""
-    return save_voice_record(
-        library=library,
-        voice_draft=prepared.voice_draft,
-        audio_data=prepared.audio_data,
-        sample_rate=prepared.sample_rate,
+    reference_wav = encode_wav(prepared.audio_data, prepared.sample_rate)
+    return publication.publish_voice(
+        library,
+        finalize_voice_record(prepared.voice_draft, reference_wav),
+        reference_wav,
         overwrite=overwrite,
+        publication_id=publication.new_publication_id(),
     )
 
 

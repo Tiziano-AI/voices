@@ -33,7 +33,7 @@ from voices.edge.contracts import (
 )
 from voices.edge.errors import edge_payload_for_error
 from voices.edge.storage import StudioAssetStore
-from voices.store.library_store import delete_voice_record as delete_persisted_voice
+from voices.store import publication
 from voices.store.library_store import list_voice_records, load_voice_record, load_voice_snapshot, voice_save_outcome
 from voices.util.prompt_loader import load_prompts
 from voices.workflow.clone_voice import (
@@ -397,7 +397,7 @@ def save_clone_from_review(context: StudioContext, request: CloneSaveRequest) ->
 
 def delete_voice(context: StudioContext, voice_id: str) -> None:
     """Delete one saved voice from the library."""
-    delete_persisted_voice(context.library, voice_id)
+    publication.delete_voice(context.library, voice_id, publication_id=publication.new_publication_id())
 
 
 def reference_audio_bytes(library: Path, voice_id: str) -> bytes:

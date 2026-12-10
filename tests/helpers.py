@@ -11,7 +11,8 @@ from voices.domain.contracts import (
     VoiceDraft,
     VoiceRecord,
 )
-from voices.store.library_store import save_voice_record
+from voices.store import publication
+from voices.store.library_store import encode_wav, finalize_voice_record
 
 MOCK_AUDIO = np.zeros(2400, dtype=np.float32)
 LONG_MOCK_AUDIO = np.zeros(96000, dtype=np.float32)
@@ -114,11 +115,22 @@ def make_design_record(voice_id: str = "test_voice") -> VoiceRecord:
     )
 
 
+def save_voice(
+    lib: Path, draft: VoiceDraft, audio: np.ndarray = MOCK_AUDIO, sample_rate: int = 24000, *, overwrite: bool = False
+) -> VoiceRecord:
+    """Publish one voice from a draft and audio, as the design and clone workflows do."""
+    wav = encode_wav(audio, sample_rate)
+    record = finalize_voice_record(draft, wav)
+    return publication.publish_voice(
+        lib, record, wav, overwrite=overwrite, publication_id=publication.new_publication_id()
+    )
+
+
 def seed_voice(lib: Path, voice_id: str = "test_voice") -> VoiceRecord:
     """Create a design voice on disk without invoking a model."""
-    return save_voice_record(lib, make_design_draft(voice_id), MOCK_AUDIO, 24000)
+    return save_voice(lib, make_design_draft(voice_id))
 
 
 def seed_clone_voice(lib: Path, voice_id: str = "test_voice") -> VoiceRecord:
     """Create a cloned voice on disk without invoking ffmpeg."""
-    return save_voice_record(lib, make_clone_draft(voice_id), MOCK_AUDIO, 24000)
+    return save_voice(lib, make_clone_draft(voice_id))

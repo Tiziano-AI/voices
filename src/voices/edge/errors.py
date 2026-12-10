@@ -15,6 +15,8 @@ from voices.domain.errors import (
     MissingDependencyError,
     OperationCancelledError,
     PreviewStorageError,
+    PublicationConflictError,
+    PublicationRecoveryError,
     VoiceAlreadyExistsError,
     VoiceNotFoundError,
     VoicesError,
@@ -36,7 +38,16 @@ def edge_status_for_error(error: VoicesError) -> int:
         return status.HTTP_400_BAD_REQUEST
     if isinstance(error, VoiceNotFoundError):
         return status.HTTP_404_NOT_FOUND
-    if isinstance(error, (InputConflictError, LibraryIntegrityError, InvalidVoiceEntryError)):
+    if isinstance(
+        error,
+        (
+            InputConflictError,
+            LibraryIntegrityError,
+            InvalidVoiceEntryError,
+            PublicationConflictError,
+            PublicationRecoveryError,
+        ),
+    ):
         return status.HTTP_409_CONFLICT
     if isinstance(
         error, (MissingDependencyError, AudioConversionError, GenerationError, EngineStoppedError, PreviewStorageError)

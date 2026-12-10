@@ -10,11 +10,18 @@ from voices.catalog import MAC
 from voices.domain.contracts import OutputDraft, OutputRecord
 from voices.domain.errors import InvalidInputError, InvalidOutputEntryError
 from voices.runtime_identity import RuntimeIdentity
-from voices.store.output_store import list_output_artifacts, output_artifact_for_name, save_rendered_output
+from voices.store import durable, publication, publication_render
+from voices.store.library_store import encode_wav
+from voices.store.output_store import list_output_artifacts, output_artifact_for_name
 
 
 def _make_audio() -> np.ndarray:
     return np.random.default_rng(42).uniform(-0.5, 0.5, 2400).astype(np.float32)
+
+
+def render_pair(out_dir: Path, draft: OutputDraft, audio: np.ndarray, sample_rate: int) -> Path:
+    wav = encode_wav(audio, sample_rate)
+    return publication.publish_render(out_dir, draft, wav, publication_id=publication.new_publication_id()).wav_path
 
 
 def _draft() -> OutputDraft:
@@ -54,7 +61,7 @@ def _record_payload(output_audio: str) -> dict[str, object]:
 
 
 def test_save_output(tmp_path):
-    wav_path = save_rendered_output(tmp_path / "outputs", _draft(), _make_audio(), 24000)
+    wav_path = render_pair(tmp_path / "outputs", _draft(), _make_audio(), 24000)
 
     sidecar = wav_path.with_suffix(".json")
     payload = json.loads(sidecar.read_text(encoding="utf-8"))
@@ -104,7 +111,7 @@ def test_save_output_rejects_symlinked_output_directory(tmp_path):
     (out_dir / "test_voice").symlink_to(outside_dir, target_is_directory=True)
 
     with pytest.raises(InvalidInputError, match="output voice id"):
-        save_rendered_output(out_dir, _draft(), _make_audio(), 24000)
+        render_pair(out_dir, _draft(), _make_audio(), 24000)
 
 
 def test_save_output_rejects_symlinked_output_root(tmp_path):
@@ -114,7 +121,7 @@ def test_save_output_rejects_symlinked_output_root(tmp_path):
     out_dir.symlink_to(real_root, target_is_directory=True)
 
     with pytest.raises(InvalidInputError, match="Output root"):
-        save_rendered_output(out_dir, _draft(), _make_audio(), 24000)
+        render_pair(out_dir, _draft(), _make_audio(), 24000)
 
 
 def test_save_output_rejects_non_directory_output_root(tmp_path):
@@ -122,7 +129,7 @@ def test_save_output_rejects_non_directory_output_root(tmp_path):
     out_dir.write_text("not a directory", encoding="utf-8")
 
     with pytest.raises(InvalidInputError, match="Output root must be a directory"):
-        save_rendered_output(out_dir, _draft(), _make_audio(), 24000)
+        render_pair(out_dir, _draft(), _make_audio(), 24000)
 
 
 def test_save_output_rejects_non_directory_output_voice_path(tmp_path):
@@ -131,66 +138,60 @@ def test_save_output_rejects_non_directory_output_voice_path(tmp_path):
     (out_dir / "test_voice").write_text("not a directory", encoding="utf-8")
 
     with pytest.raises(InvalidInputError, match="path must be a directory"):
-        save_rendered_output(out_dir, _draft(), _make_audio(), 24000)
+        render_pair(out_dir, _draft(), _make_audio(), 24000)
 
 
 def test_save_output_rejects_broken_symlink_artifact_name(tmp_path, monkeypatch):
-    import voices.store.output_store as output_store
-
     out_dir = tmp_path / "outputs"
     target_dir = out_dir / "test_voice"
     target_dir.mkdir(parents=True)
     (target_dir / "20260408T120000Z__hello-world.wav").symlink_to(tmp_path / "missing.wav")
-    monkeypatch.setattr(output_store, "utc_now_compact", lambda: "20260408T120000Z")
+    monkeypatch.setattr(publication_render, "utc_now_compact", lambda: "20260408T120000Z")
 
     with pytest.raises(InvalidInputError, match="Output artifact path"):
-        save_rendered_output(out_dir, _draft(), _make_audio(), 24000)
+        render_pair(out_dir, _draft(), _make_audio(), 24000)
 
 
 def test_save_output_treats_orphan_sidecar_as_collision(tmp_path, monkeypatch):
-    import voices.store.output_store as output_store
-
     out_dir = tmp_path / "outputs"
     target_dir = out_dir / "test_voice"
     target_dir.mkdir(parents=True)
     orphan_sidecar = target_dir / "20260408T120000Z__hello-world.json"
     orphan_sidecar.write_text('{"old": true}\n', encoding="utf-8")
-    monkeypatch.setattr(output_store, "utc_now_compact", lambda: "20260408T120000Z")
+    monkeypatch.setattr(publication_render, "utc_now_compact", lambda: "20260408T120000Z")
 
-    wav_path = save_rendered_output(out_dir, _draft(), _make_audio(), 24000)
+    wav_path = render_pair(out_dir, _draft(), _make_audio(), 24000)
 
     assert wav_path.name == "20260408T120000Z__hello-world-2.wav"
     assert json.loads(orphan_sidecar.read_text(encoding="utf-8")) == {"old": True}
 
 
 def test_concurrent_render_publication_uses_unique_suffixes(tmp_path, monkeypatch):
-    import voices.store.output_store as output_store
-
     out_dir = tmp_path / "outputs"
     draft = _draft()
     first_write_started = Event()
     release_first_write = Event()
     first_write_blocked = False
-    original_write_wav = output_store.write_wav
+    write_file = durable.write_file
     results: list[Path] = []
     failures: list[Exception] = []
 
-    def blocked_write_wav(path: Path, audio_data: np.ndarray, sample_rate: int) -> None:
+    def blocked_write_file(dir_fd: int, name: str, data: bytes) -> None:
         nonlocal first_write_blocked
-        if not first_write_blocked:
+        if name.endswith(".wav") and not first_write_blocked:
             first_write_blocked = True
             first_write_started.set()
             assert release_first_write.wait(5)
-        original_write_wav(path, audio_data, sample_rate)
+        write_file(dir_fd, name, data)
 
     def render() -> None:
         try:
-            results.append(save_rendered_output(out_dir, draft, _make_audio(), 24000))
+            results.append(render_pair(out_dir, draft, _make_audio(), 24000))
         except Exception as error:  # pragma: no cover - surfaced below
             failures.append(error)
 
-    monkeypatch.setattr(output_store, "utc_now_compact", lambda: "20260408T120000Z")
-    monkeypatch.setattr(output_store, "write_wav", blocked_write_wav)
+    monkeypatch.setattr(publication_render, "utc_now_compact", lambda: "20260408T120000Z")
+    monkeypatch.setattr(durable, "write_file", blocked_write_file)
 
     first_thread = Thread(target=render)
     first_thread.start()

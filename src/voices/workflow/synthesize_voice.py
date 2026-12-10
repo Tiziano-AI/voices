@@ -18,8 +18,8 @@ from voices.domain.engine_contracts import Engine
 from voices.domain.errors import InputConflictError
 from voices.domain.revisions import require_model_revision
 from voices.domain.speech_contracts import SpeechModelIdentity, SpeechReferenceIdentity
-from voices.store.library_store import load_voice_snapshot
-from voices.store.output_store import save_rendered_output
+from voices.store import publication
+from voices.store.library_store import encode_wav, load_voice_snapshot
 from voices.util.timestamps import utc_now
 
 
@@ -148,9 +148,9 @@ def render_speech(
         engine=engine,
         compute=compute,
     )
-    return save_rendered_output(
-        out_dir=out_dir,
-        output_draft=generated.output_draft,
-        audio_data=generated.audio,
-        sample_rate=generated.sample_rate,
-    )
+    return publication.publish_render(
+        out_dir,
+        generated.output_draft,
+        encode_wav(generated.audio, generated.sample_rate),
+        publication_id=publication.new_publication_id(),
+    ).wav_path

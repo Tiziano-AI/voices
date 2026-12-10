@@ -333,13 +333,15 @@ def _live(notice: dict[str, Any], state: State) -> bool:
 
 
 def _alive(pid: int) -> bool:
+    """Whether ``pid`` runs; an exited child not yet reaped (a zombie) does not, as the host reads ``/proc``."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         pass
-    return True
+    done = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    return done.returncode == 0 and not done.stdout.strip().startswith("Z")
 
 
 def _process(pid: int) -> tuple[int, int] | None:

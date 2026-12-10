@@ -137,13 +137,14 @@ def test_status_and_doctor_say_which_origin_the_running_studio_admits_and_which_
     assert run("service", "status")[1]["public_origin"] == {"admitted": ORIGIN, "unit": ORIGIN}
     assert f"Public origin: {ORIGIN}; besides 127.0.0.1 and localhost." in said("service", "status")[1]
 
-    status, lines = said("service", "install")  # While it runs: the running service keeps what it started with.
+    # Reinstalling while active is refused so the unit cannot change while the service can create grants.
+    status, doc = run("service", "install")
+    assert status == 2 and doc["error"]["code"] == "service_running"
+    assert "`voices service stop`" in doc["error"]["message"]
 
-    assert status == 0
-    assert lines[2] == (
-        "The running service keeps what it was started with: `voices service stop`, then `voices service start`, "
-        "applies this."
-    )
+    # If the unit file differs from what the running Studio admits, status and doctor show both.
+    spark.unit_file.write_text(spark.unit_file.read_text().replace(f" --public-origin {ORIGIN}", ""))
+    lines = said("service", "status")[1]
     restart = "`voices service stop`, then `voices service start`, applies it."
     assert f"From its next start the unit names none: {restart}" in lines
     monkeypatch.setattr("voices.cli_diagnostics.current_home", lambda: "spark")

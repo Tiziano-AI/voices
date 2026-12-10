@@ -151,9 +151,11 @@ def test_an_unanswering_manager_or_another_mount_view_refuses(tree: Tree) -> Non
     tree.cgroup("service", PID)
     tree.process("self", "service")
     silent = lambda: Unreadable("systemd cannot be asked about voices.service: Failed to connect to bus")  # noqa: E731
-    assert "Failed to connect" in (check_service_place(tree.kernel, environ=_environ(), facts=silent, pid=PID) or "")
+    answer = check_service_place(tree.kernel, environ=_environ(), facts=silent, pid=PID)
+    assert isinstance(answer, Unreadable) and "Failed to connect" in answer.reason
     tree.mount(view="/user.slice")
-    assert check_service_place(tree.kernel, environ=_environ(), facts=Manager(), pid=PID) is not None
+    mount_refusal = check_service_place(tree.kernel, environ=_environ(), facts=Manager(), pid=PID)
+    assert isinstance(mount_refusal, str)
 
 
 def test_the_stop_time_command_acts_only_as_the_units_control_process(tree: Tree) -> None:

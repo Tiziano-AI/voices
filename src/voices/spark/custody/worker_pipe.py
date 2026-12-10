@@ -12,8 +12,10 @@ import os
 import selectors
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from typing import Final
 
+from voices.domain.errors import VoicesError
 from voices.spark.custody.launch import Launch
 from voices.spark.lane_setup import WorkerSetup
 from voices.spark.worker_root import TMP, prepare_root, worker_environment
@@ -123,25 +125,45 @@ class WorkerPipe:
 
 def start(launch: Launch, setup: WorkerSetup) -> WorkerPipe:
     """Start the admitted ``launch`` as ``setup`` says, on two fresh pipes, in a cleared private root."""
-    prepare_root(setup.root)
-    root = durable.open_directory(setup.root)
+    fds: list[int] = []
     try:
-        for name in _LEFTOVERS:
-            _empty(root, name)
-    finally:
-        os.close(root)
-    requests_read, requests = os.pipe()
-    frames, frames_write = os.pipe()
+        prepare_root(setup.root)
+        root = durable.open_directory(setup.root)
+        try:
+            for name in _LEFTOVERS:
+                _empty(root, name)
+        finally:
+            os.close(root)
+        env = worker_environment(setup.root)
+        requests_read, requests = os.pipe()
+        fds.extend((requests_read, requests))
+        frames, frames_write = os.pipe()
+        fds.extend((frames, frames_write))
+    except (VoicesError, OSError) as error:
+        for fd in fds:
+            with suppress(OSError):
+                os.close(fd)
+        launch.not_started(str(error))
+    except BaseException:
+        for fd in fds:
+            with suppress(OSError):
+                os.close(fd)
+        raise
     try:
         pid = launch.start(
-            setup.python, setup.main, str(setup.engines), cwd=setup.root, env=worker_environment(setup.root),
+            setup.python, setup.main, str(setup.engines), cwd=setup.root, env=env,
             stdin=requests_read, stdout=frames_write, stderr=setup.stderr, pass_fds=(setup.lock_fd,),
         )  # fmt: skip
     except BaseException:
         os.close(requests)
         os.close(frames)
         raise
-    return WorkerPipe(requests, frames, pid)
+    try:
+        return WorkerPipe(requests, frames, pid)
+    except BaseException:
+        os.close(requests)
+        os.close(frames)
+        raise
 
 
 def fatal(answer: Frame) -> bool:

@@ -51,11 +51,10 @@ Nothing here imports Torch or MLX, and nothing outside the service/settle custod
 
 ## Stop
 
-On `SIGTERM` or `SIGINT`, `voices serve` stops admitting new work, calls `lane.stop()` (which sets the stopping flag
-without blocking), tells uvicorn to exit immediately without waiting for open requests or active jobs, says `stopping`,
-flushes stdio and exits `0` via `os._exit(0)`. The process's death is the cut-off: systemd then runs `ExecStopPost`
+On `SIGTERM` or `SIGINT`, `voices serve` exits `0` immediately via `os._exit(0)` without waiting for startup
+settlement, open requests or active jobs: the process's death is the cut-off, and systemd then runs `ExecStopPost`
 (`voices service settle --after-stop --within 25`), which kills every remaining branch in `C` (`cgroup.kill`), takes
-`model.lock`, proves `C` empty, releases or reconciles the grant and never fails the unit.
+`model.lock`, proves `C` empty, releases or reconciles the grant within `25 s` from entry and never fails the unit.
 
 ## Exit statuses
 
@@ -63,7 +62,7 @@ flushes stdio and exits `0` via `os._exit(0)`. The process's death is the cut-of
 | --- | --- | --- |
 | `0` | Stopped cleanly on `SIGTERM`/`SIGINT` | Done |
 | `78` | Refused (`service_refused`, incurable): wrong home; `voices serve` started outside `voices.service` or not alone in `C/service`; unsafe state/lock path (link, wrong type/owner/mode, permission denied); corrupt grant/settle record; invalid `--public-origin`; missing FFmpeg, speech engine, worker file (`main.py`/`engines.py`/`confine.py`), Studio bundle or incomplete/unrecorded/missing checkpoint | Not restarted (`RestartPreventExitStatus`) |
-| `75` | Retryable (`spark_state_unavailable`): transient I/O/disk/lock error opening state, lock, grant/settle record or checkpoint tree cache; earlier instance still holding lock/cgroup or grant not yet confirmed released | Restarted |
+| `75` | Retryable (`spark_state_unavailable`): transient I/O/disk/lock error opening state, lock, grant/settle record or checkpoint tree cache; unreadable systemd manager/kernel identity evidence; earlier instance still holding lock/cgroup or grant not yet confirmed released | Restarted |
 | `70` | Deliberate custody exit: a slot command could not start or did not end within its bound, a lane thread died, or the grant record was replaced externally | Settled by `ExecStopPost`, then restarted |
 | `1` / `5` / other | Listener ended (`1`), port taken (`5`) or unexpected failure | Settled by `ExecStopPost`, then restarted |
 
@@ -91,10 +90,10 @@ or grant kept (`given_back: false`, with `grant`, `reason` and `recover` command
 
 ## The unit
 
-`voices service install` writes `$XDG_CONFIG_HOME/systemd/user/voices.service` atomically via an exclusive random
-temporary file without following symlinks, refusing non-regular/foreign targets and refusing to reinstall while any
-GPU grant is recorded. Each directive carries its reason as a comment above it (`tests/test_unit_text.py` pins the
-exact text).
+`voices service install` holds `model.lock` across its grant check and unit write, refusing while the service is active
+or any GPU grant is recorded, and writes `$XDG_CONFIG_HOME/systemd/user/voices.service` atomically via an exclusive
+random temporary file without following symlinks, refusing non-regular/foreign targets. Each directive carries its reason
+as a comment above it (`tests/test_unit_text.py` pins the exact text).
 
 | Directive | Value | Why |
 | --- | --- | --- |
@@ -112,17 +111,17 @@ exact text).
 
 `voices service install --public-origin https://studio.example.com` adds `--public-origin <origin>` to `ExecStart` so
 the Studio admits that one proxied `https://` origin while still binding only `127.0.0.1:8765`. Only one exact
-literal-safe `https://` origin is accepted (`invalid_input` exit `2` on `install`, exit `78` on `serve`). Reinstalling
-without `--public-origin` removes it; changes apply on the next `service stop` + `service start`. `status` and
-`doctor` report both `public_origin.admitted` and `public_origin.unit`.
+literal-safe `https://` origin is accepted (`invalid_input` exit `2` on `install`, exit `78` on `serve`). Stop the
+service before reinstalling to change or remove `--public-origin`. `status` and `doctor` report both
+`public_origin.admitted` and `public_origin.unit`.
 
 ## Commands
 
 All refuse on a Mac with `wrong_home` (exit `2`; `serve` exits `78`).
 
 - `voices serve [--public-origin URL]`: run the service (unit only; refuses `--json`).
-- `voices service install [--public-origin URL]`: write unit, `daemon-reload`, `enable`; refuses while a grant is
-  recorded (`grant_unsettled`, exit `5`).
+- `voices service install [--public-origin URL]`: take `model.lock`, verify the unit is stopped and no grant is
+  recorded (`service_running` exit `2` / `grant_unsettled` exit `5`), write unit, `daemon-reload`, `enable`.
 - `voices service start`: `reset-failed`, `start` (surfacing unit status text if `Type=notify` startup fails with exit
   `78`/`75`) and watch up to `10 s` for the listener to answer.
 - `voices service stop`: stop unit (triggering `ExecStopPost` settlement) and report status.
@@ -130,8 +129,9 @@ All refuse on a Mac with `wrong_home` (exit `2`; `serve` exits `78`).
 - `voices service settle [--within 25] [--after-stop]`: operator settle refuses while the service holds `model.lock`
   (`service_running`, exit `2`) and exits `5` (`grant_unsettled`) if kept; `--after-stop` is the unit's `ExecStopPost`
   caller (`C/.control`), refuses outside it (`service_control`, exit `5`) and exits `0` even when a grant stays kept.
-- `voices service uninstall`: stop unit; refuse if a grant stays recorded (`grant_unsettled`, exit `5`); else disable,
-  `reset-failed`, unlink and `daemon-reload`.
+- `voices service uninstall`: stop unit outside `model.lock` so `ExecStopPost` settles, then take `model.lock`, verify
+  stopped and no grant recorded (`service_running` exit `2` / `grant_unsettled` exit `5`), disable, `reset-failed`,
+  unlink and `daemon-reload`.
 - `voices release`: ask the running service to release the GPU once idle (`service_not_running`, exit `3` if stopped).
 
 ## Doctor

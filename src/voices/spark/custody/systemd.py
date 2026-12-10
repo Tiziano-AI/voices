@@ -64,10 +64,16 @@ class UnitFacts:
 Facts = Callable[[], "UnitFacts | Unreadable"]
 
 
-def unit_facts(run: Systemctl | None = None) -> UnitFacts | Unreadable:
+def unit_facts(run: Systemctl | None = None, *, timeout: float | None = None) -> UnitFacts | Unreadable:
     """Ask the user manager for the unit's main and control process and its invocation id; ``run`` is the seam
     (``systemctl.run_systemctl`` by default, as for :class:`~voices.spark.systemctl.UserUnit`)."""
-    ran = (run or systemctl.run_systemctl)(["show", UNIT, f"--property={','.join(_SHOWN)}"])
+    args = ["show", UNIT, f"--property={','.join(_SHOWN)}"]
+    if run is not None:
+        ran = run(args)
+    elif timeout is not None:
+        ran = systemctl.run_within(args, timeout)
+    else:
+        ran = systemctl.run_systemctl(args)
     if ran.status != 0:
         return Unreadable(f"systemd cannot be asked about {UNIT}: {ran.err or 'no reason given'}")
     shown = {key: value for key, _, value in (line.partition("=") for line in ran.out.splitlines())}
@@ -78,17 +84,17 @@ def unit_facts(run: Systemctl | None = None) -> UnitFacts | Unreadable:
 
 def check_service_place(
     kernel: Kernel, *, environ: Mapping[str, str] = os.environ, facts: Facts = unit_facts, pid: int | None = None
-) -> str | None:
-    """Why this process may not serve, or None: it must be in ``C/service`` by the kernel's record and its only member,
-    named by systemd's exec and invocation ids, and be the manager's main process of that invocation. Call it before
-    starting any helper."""
+) -> str | Unreadable | None:
+    """Why this process may not serve, :class:`Unreadable` when manager identity cannot be read for now, or None: it
+    must be in ``C/service`` by the kernel's record and its only member, named by systemd's exec and invocation ids,
+    and be the manager's main process of that invocation. Call it before starting any helper."""
     me = os.getpid() if pid is None else pid
     why = _placed(kernel, SERVICE, me, environ, alone=True)
     if why is None:
         answer = facts()
         if isinstance(answer, Unreadable):
-            why = answer.reason
-        elif answer.main_pid != me or answer.invocation != environ[_INVOCATION]:
+            return answer
+        if answer.main_pid != me or answer.invocation != environ[_INVOCATION]:
             why = f"systemd names process {answer.main_pid} of invocation {answer.invocation or 'none'} as its main"
     if why is None:
         return None
@@ -100,17 +106,17 @@ def check_service_place(
 
 def check_stop_post_place(
     kernel: Kernel, *, environ: Mapping[str, str] = os.environ, facts: Facts = unit_facts, pid: int | None = None
-) -> str | None:
-    """Why this process may not act as the unit's stop-time command, or None: it must be in ``C/.control`` by the
-    kernel's record, named by systemd's exec and invocation ids, and be the manager's control process of that
-    invocation. Only then may it kill what is left in ``C``."""
+) -> str | Unreadable | None:
+    """Why this process may not act as the unit's stop-time command, :class:`Unreadable` when manager identity cannot
+    be read for now, or None: it must be in ``C/.control`` by the kernel's record, named by systemd's exec and
+    invocation ids, and be the manager's control process of that invocation. Only then may it kill what is left."""
     me = os.getpid() if pid is None else pid
     why = _placed(kernel, CONTROL, me, environ, alone=False)
     if why is None:
         answer = facts()
         if isinstance(answer, Unreadable):
-            why = answer.reason
-        elif answer.control_pid != me or answer.invocation != environ[_INVOCATION]:
+            return answer
+        if answer.control_pid != me or answer.invocation != environ[_INVOCATION]:
             why = f"systemd names process {answer.control_pid} of invocation {answer.invocation or 'none'} as its own"
     if why is None:
         return None

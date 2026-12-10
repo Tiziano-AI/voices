@@ -23,6 +23,7 @@ key's receipt. No receipt is dropped before its own time, so while ``JobLimits.r
 time is up make room, and past the bounds new work is refused instead.
 """
 
+import errno
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -30,7 +31,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from voices.domain.errors import JobQueueFullError, JobRecordError
+from voices.domain.errors import JobNotFoundError, JobQueueFullError, JobRecordError
 from voices.jobs.book import JobBook
 from voices.jobs.model import FAILURE_RECORD_BYTES, Job
 from voices.jobs.receipts import MAX_RECEIPT_BYTES, receipt_bytes, receipt_name
@@ -85,7 +86,10 @@ class TakeRoom:
             reserved, _growing = self._reserved()
             shown = self._book.jobs()
             seen = {known.id for known in shown}
-            waiting = sum(arriving.open for job_id, arriving in reserved.items() if job_id not in seen)
+            unreadable = self._book.unreadable_jobs() - seen - reserved.keys()
+            waiting = sum(arriving.open for job_id, arriving in reserved.items() if job_id not in seen) + len(
+                unreadable
+            )
             if sum(not known.ended for known in shown) + waiting >= self._limits.open_jobs:
                 raise JobQueueFullError(
                     f"{self._limits.open_jobs} jobs are already waiting or running. "
@@ -161,8 +165,11 @@ class TakeRoom:
             before, grows, _receipt = growing.get(job.id, (0, 0, 0))
             sizes[job.id] = max(sizes[job.id], before + grows) + _failures(job)
         arriving = [found.size for job_id, found in reserved.items() if found.size is not None and job_id not in sizes]
-        count = len(takes) + len(arriving) + len(lingering) + new
-        total = sum(sizes.values()) + sum(arriving) + sum(lingering.values()) + incoming
+        unreadable_sizes = self._unreadable_sizes(sizes.keys() | reserved.keys() | lingering.keys())
+        count = len(takes) + len(arriving) + len(lingering) + len(unreadable_sizes) + new
+        total = (
+            sum(sizes.values()) + sum(arriving) + sum(lingering.values()) + sum(unreadable_sizes.values()) + incoming
+        )
         now, receipts_full = self._book.clock(), False
         for job in takes:  # Oldest first.
             if count <= self._limits.takes and total <= self._limits.take_bytes:
@@ -177,6 +184,22 @@ class TakeRoom:
                 count, total = count - 1, total - sizes[job.id]
         if refusal is not None and (count > self._limits.takes or total > self._limits.take_bytes):
             raise JobQueueFullError(f"{refusal} {RECEIPTS_HELD}" if receipts_full else refusal)
+
+    def _unreadable_sizes(self, counted: set[str] | frozenset[str]) -> dict[str, int]:
+        """Count unreadable job folders still on disk so they reserve room until removed or reloaded."""
+        found: dict[str, int] = {}
+        for name in sorted(self._book.unreadable_jobs() - counted):
+            try:
+                with self._book.recording():
+                    found[name] = self._book.store.size(name)
+            except JobNotFoundError:
+                continue
+            except Exception as error:
+                if isinstance(error.__cause__, OSError) and error.__cause__.errno in (errno.ENOTDIR, errno.ELOOP):
+                    found[name] = 0
+                    continue
+                raise
+        return found
 
     def _reserved(self) -> tuple[dict[str, _Arriving], dict[str, tuple[int, int, int]]]:
         """The jobs admitted and not yet shown, the ones whose write raised among them while their key has not

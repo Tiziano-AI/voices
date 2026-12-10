@@ -137,3 +137,77 @@ def test_lost_release_reply_reconciles_via_status_in_same_settle(tmp_path: Path,
     )
     assert done == Settled(mine.grant) and peek(state) is None
     assert [c["operation"] for c in host.calls()] == ["release", "status"]
+
+
+def test_pending_note_dir_flush_failure_never_sends_release_on_retry(
+    tmp_path: Path, state: SparkState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from voices.store import durable
+
+    tree, host = Tree(tmp_path), FakeSlotHost(tmp_path / "home")
+    mine = _record(state)
+    host.claim("voices", mine.grant)
+    who = _control(tree)
+    real_sync = durable.sync_directory
+
+    def fail_sync(_fd: int) -> None:
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(durable, "sync_directory", fail_sync)
+    first = settle_after_stop(tree.kernel, state, host.cli(), within=5.0, clock=Clock(), sleep=Clock().sleep, **who)
+    assert isinstance(first, Kept) and first.grant == mine.grant
+    note = last_settle(state)
+    assert note is not None and note.pending and not note.released
+    assert [c["operation"] for c in host.calls()] == []
+
+    # Second settle with flush fault still active sees pending=True, checks status (held G), but sends zero release.
+    tree.cgroup(".control")
+    second = settle_by_operator(tree.kernel, state, host.cli(), within=5.0, clock=Clock(), sleep=Clock().sleep)
+    assert isinstance(second, Kept) and second.grant == mine.grant
+    assert [c["operation"] for c in host.calls()] == ["status"] and peek(state) == mine
+
+    # Once directory flush succeeds, release goes through and settles cleanly.
+    monkeypatch.setattr(durable, "sync_directory", real_sync)
+    done = settle_by_operator(tree.kernel, state, host.cli(), within=5.0, clock=Clock(), sleep=Clock().sleep)
+    assert done == Settled(mine.grant) and peek(state) is None
+    assert [c["operation"] for c in host.calls()] == ["status", "status", "release"]
+
+
+def test_stop_time_settle_bounds_manager_lookup_and_counts_it_against_budget(
+    tmp_path: Path, state: SparkState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from voices.spark import systemctl
+    from voices.spark.custody.systemd import unit_facts
+
+    tree, host = Tree(tmp_path), FakeSlotHost(tmp_path / "home")
+    mine = _record(state)
+    host.claim("voices", mine.grant)
+    tree.cgroup("service")
+    tree.cgroup(".control", ME)
+    tree.process("self", ".control")
+    clock = Clock()
+
+    def slow_facts() -> UnitFacts:
+        clock.now += 31.0  # Exceeds the 25 s settlement budget during manager lookup.
+        return UnitFacts(None, ME, INVOCATION)
+
+    outcome = settle_after_stop(
+        tree.kernel, state, host.cli(), within=25.0, environ=ENVIRON, facts=slow_facts, clock=clock, sleep=clock.sleep
+    )
+    assert isinstance(outcome, Kept) and outcome.grant == mine.grant
+    assert host.calls() == [] and not any(event[0] == "kill" for event in tree.kernel.events)
+
+    seen_timeouts: list[float] = []
+    monkeypatch.setattr(
+        systemctl,
+        "run_within",
+        lambda args, timeout: (seen_timeouts.append(timeout), systemctl.Ran(1, "", "timed out"))[1],
+    )
+    clock2 = Clock()
+    clock2.now = 10.0
+    expired = settle_after_stop(
+        tree.kernel, state, host.cli(), within=25.0, environ=ENVIRON, clock=clock2, sleep=clock2.sleep
+    )
+    assert isinstance(expired, Kept) and seen_timeouts == [25.0]
+    assert systemctl.run_systemctl(["show", "voices.service"], timeout=0.0).status is None
+    assert unit_facts(timeout=0.0).reason.startswith("systemd cannot be asked")

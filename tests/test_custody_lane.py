@@ -284,3 +284,58 @@ def test_a_restarted_service_holds_off_after_the_release_the_one_before_it_noted
     assert reports.codes[0] == "stepping_aside"
     assert asked and asked[0] >= released + 0.3  # A status read vacant since: the short hold-off.
     assert os.getpid() == rig.host.slot["server"]  # type: ignore[index]
+
+
+def test_pre_spawn_worker_root_failure_releases_grant_instead_of_stranding_launching(rig: LaneRig) -> None:
+    rig.root.write_text("not a directory")
+    lane = rig.lane()
+    with pytest.raises(GenerationError, match="The speech engine was not started"):
+        lane.ensure_worker(attempt("design"))
+    eventually(lambda: lane.custody.held is None)
+    assert rig.spawned == [] and len(rig.grants("reserve")) == 1 and rig.grants("release") == rig.grants("reserve")
+    assert rig.recorded() is None
+
+
+def test_unreadable_settle_note_and_prerelease_vacant_do_not_bypass_holdoff(
+    rig: LaneRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from voices.domain.errors import GrantRecordError
+    from voices.spark.custody import bring_up
+    from voices.spark.custody.courtesy import HOLD_LONG, Courtesy
+    from voices.spark.custody.sentinel import Observer
+
+    released = rig.clock()
+    rig.store.note(LastSettle(new_grant(), True, None, BOOT, released))
+    real_last = bring_up.last_settle
+    fail_read = [True]
+
+    def maybe_eio(state: object):
+        if fail_read[0]:
+            raise GrantRecordError("cannot be read") from OSError(5, "Input/output error")
+        return real_last(state)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(bring_up, "last_settle", maybe_eio)
+    lane = rig.lane(holds=(0.3, 0.6))
+    reports = Reports()
+    job = attempt("design", reports=reports)
+    when(lambda: len(reports.seen) >= 2, lambda: job.cancel()())
+    with pytest.raises(EngineStoppedError):
+        lane.ensure_worker(job)
+    assert rig.calls("reserve") == []  # Unreadable settle note never falls through to reserve.
+
+    # A vacant status that began before release but returned afterward must not shorten 169 s to 35 s.
+    monkeypatch.setattr(bring_up, "last_settle", real_last)
+    t = [100.0]
+    from voices.spark.custody.custody import Custody
+
+    c = Custody(clock=lambda: t[0])
+    court = Courtesy()
+    real_cli = rig.host.cli()
+
+    class SlowStatusCli:
+        def status(self):
+            t[0] = 105.0  # Release happens at 102.0 while status is in flight.
+            return real_cli.status()
+
+    Observer(c, SlowStatusCli(), court, lambda: None).look()  # type: ignore[arg-type]
+    assert court.holding_off(LastSettle(new_grant(), True, None, BOOT, 102.0), BOOT, 106.0) == 102.0 + HOLD_LONG

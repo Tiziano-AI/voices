@@ -123,10 +123,8 @@ class Sentinel:
     def look(self) -> None:
         """One completed attempt: read the notice, then memory while an exchange is under way."""
         seen = self._reader.read()
-        self._custody.noticed(seen.why if isinstance(seen, NoticeFault) else None)
-        held = self._custody.held
-        if isinstance(seen, Notice) and held is not None and seen.grant == held.grant:
-            self._custody.latch(held.grant, Drain("handover", handed_over(seen.reason)))
+        handover = (seen.grant, Drain("handover", handed_over(seen.reason))) if isinstance(seen, Notice) else None
+        self._custody.noticed(seen.why if isinstance(seen, NoticeFault) else None, handover=handover)
         self._watch_memory()
 
     def run(self) -> None:
@@ -171,9 +169,10 @@ class Observer:
 
     def look(self) -> None:
         """Read one status; step aside for a studio waiting behind the held grant."""
-        status = self._cli.status()
         custody = self._custody
-        self._courtesy.saw(status, custody.clock())
+        started = custody.clock()
+        status = self._cli.status()
+        self._courtesy.saw(status, started)
         busy = isinstance(status, SlotStatus) and status.state == "busy"
         custody.observed(status.owner if busy and isinstance(status, SlotStatus) else None)
         held = custody.held

@@ -36,6 +36,8 @@ SPARK_HUB: Final = Path("~/.local/share/dgx/models/hub")
 NAMED: Final = 3  # Files named in words; the JSON names every one.
 _TREE_FORMAT_VERSION: Final = 1
 _XET_HASH: Final = re.compile(r"[0-9a-f]{64}")
+_MAX_NAME_BYTES: Final = 255
+_MAX_PATH_BYTES: Final = 4096
 
 # Fetch one checkpoint at one full commit into a hub folder; return the snapshot folder it landed in.
 Download = Callable[[str, str, Path], Path]
@@ -129,9 +131,18 @@ def find_checkpoint(role: Role, pin: ModelPin, hub: Path) -> Checkpoint:
     recorded = _recorded(hub, pin)
     if recorded is None:
         return Checkpoint(role, pin.model_id, pin.revision, snapshot, "unrecorded")
-    lacks = tuple(name for name, size in sorted(recorded.items()) if not _whole(snapshot / name, size))
+    lacks: list[str] = []
+    for name, size in sorted(recorded.items()):
+        try:
+            whole = _whole(snapshot / name, size)
+        except OSError as error:
+            if error.errno == errno.ENAMETOOLONG:
+                return Checkpoint(role, pin.model_id, pin.revision, snapshot, "unrecorded")
+            raise
+        if not whole:
+            lacks.append(name)
     state: State = "incomplete" if lacks else "complete"
-    return Checkpoint(role, pin.model_id, pin.revision, snapshot, state, len(recorded), lacks)
+    return Checkpoint(role, pin.model_id, pin.revision, snapshot, state, len(recorded), tuple(lacks))
 
 
 def checkpoints_document(hub: Path, checkpoints: tuple[Checkpoint, ...]) -> dict[str, object]:
@@ -216,6 +227,14 @@ def _parse_tree_cache(raw: bytes) -> dict[str, int] | None:
     recorded: dict[str, int] = {}
     for path, info in cast(dict[object, object], files).items():
         if not isinstance(path, str) or "\0" in path or any(part in ("", ".", "..") for part in path.split("/")):
+            return None
+        try:
+            encoded = path.encode("utf-8")
+        except UnicodeEncodeError:
+            return None
+        if len(encoded) > _MAX_PATH_BYTES or any(
+            len(part.encode("utf-8")) > _MAX_NAME_BYTES for part in path.split("/")
+        ):
             return None
         if not isinstance(info, dict):
             return None

@@ -30,7 +30,7 @@ from voices.domain.errors import VoicesError
 from voices.spark.custody.census import ProvedEmpty, census
 from voices.spark.custody.grant_store import GrantStore, LastSettle, last_settle
 from voices.spark.custody.seam import CONTROL, SERVICE, Kernel, Unreadable
-from voices.spark.custody.systemd import Facts, check_service_place, check_stop_post_place, unit_facts
+from voices.spark.custody.systemd import Facts, UnitFacts, check_service_place, check_stop_post_place, unit_facts
 from voices.spark.grant import GrantRecord, ServiceLock, SparkState, peek, spark_missing
 from voices.spark.slot_cli import Released, SlotCli, SlotStatus, SlotUncertain, Wait
 
@@ -92,14 +92,18 @@ def settle_after_stop(
     clock: Clock = time.monotonic,
     sleep: Sleep = time.sleep,
 ) -> Settled | Kept | Refused:
-    """The stop-time settle, within ``within`` seconds; never raises."""
+    """The stop-time settle, within ``within`` seconds from entry; never raises."""
     try:
-        refusal = check_stop_post_place(kernel, environ=environ, facts=facts)
-        if refusal is not None:
-            return Refused(refusal)
+        deadline = clock() + within
+        checked = check_stop_post_place(kernel, environ=environ, facts=_bound_facts(facts, deadline, clock))
+        if isinstance(checked, Unreadable):
+            return Kept(_recorded_grant(state), checked.reason)
+        if checked is not None:
+            return Refused(checked)
         if spark_missing(state):
             return Settled(None)  # Verified ENOENT: no service kept state here, so none recorded a grant.
-        deadline = clock() + within
+        if clock() > deadline:
+            return Kept(_recorded_grant(state), _host_said(None))
         lock = _kill_until_locked(kernel, state, deadline, clock, sleep)
         if lock is None:
             reason = "a process of the stopped service still holds its lock after every branch of its place was killed"
@@ -125,9 +129,12 @@ def settle_at_start(
     sleep: Sleep = time.sleep,
 ) -> Started | Kept | Refused:
     """The next start's settle, before it serves: on anything but :class:`Started`, exit non-zero without serving."""
-    refusal = check_service_place(kernel, environ=environ, facts=facts)
-    if refusal is not None:
-        return Refused(refusal)
+    deadline = clock() + within
+    checked = check_service_place(kernel, environ=environ, facts=_bound_facts(facts, deadline, clock))
+    if isinstance(checked, Unreadable):
+        return Kept(None, checked.reason)
+    if checked is not None:
+        return Refused(checked)
     try:
         state.prepare()
         lock = ServiceLock.try_take(state)
@@ -137,9 +144,7 @@ def settle_at_start(
         return Kept(_recorded_grant(state), "a process of an earlier start of the service still holds its lock")
     try:
         store, own = GrantStore(state, lock), (SERVICE, os.getpid())
-        outcome = _settle(
-            kernel, store, cli, clock() + within, own, kill=False, require_census=True, clock=clock, sleep=sleep
-        )
+        outcome = _settle(kernel, store, cli, deadline, own, kill=False, require_census=True, clock=clock, sleep=sleep)
     except (VoicesError, OSError) as error:
         outcome = Kept(_recorded_grant(state), str(error), error)
     except BaseException:
@@ -163,6 +168,7 @@ def settle_by_operator(
     sleep: Sleep = time.sleep,
 ) -> Settled | Kept | Refused:
     """``voices service settle`` from outside the unit, within ``within`` seconds."""
+    deadline = clock() + within
     try:
         if spark_missing(state):
             return Settled(None)
@@ -173,7 +179,7 @@ def settle_by_operator(
         return Refused(_HELD)
     try:
         store = GrantStore(state, lock)
-        return _settle(kernel, store, cli, clock() + within, None, kill=False, clock=clock, sleep=sleep)
+        return _settle(kernel, store, cli, deadline, None, kill=False, clock=clock, sleep=sleep)
     except (VoicesError, OSError) as error:
         return Kept(_recorded_grant(state), str(error))
     finally:
@@ -308,13 +314,12 @@ def _release(
     clock: Clock,
     sleep: Sleep,
 ) -> Settled | Kept:
-    """Persist release-pending before sending; ask only when the answer can arrive within ``deadline``."""
+    """Durably flush release-pending before sending; ask only when the answer can arrive within ``deadline``."""
     if clock() + cli.timeout > deadline:
         return _kept(kernel, store, record, _host_said(None), pending=already_pending)
-    if not already_pending:
-        noted = _note(kernel, store, record.grant, released=False, reason=PENDING_REASON, pending=True)
-        if noted is not None:
-            return Kept(record.grant, noted)
+    noted = _note(kernel, store, record.grant, released=False, reason=PENDING_REASON, pending=True)
+    if noted is not None:
+        return Kept(record.grant, noted)
     answer: Released | Wait | SlotUncertain | None = None
     while not isinstance(answer, Released):
         pause = 0.0 if answer is None else SETTLE_EVERY
@@ -407,6 +412,20 @@ def _host_said(answer: Wait | SlotUncertain | None) -> str:
     if isinstance(answer, Wait):
         return f"the DGX host answered wait ({answer.code}): {answer.reason}"
     return answer.reason
+
+
+def _bound_facts(facts: Facts, deadline: float, clock: Clock) -> Facts:
+    """Bound the real ``systemctl`` lookup by the remaining settle budget; custom test fakes run as supplied."""
+    if facts is not unit_facts:
+        return facts
+
+    def bounded() -> UnitFacts | Unreadable:
+        left = deadline - clock()
+        if left <= 0:
+            return Unreadable("too little of the settle's time was left to ask systemd")
+        return unit_facts(timeout=left)
+
+    return bounded
 
 
 def _recorded_grant(state: SparkState) -> str | None:

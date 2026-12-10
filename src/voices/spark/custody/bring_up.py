@@ -151,15 +151,20 @@ class BringUp:
             custody.latch(held.grant, Drain("cancel" if attempt.cancelled.is_set() else "failed", ABANDONED))
 
     def holding_off(self) -> float | None:
-        """When the hold-off after the last acknowledged release ends, or None."""
+        """When the hold-off after the last acknowledged release ends, or None. Transient unreadable evidence
+        retains a short retry delay so a fresh lane never reserves inside an unreadable hold-off."""
+        now = self._custody.clock()
+        retry = now + self._custody.times.notice_every
         try:
             last = last_settle(self._state)
-        except VoicesError, OSError:
-            return None  # A note that cannot be read holds nothing off; the next release writes a whole one.
+        except OSError:
+            return retry
+        except VoicesError as error:
+            return retry if isinstance(error.__cause__, OSError) else None
         boot = self._kernel.boot_id()
-        if last is None or isinstance(boot, Unreadable):
-            return None
-        return self._courtesy.holding_off(last, boot, self._custody.clock())
+        if isinstance(boot, Unreadable):
+            return retry
+        return None if last is None else self._courtesy.holding_off(last, boot, now)
 
     # The steps.
 

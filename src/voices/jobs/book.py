@@ -157,6 +157,9 @@ class JobBook:
         """Name a job folder or receipt this key may have made whose record could not be read, while it is there."""
         return self.aside.damaged(key_mark(client_key))
 
+    def unreadable_jobs(self) -> frozenset[str]:
+        return self.aside.unreadable_jobs()
+
     def receipt(self, job_id: str) -> Job | None:
         """The receipt a job removed to make room left, while it is kept."""
         with self.lock:

@@ -254,3 +254,41 @@ def test_missing_worker_confine_is_refused_with_78(rig: LaneRig):
     missing = rig.plan_path.parent / "missing-confine.py"
     words = refused(Service(rig, studio(lambda _client: None)), where=replace(places(rig), worker_confine=missing))
     assert str(missing) in words
+
+
+def test_transient_manager_unavailability_exits_75_without_slot_calls(rig: LaneRig):
+    from voices.spark.custody.seam import Unreadable
+
+    words = again(
+        Service(rig, studio(lambda _client: None)),
+        facts=lambda: Unreadable("systemd cannot be asked about voices.service: Failed to connect to bus"),
+    )
+    assert "Failed to connect to bus" in words and rig.calls() == []
+
+
+@pytest.mark.parametrize("sig", ["SIGTERM", "SIGINT"])
+def test_serve_exits_zero_immediately_on_stop_signal_during_blocked_startup(sig: str):
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    script = (
+        "import time, voices.spark.service as svc\n"
+        "def block(*_a, **_k):\n"
+        "    print('READY', flush=True)\n"
+        "    time.sleep(10)\n"
+        "svc.settle_at_start = block\n"
+        "svc.serve()\n"
+    )
+    child = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout is not None and child.stdout.readline().strip() == "READY"
+        started = time.monotonic()
+        child.send_signal(getattr(signal, sig))
+        assert child.wait(timeout=2.0) == 0
+        assert time.monotonic() - started < 1.5
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=2.0)

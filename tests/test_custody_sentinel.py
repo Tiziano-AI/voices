@@ -227,3 +227,29 @@ def test_the_observer_reads_the_status_only_while_a_grant_is_held_or_a_hold_off_
     holding[0] = None
     hold(custody, Tree(tmp_path).kernel)
     assert observer.wanted()
+
+
+def test_handover_after_notice_fault_never_reopens_admission_before_latching(
+    tmp_path: Path, host: FakeSlotHost, reader: NoticeReader, custody: Custody
+) -> None:
+    held = hold(custody, Tree(tmp_path).kernel, "open")
+    sentinel = Sentinel(custody, reader, FakeMemory())
+    host.publish_notice(held.grant, mode=0o644)
+    sentinel.look()
+    assert custody.closed() == "can be read or changed by other users"
+
+    admitted_on_wake: list[bool] = []
+    real_notify = custody._notify
+
+    def check_on_notify() -> None:
+        # At the instant waiters wake, the handover drain must already be latched (never open without drain).
+        admitted_on_wake.append(custody._may(held.grant, "open", None))
+        real_notify()
+
+    custody._notify = check_on_notify  # type: ignore[method-assign]
+    host.publish_notice(held.grant)
+    sentinel.look()
+    assert custody.closed() is None and custody.held is not None and custody.held.drain is not None
+    assert custody.held.drain.kind == "handover"
+    assert admitted_on_wake and all(not ok for ok in admitted_on_wake)
+    assert not custody.enter(custody.ticket(), held.grant, "open")

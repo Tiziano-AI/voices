@@ -170,8 +170,11 @@ def test_concurrent_directory_appearing_at_target_before_staging_publish_is_neve
         {"lock_sha256": "", "python": "", "interpreter": ""},
         {"lock_sha256": "not-a-hex-digest", "python": "3.14.9", "interpreter": "/usr/bin/python3"},
         {"lock_sha256": "a" * 64, "python": "3.14", "interpreter": "/usr/bin/python3"},
+        {"lock_sha256": "a" * 64, "python": "٣.١٤.٩", "interpreter": "/usr/bin/python3"},
         {"lock_sha256": "a" * 64, "python": "3.14.9", "interpreter": "bin/python"},
         {"lock_sha256": "a" * 64, "python": "3.14.9", "interpreter": "/"},
+        {"lock_sha256": "a" * 64, "python": "3.14.9", "interpreter": "//"},
+        {"lock_sha256": "a" * 64, "python": "3.14.9", "interpreter": "//usr/bin/python3"},
         {"lock_sha256": "a" * 64, "python": "3.14.9", "interpreter": "/usr/bin/../python3"},
     ],
 )

@@ -171,12 +171,14 @@ class Custody:
 
     # The handover notice, as the sentinel last read it.
 
-    def noticed(self, fault: str | None) -> None:
-        """The sentinel completed one read of the notice; ``fault`` says why it cannot be trusted, or None."""
+    def noticed(self, fault: str | None, *, handover: tuple[str, Drain] | None = None) -> None:
+        """The sentinel completed one read of the notice; ``fault`` says why it cannot be trusted, or None.
+        When ``handover`` is given, it is latched under the same lock before any waiter wakes."""
         with self._lock:
             was = self._closed()
             self._notice_fault, self._notice_read = fault, self.clock()
-            if self._closed() != was:
+            latched = handover is not None and self._latch(handover[0], handover[1])
+            if not latched and self._closed() != was:
                 self._notify()
 
     def closed(self) -> str | None:

@@ -161,7 +161,7 @@ class Launch:
                     raise RuntimeError("start() runs only the launch admit() permitted.")
                 drained = self._drained
             if drained:
-                self._not_started("its grant was drained before it started")
+                self.not_started("its grant was drained before it started")
             procs = self._prepare()
             argv = [str(python), "-I", "-B", "-S", str(script), *arguments, str(procs), self._kernel.path(self.branch)]
             try:
@@ -292,12 +292,12 @@ class Launch:
         try:
             self._kernel.make(self.branch)
         except OSError as error:
-            self._not_started(f"its cgroup could not be made ({error.strerror or error})")
+            self.not_started(f"its cgroup could not be made ({error.strerror or error})")
         try:
             return self._kernel.open_procs(self.branch)
         except OSError as error:
             self.retire()
-            self._not_started(f"its cgroup could not be opened ({error.strerror or error})")
+            self.not_started(f"its cgroup could not be opened ({error.strerror or error})")
 
     def _spawn(self, argv: list[str], within: float, **options: object) -> subprocess.Popen[bytes]:
         """``Popen`` under a timer that ends the service when it has not returned within ``within`` seconds."""
@@ -312,8 +312,11 @@ class Launch:
         finally:
             timer.cancel()
 
-    def _not_started(self, why: str) -> NoReturn:
+    def not_started(self, why: str) -> NoReturn:
+        """Record that an admitted launch failed before ``Popen`` ran, closing admission and freeing the state."""
         with self._lock:
+            if self._state != "launching":
+                raise RuntimeError("not_started() marks only a launch that admit() permitted and never spawned.")
             self._state = "none"
             self._drained = True
         raise LaunchNotStarted(f"The speech engine was not started: {why}.")

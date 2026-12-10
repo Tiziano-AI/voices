@@ -37,7 +37,7 @@ _LINE: Final = re.compile(
 _RECEIPT_KEYS: Final = frozenset(("schema", "engine", "lock_sha256", "python", "interpreter"))
 _INSTALLING_KEYS: Final = frozenset(("schema", "engine", "lock_sha256", "device", "inode"))
 _SHA256: Final = re.compile(r"[0-9a-f]{64}")
-_VERSION: Final = re.compile(r"\d+\.\d+\.\d+")
+_VERSION: Final = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 _SHOWN: Final = 5  # How many names a problem lists before it counts the rest.
 
 EngineState = Literal["installed", "missing", "incomplete", "damaged"]
@@ -286,7 +286,7 @@ def read_receipt(path: Path) -> Receipt | None:
 
 
 def read_receipt_fd(folder: int, where: Path) -> Receipt | None:
-    """Read ``RECEIPT`` inside an open engine directory descriptor, refusing links and malformed files."""
+    """Read ``RECEIPT`` inside an open engine directory descriptor."""
     data = _read_small_file(folder, RECEIPT, f"its receipt {where}")
     if data is None:
         return None
@@ -297,7 +297,7 @@ def read_receipt_fd(folder: int, where: Path) -> Receipt | None:
 
 
 def read_installing_marker(folder: int, folder_info: os.stat_result, lock: Lock) -> InstallingMarker | None:
-    """Read the staging marker inside ``folder``; None when absent, refused when forged or mismatched."""
+    """Read the staging marker inside ``folder``."""
     data = _read_small_file(folder, INSTALLING, f"its install marker {INSTALLING}")
     if data is None:
         return None
@@ -375,8 +375,9 @@ def _valid_interpreter(value: object) -> bool:
     return (
         isinstance(value, str)
         and value.startswith("/")
+        and not value.startswith("//")
         and value != "/"
-        and not any(bad in value for bad in ("\0", "\n", "\r"))
+        and not any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
         and os.path.normpath(value) == value
     )
 
@@ -396,7 +397,7 @@ def _installing_marker(fields: object, folder_info: os.stat_result, lock: Lock) 
 
 
 def _metadata(path: Path) -> tuple[str, str]:
-    """``Name`` and ``Version`` from a METADATA file's headers, which end at its first empty line."""
+    """Read ``Name`` and ``Version`` headers from a METADATA file."""
     fields: dict[str, str] = {}
     with path.open(encoding="utf-8", errors="replace") as lines:
         for line in lines:

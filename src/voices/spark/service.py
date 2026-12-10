@@ -281,9 +281,13 @@ def serve(public_origin: Sequence[str] | None = None) -> NoReturn:
 
     ``public_origin`` is what ``--public-origin`` was given; a value the one parser refuses is a refusal (78), as a
     restart would read the same unit again."""
+
+    def _exit_on_stop(_signum: int, _frame: object) -> None:
+        os._exit(EXIT_OK)
+
     stop = threading.Event()
     for signum in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(signum, lambda _signum, _frame: stop.set())
+        signal.signal(signum, _exit_on_stop)
     notify = systemd.take_notify()
     parts = ServiceParts(say=SystemdStatus(notify), listen=listen_on_loopback, notify=notify)
     try:

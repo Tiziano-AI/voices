@@ -255,3 +255,38 @@ def test_tree_cache_is_read_once_and_transient_io_error_propagates(hub, monkeypa
     monkeypatch.setattr(Path, "read_bytes", failing_read)
     with pytest.raises(OSError, match="Input/output error"):
         find_checkpoints(SPARK, hub)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"format_version": 1, "files": {"bad\\ud800.json": {"blob_id": "abc", "size": 1}}}',
+        '{"format_version": 1, "files": {"' + "a" * 256 + '": {"blob_id": "abc", "size": 1}}}',
+    ],
+    ids=["unpaired-surrogate", "overlong-component"],
+)
+def test_unusable_tree_entry_names_classify_as_unrecorded(hub, raw):
+    from voices.checkpoints import find_checkpoint
+
+    trees = hub / f"models--{DESIGN.model_id.replace('/', '--')}" / "trees"
+    (trees / f"{DESIGN.revision}.json").write_text(raw, encoding="utf-8")
+    design = find_checkpoint("design", DESIGN, hub)
+    assert design.state == "unrecorded" and not design.present
+
+
+def test_enametoolong_on_tree_entry_stat_classifies_as_unrecorded(hub, monkeypatch):
+    import errno
+
+    from voices import checkpoints
+    from voices.checkpoints import find_checkpoint
+
+    real_stat = os.stat
+
+    def too_long(path: object, *args: object, **kwargs: object) -> os.stat_result:
+        if str(path).endswith(FIRST):
+            raise OSError(errno.ENAMETOOLONG, os.strerror(errno.ENAMETOOLONG))
+        return real_stat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(checkpoints.os, "stat", too_long)
+    design = find_checkpoint("design", DESIGN, hub)
+    assert design.state == "unrecorded" and not design.present

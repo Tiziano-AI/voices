@@ -327,3 +327,33 @@ def test_overlapping_stage_completion_and_export_cannot_pin_finished_job_past_re
     assert len(raced) == 1 and isinstance(raced[0], RecordTooLargeError) and str(raced[0]) == TOO_LARGE_TO_KEEP
     next_job = jobs.submit(SECOND, client_key="next")  # Evicts `job` cleanly with a readable receipt.
     assert jobs.get(job.id).state == "done" and next_job.id != job.id
+
+
+def test_startup_unreadable_job_folder_reserves_capacity_until_recovered(base, monkeypatch):
+    import errno
+    import os
+
+    from voices.jobs import store as store_module
+
+    limits = JobLimits(takes=1, open_jobs=1)
+    jobs1 = runner(base, FakeEngine(), limits=limits)
+    first = jobs1.submit(PREVIEW, client_key="one")
+    first_json = base / "jobs" / first.id / "job.json"
+    real_open = store_module.os.open
+
+    def fail_job_json(path, flags, *args, **kwargs):
+        if str(path) == "job.json":
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(store_module.os, "open", fail_job_json)
+    jobs2 = runner(base, FakeEngine(), limits=limits)
+    assert any(first.id in str(problem.folder) for problem in jobs2.problems)
+    with pytest.raises(JobQueueFullError):
+        jobs2.submit(SECOND, client_key="two")
+    assert [path.name for path in (base / "jobs").iterdir()] == [first.id]
+
+    monkeypatch.undo()
+    assert first_json.is_file()
+    jobs3 = runner(base, FakeEngine(), limits=limits)
+    assert [job.id for job in jobs3.jobs()] == [first.id]

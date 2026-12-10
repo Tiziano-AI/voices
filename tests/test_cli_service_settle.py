@@ -178,3 +178,60 @@ def test_uninstall_refuses_while_a_grant_stays_recorded_then_removes_the_unit(sp
     assert doc["removed"] is True and not spark.unit_file.exists()
     assert spark.actions()[-4:] == ["stop", "disable", "reset-failed", "daemon-reload"]
     assert doc["status"]["state"] == "not_installed"
+
+
+def test_install_and_uninstall_hold_service_lock_across_unit_mutation(
+    spark: FakeSystemd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from voices import cli_service
+
+    state = SparkState(tmp_path / "home/.local/state/voices")
+    state.prepare()
+
+    # Refused while another process holds the service lock.
+    lock = ServiceLock.try_take(state)
+    assert lock is not None
+    try:
+        status, doc = run("service", "install")
+        assert status == 2 and doc["error"]["code"] == "service_running" and not spark.unit_file.exists()
+    finally:
+        lock.close()
+
+    # ServiceLock must be held during write_unit so no concurrent GrantStore.write can interpose.
+    seen_locked: list[bool] = []
+    real_write = cli_service.write_unit
+
+    def check_locked_write(path: Path, text: str) -> None:
+        contender = ServiceLock.try_take(state)
+        seen_locked.append(contender is None)
+        if contender is not None:
+            contender.close()
+        real_write(path, text)
+
+    monkeypatch.setattr(cli_service, "write_unit", check_locked_write)
+    assert run("service", "install")[0] == 0 and seen_locked == [True]
+
+    # Uninstall runs stop outside the lock, then refuses if the lock is still held (e.g. leftover worker).
+    lock2 = ServiceLock.try_take(state)
+    assert lock2 is not None
+    try:
+        status, doc = run("service", "uninstall")
+        assert status == 2 and doc["error"]["code"] == "service_running"
+        assert spark.unit_file.is_file() and spark.actions()[-1] == "stop"
+    finally:
+        lock2.close()
+
+    # With lock free, uninstall holds the lock across disable/unlink/daemon-reload.
+    uninstall_locked: list[bool] = []
+    real_run = spark.run
+
+    def check_locked_disable(arguments):
+        if arguments and arguments[0] == "disable":
+            contender = ServiceLock.try_take(state)
+            uninstall_locked.append(contender is None)
+            if contender is not None:
+                contender.close()
+        return real_run(arguments)
+
+    monkeypatch.setattr("voices.spark.systemctl.run_systemctl", check_locked_disable)
+    assert run("service", "uninstall")[0] == 0 and uninstall_locked == [True] and not spark.unit_file.exists()

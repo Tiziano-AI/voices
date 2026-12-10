@@ -64,6 +64,14 @@ class SetAside:
         damaged, _copies = self._present()
         return next((str(self._root / name) for name in damaged if _job_id(name).startswith(mark)), None)
 
+    def unreadable_jobs(self) -> frozenset[str]:
+        """Job folder names whose records could not be read and that are still on disk."""
+        with self._lock:
+            if not self._damaged:
+                return frozenset()
+        damaged, _copies = self._present()
+        return frozenset(name for name in damaged if RECEIPT.fullmatch(name) is None)
+
     def problems(self) -> list[JobProblem]:
         """Each record that cannot be read and each copy set aside, while it is there, in plain words naming it."""
         damaged, copies = self._present()

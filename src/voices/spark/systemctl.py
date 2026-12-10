@@ -31,19 +31,31 @@ class Ran:
 Systemctl = Callable[[Sequence[str]], Ran]
 
 
-def run_systemctl(arguments: Sequence[str]) -> Ran:
+def run_systemctl(arguments: Sequence[str], *, timeout: float = TIMEOUT) -> Ran:
     """Run ``systemctl --user`` with ``arguments``, bounded, with no shell."""
+    if timeout <= 0:
+        return Ran(None, "", "too little time was left to ask systemd")
     try:
         done = subprocess.run(
-            ["systemctl", "--user", *arguments], capture_output=True, text=True, timeout=TIMEOUT, check=False
+            ["systemctl", "--user", *arguments], capture_output=True, text=True, timeout=timeout, check=False
         )
     except FileNotFoundError:
         return Ran(None, "", "systemctl is not installed here")
     except subprocess.TimeoutExpired:
-        return Ran(None, "", f"systemctl gave no answer within {TIMEOUT:g} s")
+        return Ran(None, "", f"systemctl gave no answer within {timeout:g} s")
     except OSError as error:
         return Ran(None, "", error.strerror or str(error))
     return Ran(done.returncode, done.stdout, done.stderr.strip())
+
+
+_REAL_RUN_SYSTEMCTL: Final = run_systemctl
+
+
+def run_within(arguments: Sequence[str], timeout: float) -> Ran:
+    """Run ``run_systemctl`` bounded by ``timeout`` when the active seam accepts it."""
+    if run_systemctl is _REAL_RUN_SYSTEMCTL:
+        return run_systemctl(arguments, timeout=timeout)
+    return run_systemctl(arguments)
 
 
 @dataclass(frozen=True, slots=True)

@@ -7,7 +7,8 @@ names ``voices ui``, which runs the Studio itself. ``docs/spark-service.md`` own
 """
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Final
 
@@ -30,7 +31,7 @@ from voices.spark import service
 from voices.spark.client import ServiceClient
 from voices.spark.custody.seam import Kernel
 from voices.spark.custody.settle import RECOVER, Kept, Refused, Settled, settle_after_stop, settle_by_operator
-from voices.spark.grant import SparkState, peek
+from voices.spark.grant import ServiceLock, SparkState, peek
 from voices.spark.places import PORT, SparkPlaces
 from voices.spark.service_status import ServiceStatus, read_status
 from voices.spark.slot_cli import SlotCli
@@ -51,6 +52,7 @@ _monotonic = time.monotonic  # The watch's clock and pause, which tests replace.
 _sleep = time.sleep
 _kernel: Callable[[], Kernel] = Kernel  # The service's place and the kernel's records of it, which tests replace.
 _ENDED: Final = frozenset(("failed", "stopped", "restarting"))
+_ACTIVE_UNIT: Final = frozenset(("active", "activating", "deactivating", "reloading"))
 _JOURNAL: Final = f"`journalctl --user -u {UNIT}` says why."
 
 service_app = typer.Typer(help="Install, start, stop and look after the Voices service of a DGX Spark.")
@@ -107,32 +109,22 @@ def install(ctx: typer.Context, public_origin: PublicOriginOption = None) -> Non
     def run() -> None:
         _on_spark("service install")
         origin = parse_public_origins(public_origin)
-        recorded = peek(SparkState(SparkPlaces.default().state))
-        if recorded is not None:  # The unit that recorded it settles it; a new one could not be told apart from it.
-            raise GrantUnsettledError(
-                f"A GPU grant ({recorded.grant}) is still recorded, so {UNIT} stays as it is: `voices service "
-                "settle` gives it back first; then install again."
-            )
         voices, path = voices_executable(), unit_path()
         if not voices.is_file():
             raise ServiceControlError(f"There is no `voices` command at {voices} for the unit to run.")
         text = unit_text(voices, origin)
-        before = _named_origin(path)
-        write_unit(path, text)
         unit = UserUnit()
-        unit.act("daemon-reload")
-        unit.act("enable")
+        with _unit_lock(unit, action="installing"):
+            before = _named_origin(path)
+            write_unit(path, text)
+            unit.act("daemon-reload")
+            unit.act("enable")
         status = _status(unit)
         now = None if origin is None else origin.origin
         exec_start = f"{voices} serve" + ("" if now is None else f" --public-origin {now}")
         said = [f"Installed {UNIT} at {path}, running {exec_start}, and enabled it.", *_origin_change(before, now)]
         if status.unit is None or status.unit.active != "active":
             said.append("`voices service start` starts it.")
-        elif before != now:
-            said.append(
-                "The running service keeps what it was started with: `voices service stop`, then "
-                "`voices service start`, applies this."
-            )
         fields: dict[str, object] = {"unit_file": str(path), "exec_start": exec_start, "public_origin": now}
         _report(context.json_output, {**fields, "previous_public_origin": before}, status, said)
 
@@ -264,20 +256,49 @@ def uninstall(ctx: typer.Context) -> None:
         path, unit = unit_path(), UserUnit()
         removed = path.is_file()
         if removed:
-            unit.act("stop")
-            if peek(SparkState(SparkPlaces.default().state)) is not None:
-                raise GrantUnsettledError(
-                    f"{UNIT} is stopped but a GPU grant is still recorded, so it stays installed: run "
-                    "`voices service settle` until it is given back, then uninstall again."
-                )
-            unit.act("disable")
-            unit.act("reset-failed")  # While systemd still has the unit: a failed one would linger after.
-            path.unlink()
-            unit.act("daemon-reload")
+            unit.act("stop")  # Outside the service lock so ExecStopPost can take it and settle any recorded grant.
+            with _unit_lock(unit, action="uninstalling"):
+                unit.act("disable")
+                unit.act("reset-failed")  # While systemd still has the unit: a failed one would linger after.
+                path.unlink()
+                unit.act("daemon-reload")
         said = [f"Removed {UNIT} ({path})." if removed else f"{UNIT} was not installed."]
         _report(context.json_output, {"removed": removed, "unit_file": str(path)}, _status(unit), said)
 
     run_cli_action(context, run)
+
+
+@contextmanager
+def _unit_lock(unit: UserUnit, *, action: str) -> Iterator[None]:
+    """Hold the service lock across grant verification and unit mutation, refusing while running or unsettled."""
+    state = SparkState(SparkPlaces.default().state)
+    state.prepare()
+    lock = ServiceLock.try_take(state)
+    if lock is None:
+        raise ServiceRunningError(
+            f"{UNIT} is running (or a process it left still holds its lock), so it stays as it is: stop it with "
+            f"`voices service stop` before {action}."
+        )
+    try:
+        shown = unit.show()
+        if shown.active in _ACTIVE_UNIT:
+            raise ServiceRunningError(
+                f"{UNIT} is {shown.active}, so it stays as it is: stop it with `voices service stop` before {action}."
+            )
+        recorded = peek(state)
+        if recorded is not None:
+            if action == "uninstalling":
+                raise GrantUnsettledError(
+                    f"{UNIT} is stopped but a GPU grant ({recorded.grant}) is still recorded, so it stays installed: "
+                    "run `voices service settle` until it is given back, then uninstall again."
+                )
+            raise GrantUnsettledError(
+                f"A GPU grant ({recorded.grant}) is still recorded, so {UNIT} stays as it is: `voices service "
+                "settle` gives it back first; then install again."
+            )
+        yield
+    finally:
+        lock.close()
 
 
 def _on_spark(command: str) -> None:

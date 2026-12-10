@@ -275,3 +275,39 @@ test('switching voices clears stale detail until the next detail payload arrives
   releaseDetail?.();
   await expect(page.locator('.mono-chip').last()).toHaveText(nextVoiceId);
 });
+
+test('re-selecting the current voice keeps details, controls, and an in-flight preview intact', async ({ page }) => {
+  await page.goto(baseUrl);
+  await fillLine(page);
+  const currentVoiceId = (await page.locator('.mono-chip').last().textContent())?.trim() ?? '';
+  let releasePreview: (() => void) | null = null;
+  const previewReleased = new Promise<void>((resolve) => {
+    releasePreview = resolve;
+  });
+
+  await page.route('**/api/jobs/preview', async (route) => {
+    await previewReleased;
+    await fulfillPreview(route);
+  });
+
+  await page.getByRole('button', { name: 'Play preview' }).click();
+  await selectVoice(page, currentVoiceId);
+
+  await expect(page.locator('.mono-chip').last()).toHaveText(currentVoiceId);
+  await expect(page.getByRole('button', { name: 'Details', exact: true })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Reference', exact: true })).toBeEnabled();
+
+  releasePreview?.();
+  await expect(page.locator('.output-panel').first().getByRole('button', { name: 'Replay preview' })).toBeVisible();
+});
+
+test('closed details inspector is inert and cannot receive keyboard focus', async ({ page }) => {
+  await page.goto(baseUrl);
+  const shell = page.locator('.inspector-shell');
+  await expect(shell).toHaveAttribute('inert', '');
+  await expect(shell).toHaveAttribute('aria-hidden', 'true');
+
+  await page.getByRole('button', { name: 'Details', exact: true }).click();
+  await expect(shell).not.toHaveAttribute('inert', '');
+  await expect(shell).toHaveAttribute('aria-hidden', 'false');
+});

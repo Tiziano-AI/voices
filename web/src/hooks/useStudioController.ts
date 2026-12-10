@@ -41,6 +41,7 @@ export function useStudioController(): StudioController {
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [appLoading, setAppLoading] = useState(true);
   const [overrideLanguage, setOverrideLanguage] = useState<string | null>(null);
+  const [detailReloadCount, setDetailReloadCount] = useState(0);
   const detailRequestIdRef = useRef(0);
   const connection = useSyncExternalStore(subscribeJobWatch, jobConnection);
   const queuePause = useSyncExternalStore(subscribeJobWatch, jobQueuePause);
@@ -125,6 +126,7 @@ export function useStudioController(): StudioController {
     void bootstrapStudio();
   }, [bootstrapStudio]);
   useEffect(() => {
+    void detailReloadCount;
     const requestId = ++detailRequestIdRef.current;
     if (!selectedVoice) {
       setSelectedVoiceDetail(null);
@@ -139,7 +141,7 @@ export function useStudioController(): StudioController {
         if (requestId === detailRequestIdRef.current)
           setEdgeMessage(errorDetail(error, 'Unable to load voice details.'));
       });
-  }, [selectedVoice]);
+  }, [selectedVoice, detailReloadCount]);
 
   const openCreation = (mode: CreationMode) => {
     performance.abandonGeneration();
@@ -150,6 +152,13 @@ export function useStudioController(): StudioController {
     setEdgeMessage(null);
   };
   const selectVoice = (voiceId: string) => {
+    if (voiceId === selectedVoiceId) {
+      if (activeVoiceDetail === null) {
+        setEdgeMessage(null);
+        setDetailReloadCount((count) => count + 1);
+      }
+      return;
+    }
     performance.abandonGeneration();
     setSelectedVoiceId(voiceId);
     setSelectedVoiceDetail(null);

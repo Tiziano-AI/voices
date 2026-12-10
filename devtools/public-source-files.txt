@@ -263,6 +263,7 @@ tests/test_jobs_publication_pause.py
 tests/test_jobs_publication_receipt.py
 tests/test_jobs_reads_during_commit.py
 tests/test_jobs_recovery.py
+tests/test_jobs_refused_save.py
 tests/test_jobs_revisions.py
 tests/test_jobs_runner.py
 tests/test_jobs_single_run.py
@@ -284,6 +285,7 @@ tests/test_publication.py
 tests/test_publication_effects.py
 tests/test_publication_flush.py
 tests/test_publication_recovery.py
+tests/test_publication_refusal.py
 tests/test_publication_validation.py
 tests/test_qualify_runtime.py
 tests/test_reference_decoder_cache.py

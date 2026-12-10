@@ -136,8 +136,9 @@ class StageRunner:
         A folder that refuses the publication's write raises :class:`JobStoreUnwritableError`, and a publication that
         began and cannot be finished yet :class:`PublicationUnfinishedError`; either pauses the queue with the stage
         still ``publishing``, and the repeat finishes what was committed. Any other failure settles the stage's own
-        publication and ends the stage as its receipt then shows: ``failed`` only when nothing of it was published,
-        ``done`` when it was."""
+        publication and ends the stage as its receipt then shows: ``failed`` only when nothing of it was published
+        (a save refused because its voice changed fails with that refusal, which every repeat of its id gets until
+        the stage records it), ``done`` when it was."""
         job = self._book.get(job_id)
         stage, kind = job.stages[index], KINDS[job.kind]
         publication_id = job.publication_id(index)
@@ -156,6 +157,7 @@ class StageRunner:
             if reconciled is None:
                 failure = publication_failure(error)
                 self._book.change(job_id, _close_stage(index, state="failed", error=failure))
+                self.forget(kind, publication_id)  # A refused save's receipt goes once the stage records its refusal.
                 return
             result = reconciled
         self._book.change(job_id, _close_stage(index, state="done", result=result))
@@ -202,7 +204,8 @@ class StageRunner:
             self._book.store.remove_blob(job_id, stage_output_name(index))
 
     def forget(self, kind: Kind, publication_id: str) -> None:
-        """Drop a publication's receipt once its job records the result; a receipt left over is retried at start."""
+        """Drop a publication's receipt once its job records the result or refusal; one left over is retried at
+        start."""
         if kind.publication_root is not None:
             with suppress(OSError, VoicesError):
                 publication.forget(kind.publication_root(self._context), publication_id)

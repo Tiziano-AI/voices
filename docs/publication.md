@@ -11,7 +11,8 @@ is pinned by the traces in `tests/test_publication_effects.py`.
 Each root keeps a journal, `<root>/.publications/`: a lock that serializes every publication in that root, and one
 `<publication_id>.json` record per publication that has begun and not finished, or that finished and keeps a receipt
 for its caller (`keep_receipt`). A record is `staging` (names reserved, nothing visible yet), `committing` (everything
-staged is durable; the commit point), `cleaning` (published; only hidden leftovers remain) or `done` (a receipt).
+staged is durable; the commit point), `cleaning` (published; only hidden leftovers remain), `done` (a receipt) or
+`refused` (a save that will never be published: [Refused saves](#refused-saves)).
 
 A record never says more than the disk holds durably. Each state follows a flush of every folder whose names it
 depends on: a render flushes its voice's output folder and the outputs root before it commits, at every attempt, so a
@@ -28,7 +29,8 @@ record). It reads the voice through the one folder descriptor whose identity it 
 
 Every publication first finishes or undoes the unfinished ones in its root; `recover()` does the same on its own and
 raises naming every one it had to leave, and `recover_each()` returns those beside what it resolved. Committed work
-is finished, uncommitted work undone. Recovery acts on a record only once it reads whole and consistent:
+is finished, uncommitted work undone, a save whose voice changed refused. Recovery acts on a record only once it
+reads whole and consistent:
 
 - one regular file, read without following a symlink, at most 1 MiB, with no field Voices does not write, whose id is
   its file name;
@@ -37,8 +39,8 @@ is finished, uncommitted work undone. Recovery acts on a record only once it rea
 - its fields agree with each other: a voice saved under its own id, a render's draft for the voice it names, and the
   digest of what it publishes recomputed from what it records (a render's draft and WAV digest; a saved voice, its
   reference digest and whether it overwrites; the deleted voice's id and generation);
-- its state fits its kind: a delete is never `staging`, a render never `cleaning`; past `staging`, the identities of
-  what it staged are recorded; a save that does not overwrite replaces nothing.
+- its state fits its kind: a delete is never `staging`, a render never `cleaning`, neither is ever `refused`; past
+  `staging`, the identities of what it staged are recorded; a save that does not overwrite replaces nothing.
 
 A record that fails stays as it is and is named, with the first field it fails on. No publication runs in that root
 until it reads whole or is gone, and a Studio start shows it ([Start](#start)).
@@ -58,15 +60,28 @@ change a name between the two.
 A caller that may repeat a publication after a crash asks for `keep_receipt` and calls `forget()` once it has
 recorded the result; `release()` drops every receipt beneath a stem as its owner goes, and `forget_older()` the
 finished ones beneath a stem last written before a time (the Studio's deletes, `delete.<key digest>`, after 24 hours). Repeating an id returns the
-first publication; one used for different content is refused. A repeat whose own record recovery undid (the voice an
-overwrite was told to replace changed) raises that refusal and never begins again. `receipt()` says where one
-publication stands without acting; `published()` settles it first.
+first publication; one used for different content is refused. `receipt()` says where one publication stands without
+acting; `published()` settles it first.
 
 A job stage publishes as `<job>.<stage>` with a receipt. A disk that refuses a write pauses the queue. Any other
 failure settles the stage's own publication: the stage is `done` with the result read from the receipt when it was
-published, `failed` ("Nothing of it was published.") only when nothing was, and stays `publishing`, with the queue
-paused and saying which save waits, while the publication committed and cannot be finished yet or its record cannot
-be used. A job is never told failed for output it published, and nothing is published twice.
+published, `failed` ("Nothing of it was published.", or a save's refusal) only when nothing was, and stays
+`publishing`, with the queue paused and saying which save waits, while the publication committed and cannot be
+finished yet or its record cannot be used. A job is never told failed for output it published, and nothing is
+published twice. Once the stage is recorded, `done` or `failed`, its receipt is forgotten, also at the next start.
+
+## Refused saves
+
+A save that committed, then finds its voice id holding another voice than the one it was told to replace (for a new
+voice, any voice), is refused, whichever code finishes it: a Studio or service start, an unrelated save in that
+library, or the save's own repeat. Its record turns `refused` before its staged voice is removed, so the refusal
+stands whatever the disk does next; the newer voice is never touched. With `keep_receipt` the record stays: every
+repeat of that id, after any number of restarts, gets the same refusal (`publication_conflict`, or
+`voice_already_exists` for a new voice) and begins nothing, until its caller forgets it once it has recorded the
+refusal (or `release()` drops it as its owner goes). Without a receipt the record goes once the staged voice is gone.
+A job stage fails with the refusal; a kept take keeps it until its job goes ([kept takes](studio-jobs.md#kept-takes)).
+Only a voice save can be refused: a render's names are new and a delete names the generation it read, so recovery
+always finishes or undoes them.
 
 ## Start
 

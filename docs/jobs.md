@@ -163,16 +163,17 @@ ended is in one of four places, and a start does exactly this:
    it running fails it with `job_interrupted` ("Voices stopped twice while this job was running, so it did not run
    it a third time. Submit it again to try once more."). A cancel recorded before the stop cancels it instead.
 3. **Publishing**: reconciled under the same id and receipt, with no new synthesis: the kept receipt returns the
-   first publication, or the journal finishes or undoes the interrupted one and the stage publishes its staged take.
-   A recorded cancel does not undo it, and it is not an interruption. When its outputs or library still refuse the
-   write, or its publication committed and cannot be finished yet, it stays `publishing` and the queue publishes it
-   once it can.
+   first publication, or the journal finishes or undoes the interrupted one and the stage publishes its staged take;
+   a save the journal [refused](publication.md#refused-saves) (its voice changed after it committed) fails the stage
+   with that refusal and replaces nothing. A recorded cancel does not undo it, and it is not an interruption. When
+   its outputs or library still refuse the write, or its publication committed and cannot be finished yet, it stays
+   `publishing` and the queue publishes it once it can.
 4. **A cancel held in memory** because the store could not write: once that process died, nothing is promised
    either way. The restart does not know of it, the job comes back as last recorded (1 or 2 above) and may run; the
    page and the command line say so where they report the cancel held. A store that still cannot write fails the
    restart's recovery instead.
 
-Receipts left by `done` stages are dropped. Ambiguous work fails closed. A record that cannot be read, or a second
+Receipts left by ended stages (`done`, or `failed` with a save's refusal) are dropped. Ambiguous work fails closed. A record that cannot be read, or a second
 record of one client key (only the furthest along runs, else the first submitted), is listed in `problems` (its
 folder and, in plain words, why and what to do) while its folder is there, and the folder is left untouched, as is
 each publication the start had to leave, while its record is there; as a

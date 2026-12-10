@@ -15,6 +15,11 @@ that recovery finds already made is flushed again before the entry moves on, so 
 disk holds durably. Undoing a save removes its staged folder only when it is the folder this publication recorded,
 holding nothing but the files a save writes, or, before that identity was recorded, an empty folder; anything else
 is left alone and named.
+
+A committed save whose ``<voice_id>`` holds another voice than the one it was told to replace (for a new voice, any
+voice) is refused: journal ``refused`` first, so the refusal stands whatever happens next; remove ``.<id>.voice``;
+sync; then the entry stays as the refusal's receipt, or goes when its caller asked for none. A refused entry is
+never acted on again: every later attempt only removes a staged folder a stop left, and returns the same refusal.
 """
 
 import errno
@@ -130,11 +135,13 @@ def begin_save(
 
 
 def finish_save(journal: Journal, entry: VoiceEntry) -> VoicesError | None:
-    """Install the staged voice, or undo the save when its target is no longer what it was told to replace.
+    """Install the staged voice, or refuse the save when its target is no longer what it was told to replace.
 
-    Returns the refusal when the save was undone, None once the voice is in place.
+    Returns the refusal when the save is refused, now or by an earlier attempt, and None once the voice is in place.
     """
     root, staged, retired = journal.root_fd, staged_name(entry.publication_id), retired_name(entry.publication_id)
+    if entry.state == "refused":
+        return _refused(journal, entry)
     if entry.state == "committing":
         staged_info = durable.entry(root, staged)
         if staged_info is not None:
@@ -150,7 +157,10 @@ def finish_save(journal: Journal, entry: VoiceEntry) -> VoicesError | None:
                         f"{entry.voice_id} holds another entry while the voice it replaced waits in {retired} "
                         f"and its replacement in {staged}",
                     )
-                return _undo_save(journal, entry)
+                _remove_staged(journal, entry, remove=False)  # Anything else in it is named before a change.
+                entry = entry.model_copy(update={"state": "refused"})
+                journal.write(entry)  # From here this id never replaces anything, whatever the disk does next.
+                return _refused(journal, entry)
             if replaced_held:
                 if durable.entry(root, retired) is not None:
                     raise _unrecoverable(journal, entry, f"{retired} is taken")
@@ -169,15 +179,30 @@ def finish_save(journal: Journal, entry: VoiceEntry) -> VoicesError | None:
     return None
 
 
-def _undo_save(journal: Journal, entry: VoiceEntry) -> VoicesError:
-    """Remove a save's staged voice because its target changed under it; nothing of it was published."""
-    _remove_staged(journal, entry)
-    durable.sync_directory(journal.root_fd)
-    journal.remove(entry.publication_id)
-    if entry.replaced is None and not entry.overwrite:
+def _refused(journal: Journal, entry: VoiceEntry) -> VoicesError:
+    """Remove a refused save's staged voice when it is still there, and drop its entry when its caller keeps no
+    receipt; return its refusal. Nothing of it was published."""
+    staged = staged_name(entry.publication_id)
+    info = durable.entry(journal.root_fd, staged)
+    if info is not None:
+        if not _is(info, entry.staged):
+            raise _unrecoverable(journal, entry, f"{staged} holds something it did not write")
+        _remove_staged(journal, entry)
+    if info is not None or not entry.keep_receipt:
+        durable.sync_directory(journal.root_fd)  # Before its entry goes, also when an earlier flush failed.
+    if not entry.keep_receipt:
+        journal.remove(entry.publication_id)
+    return _refusal(entry)
+
+
+def _refusal(entry: VoiceEntry) -> VoicesError:
+    """The refusal of a save whose target changed after it committed: a new voice's id was taken, or the voice an
+    overwrite was told to replace was replaced or removed."""
+    if not entry.overwrite:
         return VoiceAlreadyExistsError(entry.voice_id)
     return PublicationConflictError(
-        f"Voice '{entry.voice_id}' changed while it was being saved, so nothing was saved. Check it and try again."
+        f"Voice '{entry.voice_id}' changed while it was being saved, so nothing was saved, and this save will not be "
+        "tried again. Check that voice before saving over it."
     )
 
 
@@ -203,8 +228,9 @@ def roll_back_save(journal: Journal, entry: VoiceEntry) -> None:
     journal.remove(entry.publication_id)
 
 
-def _remove_staged(journal: Journal, entry: VoiceEntry) -> None:
-    """Remove the staged folder this save recorded, which holds nothing but the files a save writes."""
+def _remove_staged(journal: Journal, entry: VoiceEntry, *, remove: bool = True) -> None:
+    """Remove the staged folder this save recorded, which holds nothing but the files a save writes; refuse, naming
+    it, when it is anything else. With ``remove`` False, only refuse."""
     staged = staged_name(entry.publication_id)
     fd = durable.open_directory(staged, dir_fd=journal.root_fd)
     try:
@@ -212,6 +238,8 @@ def _remove_staged(journal: Journal, entry: VoiceEntry) -> None:
         ours = all(name in VOICE_ASSETS and durable.is_regular_file(durable.entry(fd, name)) for name in children)
         if Identity.of(os.fstat(fd)) != entry.staged or not ours:
             raise _unrecoverable(journal, entry, f"{staged} holds something it did not write")
+        if not remove:
+            return
         for name in children:
             durable.unlink(fd, name)
     finally:

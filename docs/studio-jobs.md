@@ -38,7 +38,9 @@ against a spent take is refused. Before publishing, the stage records the intent
 exact record (a voice with its creation time) and its WAV, kept as `<purpose>-<index>.wav` when it is not the take
 itself. A repeat after a crash publishes exactly that again and the receipt answers it, so the take ends published
 once; another request replaces a waiting intent only while `publication.published` shows nothing went out. A
-cancelled job's takes are never published.
+clone save [refused](publication.md#refused-saves) because its voice changed after it committed keeps that refusal
+with the take until its job goes: the same request gets it again and changes nothing, any other is refused in plain
+words (record or import the take again). A cancelled job's takes are never published.
 
 At most 128 such jobs and 512 MiB are kept (`JobLimits`), together with the recognition and alignment jobs, counting
 everything such a job comes to hold: its captured files, its record, its takes and an intent's WAV. A captured file

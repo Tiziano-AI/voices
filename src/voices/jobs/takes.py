@@ -8,7 +8,9 @@ under its purpose; once published, the result replaces the intent there before t
 the same request therefore publishes exactly the same content again, which the publication answers from its
 receipt, so a crash between publishing and recording never turns into a second voice or a refusal. A different
 request is refused once the take is published; while an intent waits, it is refused only when the publication
-proves to have happened, and otherwise replaces the intent.
+proves to have happened, and otherwise replaces the intent. A save its publication refused (the voice it was to
+replace changed after it committed) keeps that refusal in its receipt until the job goes: the same request gets it
+again and changes nothing, and any other request for that take is refused in plain words.
 
 Kept takes are bounded in count and bytes, together with the jobs of recognitions and alignments, counting
 everything such a job holds: its captured files, its record, its takes and the WAV of a publication's intent. A new
@@ -62,6 +64,10 @@ FULL_AT_TAKE = (
 FULL_AT_INTENT = (
     "Saving this take would pass the room kept for takes and sent audio. Wait for other previews, reviews and "
     "recognitions to finish or cancel one, then try again."
+)
+REFUSED_TAKE = (
+    "Saving this take as voice '{voice_id}' was refused because that voice changed while it was being saved, so this "
+    "take is not saved again. Record or import it again to save it."
 )
 
 
@@ -199,7 +205,7 @@ class TakeShelf:
         """Publish one take once for ``purpose``; a repeat of the same request returns the first publication.
 
         ``request_sha256`` identifies what was asked; a request for something else is refused with
-        ``purpose.spent`` once the take is published.
+        ``purpose.spent`` once the take is published, and with :data:`REFUSED_TAKE` once its publication was refused.
         """
         with self._lock:
             job = self._book.get(job_id)
@@ -209,6 +215,11 @@ class TakeShelf:
             publication_id = f"{job.publication_id(index)}.{purpose.name}"
             kept = (stage.result or {}).get(purpose.name)
             pending = _pending(kept, job_id)
+            found = publication.receipt(purpose.root, publication_id)
+            if found is not None and found.state == "refused":  # Its id never publishes again.
+                if pending is None or pending.request_sha256 != request_sha256:
+                    raise InputConflictError(REFUSED_TAKE.format(voice_id=found.voice_id))
+                # The same request publishes its intent again below and gets the same refusal, changing nothing.
             if pending is not None:
                 same = pending.request_sha256 == request_sha256 and not job.cancel_requested
                 if same or publication.published(purpose.root, publication_id):

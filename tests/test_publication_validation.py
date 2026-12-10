@@ -119,6 +119,7 @@ HOSTILE: list[tuple[str, tuple[str, str, tuple[str, ...]], Callable[[Entry], obj
     ),
     ("render digest left stale", RENDER_COMMITTED, lambda e: e.update(wav_sha256="0" * 64), "payload_sha256"),
     ("render said to be cleaning", RENDER_COMMITTED, lambda e: e.update(state="cleaning"), "never cleaning"),
+    ("render said to be refused", RENDER_COMMITTED, lambda e: e.update(state="refused"), "never cleaning or refused"),
     ("record of another id", RENDER_COMMITTED, lambda e: e.update(publication_id="job-8.2"), "another publication"),
     ("record with an unknown field", RENDER_COMMITTED, lambda e: e.update(extra=1), "extra"),
     ("save climbs out", VOICE_COMMITTED, lambda e: e.update(voice_id="../../bait"), "is not one voice id"),
@@ -140,6 +141,7 @@ HOSTILE: list[tuple[str, tuple[str, str, tuple[str, ...]], Callable[[Entry], obj
     ("delete climbs out", DELETE_COMMITTED, lambda e: e.update(voice_id="../../bait"), "is not one voice id"),
     ("delete of another voice", DELETE_COMMITTED, lambda e: e.update(voice_id="other_voice"), "payload_sha256"),
     ("delete said to be staging", DELETE_COMMITTED, lambda e: e.update(state="staging"), "never stages"),
+    ("delete said to be refused", DELETE_COMMITTED, lambda e: e.update(state="refused"), "is never refused"),
     ("delete of no generation", DELETE_COMMITTED, lambda e: e.update(generation="G" * 64), "generation is not"),
 ]
 

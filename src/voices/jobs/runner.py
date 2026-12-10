@@ -20,7 +20,8 @@ it makes any other job (``voices.jobs.book``), so one key makes one job whatever
 Constructing a runner first finishes or undoes every publication a crash left in its library and outputs, under the lock
 its Studio or service holds, before anything can submit; one it must leave as it is, or a folder it cannot use, is
 listed in ``problems`` and fails nothing else. It then recovers its store: a job's publication a crash interrupted is
-finished, or, when it cannot be finished yet, left ``publishing`` for the queue to finish once it can; a stage that was
+finished, or, when it cannot be finished yet, left ``publishing`` for the queue to finish once it can; a save its
+recovery refused (the voice it was to replace changed) fails its stage with that refusal; a stage that was
 running never reached ``publishing``, so it is proven unpublished and goes back to the queue unless its job was
 cancelled, and the job counts that interruption: the second fails it rather than run it a third time. A record that
 cannot be read, or a second copy of a client key's job, is reported in ``problems`` and left as it is; an unreadable
@@ -299,7 +300,7 @@ class JobRunner:
                 self._resume(job)
             job = self._book.get(job.id)
             for stage in job.stages:
-                if stage.state == "done":
+                if stage.state in ("done", "failed"):  # Its result or a save's refusal is recorded.
                     self._stages.forget(KINDS[job.kind], job.publication_id(stage.index))
             self._stages.tidy(job)  # A crash may have brought back an input removed without a flush.
         self.takes.purge(self._keep)

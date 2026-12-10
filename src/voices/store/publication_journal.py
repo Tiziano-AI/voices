@@ -1,8 +1,9 @@
 """The journal that makes publications recoverable: one entry per unfinished publication, kept in the root it changes.
 
 ``<root>/.publications/`` holds a lock that serializes every publication in that root, plus one
-``<publication_id>.json`` entry for each publication that has begun and not finished (or that finished and keeps a
-receipt for its caller). Every reader skips hidden names, so neither the journal nor anything staged is visible.
+``<publication_id>.json`` entry for each publication that has begun and not finished (or that finished, or was
+refused, and keeps a receipt for its caller). Every reader skips hidden names, so neither the journal nor anything
+staged is visible.
 
 An entry is read back only whole and consistent: every name it gives is one name in its root or folder (a voice id,
 a render's canonical pair), its fields agree with each other and with its kind (a voice saved under its own id, the
@@ -41,7 +42,10 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 # committing: everything staged is durable; finished by linking or renaming into place.
 # cleaning: published; only hidden leftovers (a replaced or deleted voice) remain to remove.
 # done: published, kept as a receipt until its caller forgets it.
-State = Literal["staging", "committing", "cleaning", "done"]
+# refused: a save undone because the voice it was to replace changed: nothing of it was published, and its id answers
+#   every repeat with that refusal and never begins again. Kept like done; only its staged voice may remain to remove.
+State = Literal["staging", "committing", "cleaning", "done", "refused"]
+SETTLED: frozenset[State] = frozenset(("done", "refused"))
 
 
 def require_publication_id(value: str) -> str:
@@ -140,7 +144,7 @@ class RenderEntry(_Entry):
         _require(_SHA256.fullmatch(self.wav_sha256) is not None, "wav_sha256 is not a SHA-256 digest")
         payload = payload_digest("render", draft=self.draft.model_dump(mode="json"), wav_sha256=self.wav_sha256)
         _require(payload == self.payload_sha256, "payload_sha256 does not match what it publishes")
-        _require(self.state != "cleaning", "a render is never cleaning")
+        _require(self.state not in ("cleaning", "refused"), "a render is never cleaning or refused")
         staged = (self.staged_wav, self.staged_sidecar)
         _require(staged.count(None) in ((0, 2) if self.state == "staging" else (0,)), "staged identities missing")
         _require(self.staged_wav is None or self.staged_wav != self.staged_sidecar, "staged files are one file")
@@ -187,7 +191,7 @@ class DeleteEntry(_Entry):
 
     @model_validator(mode="after")
     def _consistent(self) -> Self:
-        _require(self.state != "staging", "a delete never stages")
+        _require(self.state not in ("staging", "refused"), "a delete never stages and is never refused")
         _require(_SHA256.fullmatch(self.generation) is not None, "generation is not a SHA-256 digest")
         payload = payload_digest("delete", voice_id=self.voice_id, generation=self.generation)
         _require(payload == self.payload_sha256, "payload_sha256 mismatch")

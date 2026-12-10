@@ -81,11 +81,11 @@ def test_an_overwrite_cut_between_its_renames_leaves_alone_a_voice_another_write
     assert b"The replacement voice." in state[f"{VOICE_ID}/voice.json"]
 
 
-def test_a_new_voice_whose_name_another_writer_took_before_it_was_installed_is_undone(tmp_path):
+def test_a_new_voice_whose_name_another_writer_took_before_it_was_installed_is_refused(tmp_path):
     root = crashed_before("new_voice", tmp_path, ("rename", "library", f".{P}.voice", VOICE_ID))
     another_writer_saves(root, tmp_path / "unused")
     before = disk_state(root)
-    assert publication.recover(root) == [RecoveredPublication(P, "voice", "rolled_back")]
+    assert publication.recover(root) == [RecoveredPublication(P, "voice", "refused")]
     assert disk_state(root) == visible(before)
 
 
@@ -108,16 +108,6 @@ def test_a_save_whose_target_changes_after_staging_is_undone_and_reported(name, 
         scenario.act(tmp_path, False)
     state = disk_state(root)
     assert state == visible(state), "no staged voice and no journal entry are left behind"
-    assert state[f"{VOICE_ID}/voice.json"] == FOREIGN
-
-
-def test_a_repeated_overwrite_that_recovery_undid_is_refused_never_begun_again_over_the_new_voice(tmp_path):
-    root = crashed_before("overwrite", tmp_path, ("rename", "library", VOICE_ID, f".{P}.retired"), keep_receipt=True)
-    another_writer_saves(root, tmp_path / "moved-away")
-    with pytest.raises(PublicationConflictError, match="changed while it was being saved, so nothing was saved"):
-        SCENARIO["overwrite"].act(root.parent, True)
-    state = disk_state(root)
-    assert state == visible(state), "its staged voice and its record are gone"
     assert state[f"{VOICE_ID}/voice.json"] == FOREIGN
 
 

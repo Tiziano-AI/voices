@@ -207,8 +207,9 @@ places = SparkPlaces(
     worker_engines=ENGINES, web_dist=tmp / "web",
 )
 seen, said = [], []
-def listen(app, port, stop, stopping):
+def listen(app, port, stop, serving, stopping):
     with TestClient(app, base_url=f"http://127.0.0.1:{port}") as client:
+        serving()
         seen.append(client.get("/api/service").json()["home"])
         seen.append(client.get("/api/ui-config").json()["base_model_id"])
     return True

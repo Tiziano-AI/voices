@@ -1,5 +1,5 @@
 import type { StudioController } from '../hooks/studioControllerTypes';
-import { studioConnectionLostMessage } from '../lib/api';
+import { STUDIO_SIGN_IN_MESSAGE, studioConnectionLostMessage } from '../lib/api';
 import { AuditionBoard } from './AuditionBoard';
 import { BlockingStates } from './BlockingStates';
 import { CancelNotice } from './CancelNotice';
@@ -30,9 +30,14 @@ export function StudioShell({ controller }: StudioShellProps) {
   return (
     <div className="studio-shell">
       <div className="studio-background" />
-      {state.jobConnectionLost ? (
+      {state.jobConnection === 'lost' ? (
         <p className="connection-banner" role="alert">
           {studioConnectionLostMessage()} Queued and running work carries on once it is back.
+        </p>
+      ) : null}
+      {state.jobConnection === 'sign_in' ? (
+        <p className="connection-banner" role="alert">
+          {STUDIO_SIGN_IN_MESSAGE} Queued and running work carries on in the Studio meanwhile.
         </p>
       ) : null}
       {state.jobQueuePause ? (

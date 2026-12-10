@@ -1,4 +1,4 @@
-import { EdgeRequestError, requestForm, requestJson } from './api';
+import { EdgeRequestError, requestForm, requestJson, StudioSignInError } from './api';
 import type { JobView, StageView } from './types';
 
 /**
@@ -6,8 +6,10 @@ import type { JobView, StageView } from './types';
  * follows is watched through one long-poll (`GET /api/jobs?watch=`), so many waiting cards hold one connection. A
  * lost connection is retried while anything is followed: jobs outlive a Studio restart, so following resumes, and
  * the first answer after it is asked for at once, so a restarted Studio's jobs show as they now are. A proxy that
- * answers for a Studio it cannot reach (`api.ts`) is a lost connection too, never the Studio refusing. The watch also
- * says whether it last saw the queue paused (`stalled`): a pause records nothing, so only that wakes it.
+ * answers for a Studio it cannot reach (`api.ts`) is a lost connection too, never the Studio refusing, and one that
+ * asks this browser to sign in again is told as that (`sign_in`) and retried as well. Only the Studio's own refusal
+ * ends following. The watch also says whether it last saw the queue paused (`stalled`): a pause records nothing, so
+ * only that wakes it.
  *
  * A cancel is the Studio's to keep: the page sends it and owes the person the truth about it until the Studio has
  * recorded it (`jobCancelNotice`). The Studio may hold a cancel it cannot save yet (`cancel_held`), which a restart
@@ -86,17 +88,20 @@ interface Follower {
   settle: (outcome: JobView | Error) => void;
 }
 
+/** Why the watch cannot reach the Studio while jobs are followed: it is out of reach, or a sign-in expired. */
+export type JobConnection = 'lost' | 'sign_in' | null;
+
 /** A followed job: the revision and the wait (`waitShown`) this page last showed of it, and who follows it. */
 const watched = new Map<string, { revision: number; waitShown: string; followers: Set<Follower> }>();
 const watchListeners = new Set<() => void>();
 let watch: AbortController | null = null;
 let restartQueued = false;
-let connectionLost = false;
+let connection: JobConnection = null;
 let queuePause: string | null = null;
 
-function setConnectionLost(lost: boolean) {
-  if (lost === connectionLost) return;
-  connectionLost = lost;
+function setConnection(state: JobConnection) {
+  if (state === connection) return;
+  connection = state;
   for (const listener of watchListeners) listener();
 }
 
@@ -106,9 +111,9 @@ function setQueuePause(text: string | null) {
   for (const listener of watchListeners) listener();
 }
 
-/** Whether the watch lost the Studio while jobs are followed (for `useSyncExternalStore`). */
-export function jobConnectionLost(): boolean {
-  return connectionLost;
+/** Whether the watch reaches the Studio while jobs are followed, and why not (for `useSyncExternalStore`). */
+export function jobConnection(): JobConnection {
+  return connection;
 }
 
 /** Why the queue is paused, in the Studio's words, while the jobs followed show it paused; null otherwise. */
@@ -309,7 +314,7 @@ async function watchLoop(signal: AbortSignal) {
       const query = `watch=${pairs}&wait=${wait}${followed ? `&stalled=${queuePause !== null}` : ''}`;
       const views = await requestJson<JobView[]>(`/api/jobs?${query}`, { signal });
       failures = 0;
-      setConnectionLost(false);
+      setConnection(null);
       deliver(asked, followed, views);
     } catch (error) {
       if (signal.aborted) return;
@@ -321,7 +326,7 @@ async function watchLoop(signal: AbortSignal) {
         continue;
       }
       failures += 1;
-      setConnectionLost(true);
+      setConnection(error instanceof StudioSignInError ? 'sign_in' : 'lost');
       await pause(RETRY_DELAYS_MS[Math.min(failures, RETRY_DELAYS_MS.length) - 1] ?? 5000, signal);
     }
   }
@@ -336,7 +341,7 @@ function restartWatch() {
     watch?.abort();
     watch = null;
     if (watched.size === 0 && heldCancels().size === 0) {
-      setConnectionLost(false);
+      setConnection(null);
       setQueuePause(null);
       return;
     }

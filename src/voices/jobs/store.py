@@ -64,6 +64,7 @@ def unwritable(root: Path, error: OSError) -> JobStoreUnwritableError:
         f"Voices cannot save its work in {root} ({cause}), so nothing changed. "
         "Free some disk space or fix that folder, then try again.",
         cause=cause,
+        root=root,
     )
 
 

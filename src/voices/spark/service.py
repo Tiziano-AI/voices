@@ -5,15 +5,17 @@ never repaired); take the service lock once every process of an earlier service,
 go; give back a grant an earlier service recorded, however long the host answers ``wait``; check that this machine
 has what the service needs; finish the library's and the outputs' interrupted publications and recover the job
 store; then listen on 127.0.0.1:8765 with the Studio and the job API, the runner on the lane, the lane's watchdog
-and quiet period. It never imports Torch or MLX.
+and quiet period. It never imports Torch or MLX. It listens on 127.0.0.1 whatever public origin it admits: the
+public hostname is a tunnel on this machine, never a wider bind.
 
-Each stage is said to systemd, whose status text ``voices service status`` reads, and to the journal. A refusal no
-restart can cure exits :data:`~voices.domain.errors.EXIT_REFUSED`, which the unit does not retry; anything else that
-ends it uncalled-for exits otherwise, and systemd restarts it. A stop (SIGTERM or SIGINT) puts the job in hand back
-in the queue, ends the worker, gives the grant back once if it can and exits 0; the unit's ``ExecStopPost`` settles
-what is left. ``docs/spark-service.md`` owns this.
+Each stage is said to systemd, whose status text ``voices service status`` reads, and to the journal; ``serving``
+only once the listener accepts. A refusal no restart can cure exits :data:`~voices.domain.errors.EXIT_REFUSED`,
+which the unit does not retry; anything else that ends it uncalled-for exits otherwise, and systemd restarts it. A
+stop (SIGTERM or SIGINT) puts the job in hand back in the queue, ends the worker, gives the grant back once if it
+can and exits 0; the unit's ``ExecStopPost`` settles what is left. ``docs/spark-service.md`` owns this.
 """
 
+import errno
 import os
 import random
 import shutil
@@ -22,7 +24,7 @@ import socket
 import sys
 import threading
 import time
-from collections.abc import Callable, MutableMapping
+from collections.abc import Callable, MutableMapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,13 +36,15 @@ from fastapi import FastAPI
 from voices.domain.errors import (
     EXIT_OK,
     GrantRecordError,
+    InvalidInputError,
     PublicationRecoveryError,
     ServiceControlError,
     ServiceRefusedError,
     SparkStateError,
 )
 from voices.edge.app import create_edge_app, studio_url
-from voices.edge.local_admission import LISTEN_HOST
+from voices.edge.local_admission import LISTEN_HOST, PublicOrigin, parse_public_origins
+from voices.edge.service import StudioContext
 from voices.spark.grant import LOCK_EVERY, Grants, ServiceLock, SparkState, linux_boot_id
 from voices.spark.handover import NoticeFile
 from voices.spark.lane import SlotLane
@@ -54,15 +58,18 @@ from voices.store import publication
 
 EXIT_LISTENER_ENDED: Final = 1
 LISTEN_GRACE: Final = 3  # Seconds open requests get to finish once the service stops.
+SERVING_POLL: Final = 0.05  # How often the listener is checked for accepting, until it does.
 WAITING: Final = "Waiting for an earlier Voices service, and any speech engine it left, to end."
 SETTLING: Final = "Giving back the GPU an earlier Voices service held, before anything else."
 STARTING: Final = "Checking this machine, then finishing interrupted saves and recovering the job queue."
 STOPPED: Final = "Stopped. A job it was running waits to run again at the next start."
 LISTENER_ENDED: Final = "The Studio's listener ended by itself, so the service exits and systemd starts it again."
+PORT_TAKEN: Final = "Another program, or another Voices service, holds that port; systemd tries again in a few seconds."
 
 Say = Callable[[Stage, str], None]
-# Serve the app on the port until the event is set (True) or it ends by itself (False); call the third first.
-Listen = Callable[[FastAPI, int, threading.Event, Callable[[], None]], bool]
+# Serve the app on the port until the event is set (True) or it ends by itself (False). Call the fourth once the
+# listener accepts connections, and the fifth first when it stops.
+Listen = Callable[[FastAPI, int, threading.Event, Callable[[], None], Callable[[], None]], bool]
 
 
 @dataclass(frozen=True)
@@ -85,8 +92,11 @@ class ServiceParts:
     spool_parent: Path | None = None
 
 
-def run_service(places: SparkPlaces, parts: ServiceParts, stop: threading.Event) -> int:
-    """Start in the order above and serve until ``stop`` is set; return the exit status once stopped.
+def run_service(
+    places: SparkPlaces, parts: ServiceParts, stop: threading.Event, public_origin: PublicOrigin | None = None
+) -> int:
+    """Start in the order above and serve until ``stop`` is set; return the exit status once stopped. The Studio
+    admits ``public_origin`` besides 127.0.0.1 and localhost, when given.
 
     Raise :class:`ServiceRefusedError` for what no restart can cure."""
     state = SparkState(places.state)
@@ -111,14 +121,16 @@ def run_service(places: SparkPlaces, parts: ServiceParts, stop: threading.Event)
         except GrantRecordError as error:
             raise _refused(parts, str(error)) from error
         try:
-            return _settle_then_serve(places, parts, stop, lane)
+            return _settle_then_serve(places, parts, stop, lane, public_origin)
         finally:
             lane.close()
     finally:
         lock.close()
 
 
-def _settle_then_serve(places: SparkPlaces, parts: ServiceParts, stop: threading.Event, lane: SlotLane) -> int:
+def _settle_then_serve(
+    places: SparkPlaces, parts: ServiceParts, stop: threading.Event, lane: SlotLane, public: PublicOrigin | None
+) -> int:
     if lane.phase == "settling":
         parts.say("settling", SETTLING)
         try:
@@ -137,16 +149,27 @@ def _settle_then_serve(places: SparkPlaces, parts: ServiceParts, stop: threading
         raise _refused(parts, str(error)) from error
     app = create_edge_app(
         library=places.library, out_dir=places.outputs, engine=WorkerEngine(lane), job_root=places.jobs,
-        web_dist=places.web_dist, spool_parent=parts.spool_parent, lane=lane,
+        web_dist=places.web_dist, spool_parent=parts.spool_parent, public_origin=public, lane=lane,
     )  # fmt: skip
-    if stop.is_set():
+    context: StudioContext = app.state.context
+    through = "" if public is None else f" and through {public.origin}"
+    serving = f"Serving the Studio and the job queue on {studio_url(places.port)}{through}."
+    try:  # What building the app opened is closed on every way out, its lifespan run or not.
+        if stop.is_set():
+            parts.say("stopping", STOPPED)
+            return EXIT_OK
+        try:
+            listened = parts.listen(app, places.port, stop, lambda: parts.say("serving", serving), context.runner.close)
+        except ServiceControlError as error:
+            parts.say("stopping", str(error))
+            raise
+        if not listened:
+            parts.say("stopping", LISTENER_ENDED)
+            return EXIT_LISTENER_ENDED
+        parts.say("stopping", STOPPED)
         return EXIT_OK
-    parts.say("serving", f"Serving the Studio and the job queue on {studio_url(places.port)}.")
-    if not parts.listen(app, places.port, stop, app.state.context.runner.close):
-        parts.say("stopping", LISTENER_ENDED)
-        return EXIT_LISTENER_ENDED
-    parts.say("stopping", STOPPED)
-    return EXIT_OK
+    finally:
+        context.close()
 
 
 def _refused(parts: ServiceParts, text: str) -> ServiceRefusedError:
@@ -154,23 +177,30 @@ def _refused(parts: ServiceParts, text: str) -> ServiceRefusedError:
     return ServiceRefusedError(f"The Voices service cannot start, and a restart would not help: {text}")
 
 
-def listen_on_loopback(app: FastAPI, port: int, stop: threading.Event, stopping: Callable[[], None]) -> bool:
+def listen_on_loopback(
+    app: FastAPI, port: int, stop: threading.Event, serving: Callable[[], None], stopping: Callable[[], None]
+) -> bool:
     """Serve ``app`` on 127.0.0.1:``port``, never trusting forwarding headers, until ``stop`` is set (True) or the
-    server ends by itself (False). ``stopping`` runs first; open requests then get ``LISTEN_GRACE`` seconds."""
+    server ends by itself (False). ``serving`` runs once the bound socket accepts, after the app's lifespan started;
+    ``stopping`` runs first at the end, and open requests then get ``LISTEN_GRACE`` seconds."""
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind((LISTEN_HOST, port))
     except OSError as error:
         listener.close()
-        raise ServiceControlError(f"Cannot listen on {studio_url(port)}: {error.strerror or error}.") from error
+        taken = f" {PORT_TAKEN}" if error.errno == errno.EADDRINUSE else ""
+        raise ServiceControlError(f"Cannot listen on {studio_url(port)}: {error.strerror or error}.{taken}") from error
     server = uvicorn.Server(
         uvicorn.Config(app, log_level="warning", proxy_headers=False, timeout_graceful_shutdown=LISTEN_GRACE)
     )
     thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, name="voices-listener")
     thread.start()
-    while thread.is_alive() and not stop.wait(0.25):
-        pass
+    said = False
+    while thread.is_alive() and not stop.wait(0.25 if said else SERVING_POLL):
+        if not said and server.started:  # uvicorn sets it once its server accepts on the socket.
+            said = True
+            serving()
     asked = stop.is_set()
     try:
         stopping()
@@ -201,10 +231,17 @@ class SystemdStatus:
             sender.sendto(f"STATUS={line}".encode(), self._address)
 
 
-def serve() -> int:
-    """``voices serve``: run the service with everything real until SIGTERM or SIGINT; return its exit status."""
+def serve(public_origin: Sequence[str] | None = None) -> int:
+    """``voices serve``: run the service with everything real until SIGTERM or SIGINT; return its exit status.
+
+    ``public_origin`` is what ``--public-origin`` was given; a value the one parser refuses is a refusal (78), as a
+    restart would read the same unit again."""
     stop = threading.Event()
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda _signum, _frame: stop.set())
     parts = ServiceParts(say=SystemdStatus.take(), listen=listen_on_loopback)
-    return run_service(SparkPlaces.default(), parts, stop)
+    try:
+        origin = parse_public_origins(public_origin)
+    except InvalidInputError as error:
+        raise _refused(parts, str(error)) from error
+    return run_service(SparkPlaces.default(), parts, stop, origin)

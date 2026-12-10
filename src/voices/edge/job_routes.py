@@ -51,12 +51,13 @@ REVIEW_JOB_PATH = "/api/jobs/review"
 MAX_WAIT_SECONDS = 25.0
 POLL_SECONDS = 0.1
 UPLOAD_FIELD_MAX_BYTES = 64 * 1024
-_WATCHED = re.compile(r"([0-9a-f]{32}):(\d{1,9})")
+_WATCHED = re.compile(r"([0-9a-f]{32}):(\d{1,15})")  # A revision grows by voices.jobs.book.GAP at each start.
 _RANGE = re.compile(r"bytes=(\d*)-(\d*)")
 
 
-def job_router(context: StudioContext, source_sha256: str) -> APIRouter:
-    """Build the job routes over one Studio's runner; ``source_sha256`` names the source this process loaded."""
+def job_router(context: StudioContext, source_sha256: str, public_origin: str | None = None) -> APIRouter:
+    """Build the job routes over one Studio's runner; ``source_sha256`` names the source this process loaded and
+    ``public_origin`` the one public origin its listener admits."""
     router = APIRouter()
     runner = context.runner
 
@@ -164,6 +165,7 @@ def job_router(context: StudioContext, source_sha256: str) -> APIRouter:
                 cancels_held=len(runner.held),
                 problems=[JobProblemView(folder=str(problem.folder), text=problem.text) for problem in problems],
             ),
+            public_origin=public_origin,
         )
 
     @router.get("/api/service")

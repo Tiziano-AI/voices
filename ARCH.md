@@ -11,7 +11,7 @@
 
 The loop creates/imports a reference through `design`, `clone` or `record`, reviews it, auditions lines and exports WAV/JSON provenance.
 
-`voices.edge` owns the studio's HTTP listener on `127.0.0.1`, `web/` browser rendering, and `voices ui` launch. No hosted API or alternate persistence exists; a public hostname reaches the listener only through a local proxy that `ui --public-origin` names. Optional DGX compute reuses workflows/store over existing SSH, never replacing the product.
+`voices.edge` owns the studio's HTTP listener on `127.0.0.1`, `web/` browser rendering, and `voices ui` launch. No hosted API or alternate persistence exists; a public hostname reaches the listener only through a local proxy that `--public-origin` names. Optional DGX compute reuses workflows/store over existing SSH, never replacing the product.
 
 ## Runtime compatibility and source contracts
 

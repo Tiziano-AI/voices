@@ -44,12 +44,33 @@ export function studioConnectionLostMessage(home: Home | null = studioHome): str
   return advice ? `Studio connection lost. ${advice}` : 'Studio connection lost.';
 }
 
+/** What the page says when an access proxy in front of the Studio asks this browser to sign in again. */
+export const STUDIO_SIGN_IN_MESSAGE = 'Your sign-in to this Studio has expired. Reload this page and sign in again.';
+
+/** A proxy in front of the Studio stopped this request until the browser signs in again; nothing reached the Studio. */
+export class StudioSignInError extends Error {
+  constructor() {
+    super(STUDIO_SIGN_IN_MESSAGE);
+    this.name = 'StudioSignInError';
+  }
+}
+
 /**
  * What a proxy in front of the Studio answers while the Studio does not answer it, such as the DGX Spark's public
- * hostname while its service restarts: bad gateway, unavailable, gateway timeout. The Studio itself answers 503 only
- * with its error envelope, and never 502 or 504.
+ * hostname while its service restarts: bad gateway, unavailable, gateway timeout, and Cloudflare's 520 to 530 (the
+ * origin or its tunnel is down, refused, timed out or answered badly). The Studio itself answers 503 only with its
+ * error envelope, and none of the others.
  */
-const GATEWAY_STATUSES = new Set([502, 503, 504]);
+function proxyLost(status: number): boolean {
+  return (status >= 502 && status <= 504) || (status >= 520 && status <= 530);
+}
+
+/**
+ * What an access proxy answers once this browser's sign-in has expired: a redirect to its sign-in page (which the page
+ * sees only as a redirect, as it follows none), a demand for credentials, or a refusal page. The Studio never
+ * redirects an API request, never asks for credentials, and refuses only in its envelope.
+ */
+const SIGN_IN_STATUSES = new Set([401, 403, 407]);
 
 function studioEnvelope(body: unknown): body is EdgeErrorPayload {
   if (typeof body !== 'object' || body === null) return false;
@@ -57,9 +78,22 @@ function studioEnvelope(body: unknown): body is EdgeErrorPayload {
   return typeof code === 'string' && typeof detail === 'string';
 }
 
+/**
+ * Read the Studio's answer, or throw: an `EdgeRequestError` for the Studio's own refusal, which asking again would not
+ * change; a `StudioSignInError` or a lost connection for what a proxy answered in its place, which the page retries.
+ */
 async function parseResponse<T>(response: Response): Promise<T> {
+  if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+    throw new StudioSignInError();
+  }
   if (response.ok) {
-    return (await response.json()) as T;
+    // The Studio answers JSON: a page in its place is an access proxy's sign-in page.
+    if (!(response.headers.get('content-type') ?? '').includes('json')) throw new StudioSignInError();
+    try {
+      return (await response.json()) as T;
+    } catch {
+      throw new Error(studioConnectionLostMessage()); // The answer was cut short.
+    }
   }
 
   let body: unknown = null;
@@ -68,10 +102,11 @@ async function parseResponse<T>(response: Response): Promise<T> {
   } catch {
     body = null; // Not JSON: a proxy's own page, or no body at all.
   }
-  // A proxy saying the Studio is out of reach is a lost connection, not the Studio's refusal: the page keeps
-  // following and retries, as when the Studio cannot be reached at all.
-  if (GATEWAY_STATUSES.has(response.status) && !studioEnvelope(body)) {
-    throw new Error(studioConnectionLostMessage());
+  if (!studioEnvelope(body)) {
+    // A proxy saying the Studio is out of reach is a lost connection, not the Studio's refusal: the page keeps
+    // following and retries, as when the Studio cannot be reached at all.
+    if (proxyLost(response.status)) throw new Error(studioConnectionLostMessage());
+    if (SIGN_IN_STATUSES.has(response.status)) throw new StudioSignInError();
   }
   const fallback = {
     error_code: 'UnknownError',
@@ -85,7 +120,8 @@ async function parseResponse<T>(response: Response): Promise<T> {
 
 async function send(input: string, init?: RequestInit): Promise<Response> {
   try {
-    return await fetch(input, init);
+    // A redirect is never the Studio's (`parseResponse`): seen as one, it is not followed to a page that is not JSON.
+    return await fetch(input, { ...init, redirect: 'manual' });
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') {
       throw new Error('Request cancelled.');

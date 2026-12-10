@@ -76,12 +76,11 @@ def studio_url(port: int) -> str:
 async def _edge_lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Run the Studio's job queue while the app serves, and remove its temporary folder after."""
     context = app.state.context
-    context.runner.start()
     try:
+        context.runner.start()
         yield
     finally:
-        context.runner.close()
-        context.spool.close()
+        context.close()
 
 
 class StudioApp(FastAPI):
@@ -235,7 +234,8 @@ def create_edge_app(
         await run_in_threadpool(delete_voice, context, voice_id)
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
-    app.include_router(job_router(context, source_sha256(Path(voices.__file__).parent)))
+    origin = None if public_origin is None else public_origin.origin
+    app.include_router(job_router(context, source_sha256(Path(voices.__file__).parent), origin))
     if web_dist is not None:
         app.mount("/", StaticFiles(directory=web_dist, html=True), name="studio")
 

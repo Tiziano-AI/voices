@@ -19,6 +19,7 @@ from spark_lane_rig import BOOT, SETTINGS, Rig
 from studio_app import BASE_URL, finished, submit
 from worker_child import FAKE_ENGINES
 
+from voices.edge.local_admission import PublicOrigin
 from voices.spark.grant import Grants
 from voices.spark.places import SparkPlaces
 from voices.spark.service import Listen, ServiceParts, run_service
@@ -48,12 +49,16 @@ def places(rig: Rig) -> SparkPlaces:
 
 
 def studio(script: Script, seen: list[str] | None = None) -> Listen:
-    """A listener that enters the app as the real one does, runs ``script`` with a client, then stops."""
+    """A listener that enters the app as the real one does, says it serves, runs ``script`` with a client, then
+    stops."""
 
-    def listen(app: FastAPI, _port: int, _stop: threading.Event, _stopping: Callable[[], None]) -> bool:
+    def listen(
+        app: FastAPI, _port: int, _stop: threading.Event, serving: Callable[[], None], _stopping: Callable[[], None]
+    ) -> bool:
         if seen is not None:
             seen.append("listening")
         with TestClient(app, base_url=BASE_URL) as client:
+            serving()
             script(client)
         return True
 
@@ -80,9 +85,11 @@ class Service:
         )  # fmt: skip
         return replace(parts, **changes)
 
-    def run(self, *, where: SparkPlaces | None = None, **changes: Any) -> int:
+    def run(
+        self, *, where: SparkPlaces | None = None, public_origin: PublicOrigin | None = None, **changes: Any
+    ) -> int:
         """Run the service on this thread until its listener returns."""
-        return run_service(where or places(self.rig), self.parts(**changes), self.stop)
+        return run_service(where or places(self.rig), self.parts(**changes), self.stop, public_origin)
 
     def start(self, **changes: Any) -> None:
         """Run the service on a thread; :meth:`join` returns its exit status or raises what it raised."""

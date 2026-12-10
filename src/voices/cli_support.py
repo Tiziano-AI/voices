@@ -34,6 +34,13 @@ LanguageOption = Annotated[
     str,
     typer.Option("--language", help="Language for synthesis."),
 ]
+PublicOriginOption = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--public-origin",
+        help="The one exact https:// origin of a public hostname that forwards to the 127.0.0.1 listener.",
+    ),
+]
 
 
 def cli_error_message(error: VoicesError) -> str:

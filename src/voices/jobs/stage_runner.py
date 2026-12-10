@@ -8,7 +8,8 @@ publishes marks the stage ``publishing`` and publishes it as ``<job>.<stage>``; 
 always finishes, and a published stage is never run again.
 
 Only the engine's own failure fails a stage. A store that refuses a write (a full disk, a folder made unwritable)
-raises out of :meth:`StageRunner.run`, so the queue pauses with every job as it last recorded it. A take the store
+raises out of :meth:`StageRunner.run`, so the queue pauses with every job as it last recorded it; so do outputs or a
+library that refuse a publication's write, and the stage stays ``publishing`` until it publishes, once. A take the store
 would not keep, or whose result it would not record, is kept in memory meanwhile: the stage's next attempt stores and
 records it without asking for a worker or running the engine again. Any other stage found ``running`` was cut short by
 a pause before its result was recorded: it goes back to ``pending`` and runs again, waiting for its worker as before.
@@ -36,7 +37,7 @@ from voices.jobs.model import (
     with_stage,
 )
 from voices.jobs.stages import KINDS, publication_failure
-from voices.jobs.store import stage_output_name
+from voices.jobs.store import stage_output_name, unwritable
 from voices.store import publication
 
 Change = Callable[[Job, datetime], Job]
@@ -109,7 +110,9 @@ class StageRunner:
         self._keep(attempt, kind, output, attempt.attempt_id, None)
 
     def publish(self, job_id: str, index: int) -> None:
-        """Publish one stage as ``<job>.<index>``; a repeat after a crash returns the first publication."""
+        """Publish one stage as ``<job>.<index>``; a repeat after a crash returns the first publication. A folder that
+        refuses the publication's write raises :class:`JobStoreUnwritableError`, which pauses the queue: the
+        publication undid what it staged, or finishes what it committed when it is repeated."""
         job = self._book.get(job_id)
         stage, kind = job.stages[index], KINDS[job.kind]
         publication_id = job.publication_id(index)
@@ -117,7 +120,14 @@ class StageRunner:
             if kind.publish is None or stage.output is None or stage.output_sha256 is None:
                 raise JobRecordError(f"Stage {index} of job {job_id} has nothing recorded to publish.")
             audio = self._book.store.read_blob(job_id, stage_output_name(index), stage.output_sha256)
-            result = kind.publish(stage.output, audio, publication_id, self._context)
+            try:
+                result = kind.publish(stage.output, audio, publication_id, self._context)
+            except OSError as error:
+                if kind.publication_root is None:
+                    raise
+                raise unwritable(kind.publication_root(self._context), error) from error
+        except JobStoreUnwritableError:
+            raise
         except Exception as error:
             failure = publication_failure(error, publication_id, kind, self._context)
             self._book.change(job_id, _close_stage(index, state="failed", error=failure))

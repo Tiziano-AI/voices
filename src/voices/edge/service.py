@@ -63,6 +63,14 @@ class StudioContext:
     def out_dir(self) -> Path:
         return self.runner.context.out_dir
 
+    def close(self) -> None:
+        """Close what building the app opened: stop the runner, then remove the temporary folder. A repeat does
+        nothing more, so whoever built the app closes it even when its lifespan never ran, or ran and closed it."""
+        try:
+            self.runner.close()
+        finally:
+            self.spool.close()
+
 
 def summary_from_record(record: VoiceRecord) -> VoiceSummary:
     """Project one persisted voice into the rack summary contract."""

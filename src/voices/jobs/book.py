@@ -8,6 +8,11 @@ recorded by :meth:`JobBook.record_held` once the store can. A restart before the
 not outlive the process (why a job waits for its worker) is only shown (:meth:`JobBook.show`); the job's next
 recorded change records it with that change.
 
+A revision never comes back with other content, across restarts too, so a follower that reconnects after one always
+gets the job's current view. A shown or held state raises the revision in memory only, so a job is shown at most
+``GAP - 1`` revisions past its last record (past that a show is skipped and a hold refused until it records again),
+and loading raises every revision by ``GAP``: above any a previous process could have shown.
+
 The book also keeps what it found and could not act on at load: job folders whose record cannot be read, and jobs
 that repeat another's client key. Each is reported (:meth:`JobBook.problems`) for as long as its folder is there.
 """
@@ -19,12 +24,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Final
 
 from voices.domain.errors import JobNotFoundError, JobStoreUnwritableError
 from voices.jobs.model import Job
 from voices.jobs.store import JobStore, key_mark, unwritable
 
 Clock = Callable[[], datetime]
+GAP: Final = 1 << 20  # Revisions a job may be shown past its last record; loading skips them all.
 
 
 def utc_clock() -> datetime:
@@ -53,6 +60,7 @@ class JobBook:
         self._damaged: dict[str, str] = {}
         self._repeats: dict[str, str] = {}
         self._held: set[str] = set()
+        self._recorded: dict[str, int] = {}  # Each job's revision in its record.
         self._sequence = 0
 
     def load(self) -> None:
@@ -63,7 +71,8 @@ class JobBook:
             for job in sorted(loaded.jobs, key=lambda job: job.sequence):
                 if job.client_key in self._keys:
                     self._repeats[job.id] = self._keys[job.client_key]
-                self._jobs[job.id] = job
+                self._recorded[job.id] = job.revision
+                self._jobs[job.id] = job.model_copy(update={"revision": job.revision + GAP})
                 self._keys.setdefault(job.client_key, job.id)
                 self._sequence = max(self._sequence, job.sequence)
 
@@ -124,6 +133,7 @@ class JobBook:
             self.store.create(job, blobs)
         with self.lock:
             self._jobs[job.id] = job
+            self._recorded[job.id] = job.revision
             self._keys[job.client_key] = job.id
             self._sequence = max(self._sequence, job.sequence)
             self.changed.notify_all()
@@ -132,7 +142,8 @@ class JobBook:
     def commit(self, job: Job, *, hold: bool = False) -> Job:
         """Record a job's new state, then show it and wake its waiters.
 
-        With ``hold``, a state the store cannot record is shown all the same and held until :meth:`record_held`.
+        With ``hold``, a state the store cannot record is shown all the same and held until :meth:`record_held`,
+        unless the job is already shown ``GAP - 1`` revisions past its record.
         """
         with self.lock:
             job = job.model_copy(update={"revision": self._jobs[job.id].revision + 1})
@@ -140,20 +151,24 @@ class JobBook:
                 with self.recording():
                     self.store.save(job)
             except JobStoreUnwritableError:
-                if not hold:
+                if not hold or not self._may_show(job):
                     raise
                 self._held.add(job.id)
             else:
                 self._held.discard(job.id)
+                self._recorded[job.id] = job.revision
             self._jobs[job.id] = job
             self.changed.notify_all()
             return job
 
     def show(self, job: Job) -> Job:
         """Show a job's new state and wake its waiters without recording it: for a state a restart replaces anyway,
-        so it never waits on, or fails for, the disk."""
+        so it never waits on, or fails for, the disk. Skipped, returning the job as it is, once the job is shown
+        ``GAP - 1`` revisions past its record."""
         with self.lock:
             job = job.model_copy(update={"revision": self._jobs[job.id].revision + 1})
+            if not self._may_show(job):
+                return self._jobs[job.id]
             self._jobs[job.id] = job
             self.changed.notify_all()
             return job
@@ -197,6 +212,7 @@ class JobBook:
             with self.recording():
                 self.store.remove(job.id)
             del self._jobs[job.id]
+            del self._recorded[job.id]
             self._held.discard(job.id)
             if self._keys.get(job.client_key) == job.id:
                 del self._keys[job.client_key]
@@ -208,6 +224,10 @@ class JobBook:
             yield
         except OSError as exc:
             raise unwritable(self.store.root, exc) from exc
+
+    def _may_show(self, job: Job) -> bool:
+        """Whether ``job`` may be shown unrecorded: below the revision a process loading its record starts at."""
+        return job.revision < self._recorded[job.id] + GAP
 
     def _unreadable(self) -> dict[Path, str]:
         """Each unreadable job folder still there, with why it cannot be read; a folder removed since is forgotten."""

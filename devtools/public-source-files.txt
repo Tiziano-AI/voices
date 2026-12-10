@@ -25,6 +25,7 @@ docs/spark-lane.md
 docs/spark-service.md
 docs/spark-slot.md
 docs/spark-worker.md
+docs/studio-page.md
 examples/prompts/basic.jsonl
 plugin.json
 pyproject.toml
@@ -177,6 +178,7 @@ tests/fakes/engine.py
 tests/fakes/fake_engines.py
 tests/fakes/fake_gpu_slot.py
 tests/fakes/filling_store.py
+tests/fakes/full_folder.py
 tests/fakes/lane.py
 tests/fakes/rogue_worker.py
 tests/fakes/slot_host.py
@@ -186,6 +188,7 @@ tests/fixtures/qwen3_forced_aligner_53c8c0e_config.json
 tests/helpers.py
 tests/job_scenarios.py
 tests/publication_scenarios.py
+tests/spark_cli_rig.py
 tests/spark_lane_child.py
 tests/spark_lane_rig.py
 tests/spark_service_rig.py
@@ -201,6 +204,7 @@ tests/test_cli_free_recording.py
 tests/test_cli_help_and_edge.py
 tests/test_cli_library_smoke.py
 tests/test_cli_service.py
+tests/test_cli_service_watch.py
 tests/test_clone_review_workflow.py
 tests/test_codex_environment.py
 tests/test_config.py
@@ -227,7 +231,9 @@ tests/test_grant.py
 tests/test_home.py
 tests/test_jobs_cancel.py
 tests/test_jobs_idempotency.py
+tests/test_jobs_publication_pause.py
 tests/test_jobs_recovery.py
+tests/test_jobs_revisions.py
 tests/test_jobs_runner.py
 tests/test_jobs_stall.py
 tests/test_jobs_store_faults.py
@@ -267,6 +273,7 @@ tests/test_spark_lane_waits.py
 tests/test_spark_memory.py
 tests/test_spark_service.py
 tests/test_spark_service_host.py
+tests/test_spark_service_listen.py
 tests/test_studio_bundle.py
 tests/test_timestamps.py
 tests/test_transcription.py

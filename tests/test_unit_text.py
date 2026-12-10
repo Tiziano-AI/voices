@@ -7,9 +7,19 @@ of the design it serves (``docs/spark-service.md`` lists them). Changing the uni
 from pathlib import Path
 
 import pytest
+from spark_cli_rig import HOSTILE, ORIGIN
 
-from voices.domain.errors import EXIT_REFUSED, ServiceControlError
-from voices.spark.unit import SETTLE_WITHIN, STOP_WITHIN, directives, unit_path, unit_text, write_unit
+from voices.domain.errors import EXIT_REFUSED, ServiceControlError, VoicesError
+from voices.edge.local_admission import PublicOrigin, parse_public_origin
+from voices.spark.unit import (
+    SETTLE_WITHIN,
+    STOP_WITHIN,
+    directives,
+    named_origin,
+    unit_path,
+    unit_text,
+    write_unit,
+)
 
 VOICES = Path("/opt/voices/bin/voices")
 GOLDEN = """\
@@ -53,6 +63,15 @@ Environment=HF_HUB_OFFLINE=1
 # Started with this user's systemd manager, at boot once lingering is on.
 WantedBy=default.target
 """
+# With a public origin only ExecStart changes: one more plain argument, and the reason above it.
+GOLDEN_WITH_ORIGIN = GOLDEN.replace(
+    "ExecStart=/opt/voices/bin/voices serve\n",
+    f"""\
+# The Studio also admits browser requests from {ORIGIN}, whose tunnel on this
+# machine forwards to it; it still listens only on 127.0.0.1:8765.
+ExecStart=/opt/voices/bin/voices serve --public-origin {ORIGIN}
+""",
+)
 
 # The design's directives and values (docs/spark-service.md, "The unit"): restart on failure with the host
 # design's values, never after a refusal; a bounded stop that ends the whole control group; a settle after it,
@@ -70,8 +89,18 @@ DESIGN = {
 }
 
 
-def test_the_unit_text_is_exactly_the_golden_one():
+def test_the_unit_text_is_exactly_the_golden_one_with_a_public_origin_or_without():
     assert unit_text(VOICES) == GOLDEN
+    assert unit_text(VOICES, parse_public_origin(ORIGIN)) == GOLDEN_WITH_ORIGIN != GOLDEN
+    assert (named_origin(GOLDEN), named_origin(GOLDEN_WITH_ORIGIN)) == (None, ORIGIN)
+    shape = [[key for key, _, _ in entries] for _, entries in directives(VOICES)]
+    assert [[key for key, _, _ in entries] for _, entries in directives(VOICES, parse_public_origin(ORIGIN))] == shape
+
+
+@pytest.mark.parametrize("value", HOSTILE)
+def test_a_public_origin_built_by_hand_is_parsed_again_and_cannot_add_a_directive_or_a_word(value):
+    with pytest.raises(VoicesError):
+        unit_text(VOICES, PublicOrigin(origin=value, host=value.removeprefix("https://")))
 
 
 def test_every_design_directive_is_there_once_with_its_value_and_says_why():

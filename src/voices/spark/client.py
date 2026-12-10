@@ -65,12 +65,14 @@ class ServiceClient:
 
 @dataclass(frozen=True, slots=True)
 class Listener:
-    """Whether the service answers on its listener, which Voices it is, or what went wrong asking."""
+    """Whether the service answers on its listener, which Voices it is and which public origin it admits, or what
+    went wrong asking."""
 
     url: str
     answering: bool
     version: str | None
     problem: str | None
+    public_origin: str | None = None
 
 
 def probe(port: int = PORT, *, transport: httpx.BaseTransport | None = None) -> Listener:
@@ -83,4 +85,4 @@ def probe(port: int = PORT, *, transport: httpx.BaseTransport | None = None) -> 
         return Listener(client.base_url, False, None, problem)
     except VoicesError as error:
         return Listener(client.base_url, False, None, str(error))
-    return Listener(client.base_url, True, view.version, None)
+    return Listener(client.base_url, True, view.version, None, view.public_origin)

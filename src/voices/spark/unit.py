@@ -4,7 +4,8 @@ Every directive comes with its reason, written into the file as a comment above 
 itself. systemd runs ``voices serve`` in this user's manager and restarts it after a crash, because a crash while it
 holds the GPU slot would leave the DGX host's shared services down until someone acts; a refusal that no restart
 can cure exits 78, which it does not retry. Stopping ends the whole control group, the speech engine with the
-service, then settles any grant the service left. ``docs/spark-service.md`` owns this.
+service, then settles any grant the service left. A public origin, when given, is one more argument of ``voices
+serve``, made only of characters systemd reads literally. ``docs/spark-service.md`` owns this.
 """
 
 import os
@@ -16,12 +17,16 @@ from pathlib import Path
 from typing import Final
 
 from voices.domain.errors import EXIT_REFUSED, ServiceControlError
+from voices.edge.local_admission import PublicOrigin, parse_public_origin
 from voices.spark.places import PORT
 
 UNIT: Final = "voices.service"
 STOP_WITHIN: Final = 30  # Seconds systemd gives the stop, and then the settle after it, before it kills.
 SETTLE_WITHIN: Final = 25  # The settle after a stop keeps a margin inside its own STOP_WITHIN.
 _PLAIN_PATH: Final = re.compile(r"/[A-Za-z0-9/._+-]+")  # Needs no quoting or escaping in a unit file.
+# One word systemd reads literally: no space, quote, backslash, `%` specifier, `$` variable or `;`.
+_PLAIN_ORIGIN: Final = re.compile(r"https://[a-z0-9.-]+(?::[0-9]{1,5})?", re.ASCII)
+_EXEC_START: Final = re.compile(r"ExecStart=\S+ serve(?: --public-origin (\S+))?")
 
 
 def voices_executable() -> Path:
@@ -36,13 +41,21 @@ def unit_path(environ: Mapping[str, str] = os.environ) -> Path:
     return Path(config).expanduser() / "systemd" / "user" / UNIT
 
 
-def directives(voices: Path) -> list[tuple[str, list[tuple[str, str, str | None]]]]:
+def directives(
+    voices: Path, public_origin: PublicOrigin | None = None
+) -> list[tuple[str, list[tuple[str, str, str | None]]]]:
     """The unit's sections, each a list of (directive, value, reason) in file order."""
     if _PLAIN_PATH.fullmatch(str(voices)) is None:
         raise ServiceControlError(
             f"The unit cannot name {voices}: use a Voices install whose path has only letters, digits and / . _ + -."
         )
+    origin = _plain_origin(public_origin)
     settle = f"-{voices} service settle --within {SETTLE_WITHIN}"
+    serve = f"{voices} serve" if origin is None else f"{voices} serve --public-origin {origin}"
+    admits = None if origin is None else (
+        f"The Studio also admits browser requests from {origin}, whose tunnel on this machine forwards to it; it "
+        f"still listens only on 127.0.0.1:{PORT}."
+    )  # fmt: skip
     return [
         ("Unit", [
             ("Description", f"Voices service: Studio, job queue and GPU lane on 127.0.0.1:{PORT}", None),
@@ -53,7 +66,7 @@ def directives(voices: Path) -> list[tuple[str, list[tuple[str, str, str | None]
         ("Service", [
             ("Type", "exec", "Started once `voices serve` runs; it settles and checks before it listens, and "
                              "`voices service status` says which."),
-            ("ExecStart", f"{voices} serve", None),
+            ("ExecStart", serve, admits),
             ("Restart", "on-failure", "Restarted after a crash: one while it holds the GPU would leave the DGX "
                                       "host's shared services down until someone acts."),
             ("RestartSec", "3", None),
@@ -81,16 +94,35 @@ def directives(voices: Path) -> list[tuple[str, list[tuple[str, str, str | None]
     ]  # fmt: skip
 
 
-def unit_text(voices: Path) -> str:
-    """The unit file for the ``voices`` command at ``voices``."""
+def unit_text(voices: Path, public_origin: PublicOrigin | None = None) -> str:
+    """The unit file for the ``voices`` command at ``voices``, admitting ``public_origin`` too when given."""
     lines = [f"# {UNIT}: the DGX Spark home's Voices service. Written by `voices service install`; edits are lost."]
-    for section, entries in directives(voices):
+    for section, entries in directives(voices, public_origin):
         lines += ["", f"[{section}]"]
         for key, value, reason in entries:
             if reason is not None:
                 lines += [f"# {line}" for line in textwrap.wrap(reason, 100)]
             lines.append(f"{key}={value}")
     return "\n".join(lines) + "\n"
+
+
+def named_origin(text: str) -> str | None:
+    """The public origin the ``ExecStart`` of a unit Voices wrote names, or None."""
+    for line in text.splitlines():
+        match = _EXEC_START.fullmatch(line)
+        if match is not None:
+            return match[1]
+    return None
+
+
+def _plain_origin(public_origin: PublicOrigin | None) -> str | None:
+    """The origin to write, checked again by the one parser and kept to characters systemd reads literally."""
+    if public_origin is None:
+        return None
+    origin = parse_public_origin(public_origin.origin).origin
+    if _PLAIN_ORIGIN.fullmatch(origin) is None:
+        raise ServiceControlError(f"The unit cannot name the public origin {origin!r} as one plain argument.")
+    return origin
 
 
 def write_unit(path: Path, text: str) -> None:

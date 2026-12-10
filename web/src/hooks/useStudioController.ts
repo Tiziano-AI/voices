@@ -12,7 +12,7 @@ import {
   dismissRefusedCancels,
   jobCancelNotice,
   jobCancelRefused,
-  jobConnectionLost,
+  jobConnection,
   jobQueuePause,
   subscribeJobWatch,
 } from '../lib/jobs';
@@ -42,7 +42,7 @@ export function useStudioController(): StudioController {
   const [appLoading, setAppLoading] = useState(true);
   const [overrideLanguage, setOverrideLanguage] = useState<string | null>(null);
   const detailRequestIdRef = useRef(0);
-  const connectionLost = useSyncExternalStore(subscribeJobWatch, jobConnectionLost);
+  const connection = useSyncExternalStore(subscribeJobWatch, jobConnection);
   const queuePause = useSyncExternalStore(subscribeJobWatch, jobQueuePause);
   const cancelNotice = useSyncExternalStore(subscribeJobWatch, jobCancelNotice);
   const cancelRefused = useSyncExternalStore(subscribeJobWatch, jobCancelRefused);
@@ -207,7 +207,7 @@ export function useStudioController(): StudioController {
       compareArtifacts: performance.compareArtifacts,
       renderArtifact: performance.renderArtifact,
       deckJobs: performance.jobs,
-      jobConnectionLost: connectionLost,
+      jobConnection: connection,
       jobQueuePause: queuePause,
       jobCancelNotice: cancelNotice,
       jobCancelRefused: cancelRefused,

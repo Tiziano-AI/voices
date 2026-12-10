@@ -7,6 +7,7 @@ coming from another site. ``voices.edge.listener_gate`` applies these rules ahea
 """
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from starlette.datastructures import Headers
@@ -47,6 +48,15 @@ def parse_public_origin(value: str) -> PublicOrigin:
         raise InvalidInputError(f"--public-origin {value!r} {problem}.")
     authority = value.removeprefix("https://")
     return PublicOrigin(origin=value, host=authority)
+
+
+def parse_public_origins(values: Sequence[str] | None) -> PublicOrigin | None:
+    """The one public origin a command was given, parsed; none is None, and a second one is refused."""
+    if not values:
+        return None
+    if len(values) > 1:
+        raise InvalidInputError(f"--public-origin names one origin, but it was given {len(values)} times.")
+    return parse_public_origin(values[0])
 
 
 def _public_origin_problem(value: str) -> str | None:

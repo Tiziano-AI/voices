@@ -12,24 +12,21 @@ import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from dataclasses import replace
 from pathlib import Path
 
-import httpx
 import pytest
 from fakes import slot_host
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from spark_lane_rig import SETTINGS, Rig, eventually
 from spark_service_rig import DESIGN_ROW, Service, design, places, record_grant, studio
 from studio_app import finished, submit
 
 from voices.catalog import SPARK
-from voices.domain.errors import EXIT_REFUSED, ServiceControlError, ServiceRefusedError
+from voices.domain.errors import EXIT_REFUSED, ServiceRefusedError
 from voices.spark.lane_setup import snapshot_folder
-from voices.spark.service import LISTENER_ENDED, SystemdStatus, listen_on_loopback
+from voices.spark.service import LISTENER_ENDED, SystemdStatus
 
 HOST_WAITS = "The shared LLM is restoring."
 
@@ -139,57 +136,12 @@ def test_a_grant_record_that_does_not_read_whole_is_refused_with_78_and_kept(rig
 
 
 def test_a_listener_that_ends_by_itself_exits_otherwise_so_systemd_restarts_the_service(rig: Rig):
-    service = Service(rig, lambda _app, _port, _stop, _stopping: False)
+    service = Service(rig, lambda _app, _port, _stop, _serving, _stopping: False)
 
     status = service.run()
 
     assert status not in (0, EXIT_REFUSED)
     assert service.said[-1] == ("stopping", LISTENER_ENDED)
-
-
-def test_a_port_already_taken_is_a_failure_systemd_retries_not_a_refusal():
-    with socket.socket() as taken:
-        taken.bind(("127.0.0.1", 0))
-        taken.listen()
-        port = taken.getsockname()[1]
-        with pytest.raises(ServiceControlError) as failed:
-            listen_on_loopback(FastAPI(), port, threading.Event(), lambda: None)
-    assert failed.value.exit_code not in (0, EXIT_REFUSED)
-    assert f"127.0.0.1:{port}" in str(failed.value)
-
-
-def test_the_loopback_listener_serves_until_stopped_and_lets_the_runner_stop_first():
-    app = FastAPI()
-    order: list[str] = []
-
-    @app.get("/ping")
-    def ping() -> dict[str, str]:
-        return {"pong": "yes"}
-
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    stop, outcome = threading.Event(), []
-    thread = threading.Thread(
-        target=lambda: outcome.append(listen_on_loopback(app, port, stop, lambda: order.append("runner")))
-    )
-    thread.start()
-    deadline = time.monotonic() + 10
-    with httpx.Client(trust_env=False) as client:
-        while True:
-            try:
-                reply = client.get(f"http://127.0.0.1:{port}/ping").json()
-                break
-            except httpx.TransportError:
-                assert time.monotonic() < deadline, "the listener never answered"
-                time.sleep(0.05)
-    stop.set()
-    thread.join(20)
-
-    assert reply == {"pong": "yes"}
-    assert outcome == [True] and order == ["runner"]
-    with pytest.raises(OSError):
-        socket.create_connection(("127.0.0.1", port), timeout=1).close()
 
 
 def test_a_stop_while_it_settles_exits_0_without_listening_and_keeps_the_grant(rig: Rig):

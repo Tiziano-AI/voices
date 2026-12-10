@@ -1,92 +1,23 @@
 """``voices serve``, ``voices service ...`` and ``voices release`` as a person or a script runs them on a DGX Spark.
 
-systemd is a stand-in that keeps the unit's state and records every ``systemctl --user`` call; nothing here runs
-``systemctl``. ``HOME`` is a temporary folder, so the unit, the state folder and the host's ``serve.py`` are the
-test's own; the listener is a stand-in too, and ``release`` talks to a fake transport.
+systemd and the listener are stand-ins and ``HOME`` is a temporary folder (``spark_cli_rig.py``); ``release`` talks
+to a fake transport. ``test_cli_service_watch.py`` covers how ``service start`` watches the service come up, and
+the public origin.
 """
 
-import json
-import sys
-from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
 
 import httpx
 import pytest
 from fakes.slot_host import FakeSlotHost
-from typer.testing import CliRunner
+from spark_cli_rig import SERVING_WORDS, FakeSystemd, Shown, run, runner
 
 from voices import cli_service
 from voices.cli import app
-from voices.spark import places, service_status, systemctl
-from voices.spark.client import Listener, ServiceClient
+from voices.spark.client import ServiceClient
 from voices.spark.grant import Grants, ServiceLock, SparkState
 
-runner = CliRunner()
 BOOT = "0f1e2d3c-4b5a-4968-8778-695a4b3c2d1e"
-SERVING = "serving: Serving the Studio and the job queue on http://127.0.0.1:8765."
-
-
-class FakeSystemd:
-    """This user's systemd manager as far as the commands see it: one unit's state, and every call made."""
-
-    def __init__(self, unit_file: Path) -> None:
-        self.unit_file = unit_file
-        self.calls: list[list[str]] = []
-        self.active, self.sub, self.result, self.exit_status = "inactive", "dead", "success", 0
-        self.says, self.enabled, self.started_as = "", "disabled", ("active", "running", SERVING)
-
-    def run(self, arguments: Sequence[str]) -> systemctl.Ran:
-        words = list(arguments)
-        self.calls.append(words)
-        if words[0] == "show":
-            load = "loaded" if self.unit_file.is_file() else "not-found"
-            shown = {
-                "LoadState": load, "ActiveState": self.active, "SubState": self.sub, "UnitFileState": self.enabled,
-                "MainPID": "4242" if self.active == "active" else "0", "ExecMainStatus": str(self.exit_status),
-                "Result": self.result, "StatusText": self.says, "NRestarts": "0",
-            }  # fmt: skip
-            return systemctl.Ran(0, "".join(f"{key}={value}\n" for key, value in shown.items()), "")
-        if words[0] == "start":
-            self.active, self.sub, self.says = self.started_as
-        elif words[0] == "stop":
-            self.active, self.sub, self.says = "inactive", "dead", ""
-        elif words[0] in ("enable", "disable"):
-            self.enabled = f"{words[0]}d"
-        return systemctl.Ran(0, "", "")
-
-    def actions(self) -> list[str]:
-        return [call[0] for call in self.calls if call[0] != "show"]
-
-
-@pytest.fixture
-def spark(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeSystemd:
-    """A DGX Spark home under ``tmp_path/home``, its stand-in systemd, an absent listener and lingering on."""
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
-    monkeypatch.delenv("VOICES_LIBRARY", raising=False)
-    monkeypatch.setattr(cli_service, "current_home", lambda: "spark")
-    voices = tmp_path / "tool" / "bin" / "voices"
-    voices.parent.mkdir(parents=True)
-    voices.write_text("#!/bin/sh\n")
-    monkeypatch.setattr(cli_service, "voices_executable", lambda: voices)
-    systemd = FakeSystemd(home / ".config/systemd/user/voices.service")
-    monkeypatch.setattr(systemctl, "run_systemctl", systemd.run)
-    monkeypatch.setattr(service_status, "probe", lambda port: answering(port, systemd.active == "active"))
-    monkeypatch.setattr(service_status, "lingering", lambda: True)
-    monkeypatch.setattr(places, "PYTHON", Path(sys.executable))  # Runs the stand-in host's serve.py.
-    return systemd
-
-
-def answering(port: int, up: bool) -> Listener:
-    return Listener(f"http://127.0.0.1:{port}", up, "0.5.0" if up else None, None)
-
-
-def run(*arguments: str) -> tuple[int, Any]:
-    result = runner.invoke(app, ["--json", *arguments])
-    return result.exit_code, json.loads(result.stdout)
 
 
 def test_install_writes_the_unit_for_this_voices_reloads_systemd_and_enables_it(spark: FakeSystemd, tmp_path):
@@ -109,14 +40,14 @@ def test_start_clears_a_failed_start_first_and_reports_the_service_serving(spark
     assert status == 0, doc
     assert spark.actions()[-2:] == ["reset-failed", "start"]
     assert doc["status"]["state"] == "serving"
-    assert doc["status"]["says"] == "Serving the Studio and the job queue on http://127.0.0.1:8765."
+    assert doc["status"]["says"] == SERVING_WORDS
     assert doc["status"]["listener"]["answering"] is True
 
 
 def test_while_the_service_settles_status_says_so_in_the_hosts_words(spark: FakeSystemd):
     assert run("service", "install")[0] == 0
     words = "Waiting for the DGX host to take back the GPU. The DGX host says: The shared LLM is restoring."
-    spark.started_as = ("active", "running", f"settling: {words}")
+    spark.after_start = [Shown("active", "running", f"settling: {words}")]
     spark.run(["start"])
 
     status, doc = run("service", "status")
@@ -129,8 +60,9 @@ def test_while_the_service_settles_status_says_so_in_the_hosts_words(spark: Fake
 
 def test_a_start_the_service_refuses_is_an_error_naming_the_journal(spark: FakeSystemd):
     assert run("service", "install")[0] == 0
-    spark.started_as = ("failed", "failed", "refused: FFmpeg is not on this service's PATH.")
-    spark.exit_status, spark.result = 78, "exit-code"
+    spark.after_start = [
+        Shown("failed", "failed", "refused: FFmpeg is not on this service's PATH.", exit_status=78, result="exit-code")
+    ]
 
     status, doc = run("service", "start")
 

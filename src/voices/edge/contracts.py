@@ -283,7 +283,10 @@ class QueueView(BaseModel):
 
 
 class ServiceView(BaseModel):
-    """What serves this Studio: its home, the source it loaded, the library and outputs it uses and its queue."""
+    """What serves this Studio: its home, the source it loaded, the library and outputs it uses and its queue.
+
+    ``public_origin`` is the one https:// origin its listener admits besides 127.0.0.1 and localhost, if any.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -293,3 +296,4 @@ class ServiceView(BaseModel):
     library: str
     outputs: str
     queue: QueueView
+    public_origin: str | None = None

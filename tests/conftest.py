@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from fakes.engine import FakeEngine
+from spark_cli_rig import FakeSystemd, spark_home
 from spark_lane_rig import Rig
 from worker_child import FAKE_ENGINES, WorkerChild, make_root
 
@@ -94,6 +95,12 @@ def start_worker(
     for worker in started:
         with suppress(VoicesError):
             worker.stop(time.monotonic() + 5)
+
+
+@pytest.fixture
+def spark(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeSystemd:
+    """A DGX Spark home under `tmp_path/home` whose systemd and listener are stand-ins (see `spark_cli_rig.py`)."""
+    return spark_home(monkeypatch, tmp_path)
 
 
 @pytest.fixture

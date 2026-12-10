@@ -12,7 +12,8 @@ attempt (the Mac cannot stop an MLX call, so its result is discarded when the ca
 published. A cancel that arrives while a stage publishes lets that publication finish and cancels what follows. A
 cancel the store cannot record is held in memory (``held``) and honoured all the same while this runner lives.
 
-Constructing a runner recovers its store: a publication a crash interrupted is finished; a stage that was running
+Constructing a runner recovers its store: a publication a crash interrupted is finished, or, when its folder cannot
+be written yet, left ``publishing`` for the queue to finish once it can; a stage that was running
 never reached ``publishing``, so it is proven unpublished and goes back to the queue unless its job was cancelled;
 a record that cannot be read is reported in ``problems`` and left as it is, and its client key submits nothing
 until that folder is gone. ``voices.jobs.loop`` runs the queue in the background and pauses it (``stall``) while
@@ -21,10 +22,17 @@ the store cannot record progress. A take a cancelled stage left in its job's fol
 
 import re
 import threading
+from contextlib import suppress
 from datetime import datetime, timedelta
 from uuid import uuid4
 
-from voices.domain.errors import InvalidInputError, JobKeyConflictError, JobNotFoundError, JobRecordError
+from voices.domain.errors import (
+    InvalidInputError,
+    JobKeyConflictError,
+    JobNotFoundError,
+    JobRecordError,
+    JobStoreUnwritableError,
+)
 from voices.jobs.book import Clock, JobBook, JobProblem, utc_clock
 from voices.jobs.kind import StageContext
 from voices.jobs.lane import Attempt, Lane
@@ -244,7 +252,8 @@ class JobRunner:
         """Finish an interrupted publication; requeue a stage proven unpublished unless the job was cancelled."""
         interrupted = next((stage for stage in job.stages if stage.state in ("running", "publishing")), None)
         if interrupted is not None and interrupted.state == "publishing":
-            self._stages.publish(job.id, interrupted.index)
+            with suppress(JobStoreUnwritableError):  # Its folder cannot be written yet: the queue publishes it later.
+                self._stages.publish(job.id, interrupted.index)
         elif interrupted is not None:
             self._stages.discard_output(job.id, interrupted.index)
 

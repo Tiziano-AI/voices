@@ -11,12 +11,12 @@ from rich.table import Table
 
 from voices.catalog import MAC
 from voices.cli_json import collection_payload, context_from_typer, emit_json, run_cli_action
-from voices.cli_support import LibraryOption, console
+from voices.cli_support import LibraryOption, PublicOriginOption, console
 from voices.config import DEFAULT_OUTPUT_DIR, get_library_path
 from voices.domain.contracts import SUPPORTED_LANGUAGE_LABELS
 from voices.domain.errors import InvalidInputError, WrongHomeError
 from voices.edge.app import LaunchOptions, launch_edge_server, studio_url
-from voices.edge.local_admission import parse_public_origin
+from voices.edge.local_admission import parse_public_origins
 from voices.home import current_home
 from voices.runtime_identity import get_runtime_identity
 from voices.spark.doctor import spark_rows, spark_sections
@@ -37,13 +37,7 @@ def register_diagnostic_commands(root: typer.Typer) -> None:
             int, typer.Option("--port", min=1, max=65535, help="Port of the studio's 127.0.0.1 listener.")
         ] = 8765,
         no_open: Annotated[bool, typer.Option("--no-open", help="Do not open the browser automatically.")] = False,
-        public_origin: Annotated[
-            str | None,
-            typer.Option(
-                "--public-origin",
-                help="Exact https:// origin of a public hostname whose proxy forwards to this listener.",
-            ),
-        ] = None,
+        public_origin: PublicOriginOption = None,
         library: LibraryOption = None,
     ) -> None:
         """Launch the bundled browser studio on 127.0.0.1."""
@@ -57,7 +51,7 @@ def register_diagnostic_commands(root: typer.Typer) -> None:
             if context.json_output:
                 raise InvalidInputError("JSON mode does not launch the browser studio.")
             lib = get_library_path(library)
-            origin = None if public_origin is None else parse_public_origin(public_origin)
+            origin = parse_public_origins(public_origin)
             engine = context.engine()
             console.print(f"[cyan]Studio:[/] {studio_url(port)}")
             if origin is not None:

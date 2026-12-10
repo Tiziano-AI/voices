@@ -1,6 +1,7 @@
 """Domain-specific exceptions and CLI exit codes for the voices product."""
 
 from collections.abc import Callable
+from pathlib import Path
 from typing import Literal
 
 EXIT_OK = 0
@@ -138,17 +139,20 @@ class JobRecordError(VoicesError):
 
 
 class JobStoreUnwritableError(VoicesError):
-    """The job store cannot record anything now (a full disk, a folder made unwritable), so nothing was changed.
+    """The job store, or the outputs or library a stage publishes into, cannot be written now (a full disk, a folder
+    made unwritable), so nothing was changed.
 
-    ``cause`` is the disk's own reason, such as "No space left on device". Trying again once it can write is safe.
+    ``root`` is that folder and ``cause`` the disk's own reason, such as "No space left on device". Trying again once
+    it can write is safe.
     """
 
     code = "job_store_unwritable"
     exit_code = EXIT_INTERNAL
 
-    def __init__(self, message: str, *, cause: str) -> None:
+    def __init__(self, message: str, *, cause: str, root: Path) -> None:
         super().__init__(message)
         self.cause = cause
+        self.root = root
 
 
 class SparkStateError(VoicesError):

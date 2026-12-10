@@ -38,7 +38,9 @@ A job is `queued`, `running`, `publishing`, then `done`, `failed` or `cancelled`
 `publishing`, then `done`, `failed` or `cancelled`. Each records `since`, when it entered its state. A job ends when
 every stage has ended: `cancelled` if any stage was, else `failed` if any failed, else `done`. Each change raises
 the job's `revision`; `wait(job_id, timeout, revision=...)` returns at the next change, when the job ends, or at
-the timeout.
+the timeout. A revision never comes back with other content, across restarts too: a shown reason or a held cancel
+raises it in memory only, at most `GAP - 1` (2^20 - 1) past the record (past that a reason is not shown and a hold is
+refused until the job records again), and loading adds `GAP` to every revision.
 
 A queued job carries a `reason`: `code`, `text`, `holder` (who holds what it waits for, when known) and `since`,
 when it began waiting for that reason. Repeating the same code keeps `since`. A reason is shown, never recorded: a
@@ -66,14 +68,16 @@ needs no model (a review given its transcript) skips the lane.
 the queue on one background thread. A failed engine call fails its stage and the job's later stages still run.
 
 A failure to record progress (a full disk, a folder made unwritable) anywhere in a job's path, storing its take
-included, pauses the queue instead of ending that thread; only the engine's own failure fails a stage. `stall` then
-keeps since when and why, in words for a person, every job not ended shows it, and the lane hears `idle()`. Every 5
-seconds the thread proves the store writes again (`JobStore.probe()`) before any lane or engine work, then carries
-on from what each job last recorded, as a restart would: a stage recorded `publishing` publishes again under its id
-and gets the first publication back; a take the store refused, kept in memory meanwhile, is stored without speaking
-again; any other stage whose result was never recorded returns to `pending` and runs its engine call again; a
-published stage never runs twice. A refused write leaves no part of a take on disk. Nothing restarts the thread; it
-never stops before `close()`.
+included, pauses the queue instead of ending that thread, and so do outputs or a library that refuse a publication's
+write; only the engine's own failure fails a stage. `stall` then keeps since when and why, naming the folder that
+refused, in words for a person; every job not ended shows it, and the lane hears `idle()`. Every 5 seconds the
+thread proves the store writes again (`JobStore.probe()`) before any lane or engine work, then carries on from what
+each job last recorded, as a restart would: a stage recorded `publishing` publishes again under its id and gets the
+first publication back, or finishes the one it had committed (recovery at start leaves one whose folder refuses to
+the queue the same way); a take the store refused, kept in memory meanwhile, is stored without speaking again; any
+other stage whose result was never recorded returns to `pending` and runs its engine call again; a published stage
+never runs twice. A refused write leaves no part of a take on disk. Nothing restarts the thread; it never stops
+before `close()`.
 
 ## The lane
 
@@ -123,7 +127,8 @@ Constructing a runner recovers its store before anything else can reach it:
 
 - A `publishing` stage is published again under the same id: the kept receipt returns the first publication, or the
   journal finishes or undoes the interrupted one and the stage publishes its staged take. Its engine call never
-  runs again, even if the job was cancelled.
+  runs again, even if the job was cancelled. When its outputs or library still refuse the write, it stays
+  `publishing` and the queue publishes it once it can.
 - A `running` stage never reached `publishing`, so it is proven unpublished: its output is removed and it returns
   to `pending`. The job queues with `service_restarted` unless a cancel was requested, which cancels it.
 - Queued jobs keep their order and show `service_restarted`. Receipts left by `done` stages are dropped.
@@ -157,7 +162,7 @@ instead ([Cancelling](#cancelling)).
 | `GET /api/jobs/{id}/stages/{i}/audio` | A kept take, whole or for one byte `Range` (206, or 416 past its end). |
 | `POST /api/jobs/{id}/stages/{i}/export` | Publishes a preview take to the outputs once. |
 | `POST /api/clone/save` | `{review_job_id, voice_id, name, transcript, overwrite}`: publishes a finished review's take as a voice once. |
-| `GET /api/service`, `POST /api/service/release` | Home, version, loaded source digest, library, outputs, queue counts, the pause (`queue.stalled`: `since`, `text`, or null), held cancels (`queue.cancels_held`) and the kept job folders the queue does not act on (`queue.problems`: `folder`, `text`); release gives the accelerator back once idle (the Mac has none to give). |
+| `GET /api/service`, `POST /api/service/release` | Home, version, loaded source digest, library, outputs, queue counts, the pause (`queue.stalled`: `since`, `text`, or null), held cancels (`queue.cancels_held`), the kept job folders the queue does not act on (`queue.problems`: `folder`, `text`) and the one public origin the listener admits besides loopback (`public_origin`, or null); release gives the accelerator back once idle (the Mac has none to give). |
 
 A view carries `state`, `revision`, `cancel_requested`, `reason` (a queued job's, or `queue_stalled` with the
 pause's text on every job not ended while the queue is paused), `ahead` (unended jobs submitted before it) and
@@ -167,24 +172,8 @@ the product error's code, such as `input_conflict`, `voice_already_exists` or `g
 jobs is 429 `JobQueueFullError`, an unknown job 404, a client key reused for another request 409, a change the store
 cannot record 503 `JobStoreUnwritableError`.
 
-Waits poll the runner on the event loop, so watching pages hold no worker thread, and end when the browser leaves.
-A browser opens about six connections to one host, so `web/src/lib/jobs.ts` keeps one watch for all of a page's
-jobs, shows a banner while it cannot reach the Studio, naming the home's way to bring it back (on the Mac, running
-`voices ui` again), and retries after 1, 2 and then every 5 seconds; the first ask after that answers at once.
-A 502, 503 or 504 whose body is not the Studio's `{error_code, detail}` comes from a proxy in front of it (the DGX
-Spark's public hostname while its service restarts) and counts as lost too: the page keeps following, retries and
-sends owed cancels again. The Studio's own 503 always carries that envelope and stays a refusal.
-
-The page shows a queued job's reason, and from 5 seconds on how long it has waited, with **Cancel**, wherever the
-job was started. While a job starts, runs or saves, it says so and what **Cancel** does then on this home: on the
-Mac the step under way finishes and is thrown away, on the DGX Spark its worker stops at once, and a save under way
-finishes and is kept; nothing after it runs. While the queue is paused, one banner gives the pause's text and each job says it is paused, still
-with **Cancel**. Closing a panel, choosing another voice, removing a board card or clearing the board cancels the jobs
-it started. Until the Studio records a cancel, a banner (also inside the creation dialog) says what it owes: held
-cancels, which the watch follows and sends again to a Studio that restarted and forgot them while the page is open;
-a cancel that could not reach the Studio, sent again until it does; or one refused, until dismissed. A refused submit
-shows its detail where it was asked for, and in full above the board when the Studio takes no new work (429, 503).
-The kept job folders the queue does not act on are named in a banner, read once as the page loads.
+[The Studio page](studio-page.md) owns how a page follows its jobs, tells the Studio's own answers from a proxy's
+(a lost connection, an expired sign-in) and shows waits, pauses and cancels.
 
 ### Kept takes
 

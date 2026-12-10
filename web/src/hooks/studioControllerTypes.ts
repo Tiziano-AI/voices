@@ -1,3 +1,4 @@
+import type { JobConnection } from '../lib/jobs';
 import type { StudioThemeId } from '../lib/themes';
 import type {
   AudioPlayResult,
@@ -31,8 +32,8 @@ export interface StudioControllerState {
   compareArtifacts: Record<string, RenderArtifact>;
   renderArtifact: RenderArtifact | null;
   deckJobs: DeckJobs;
-  /** The Studio stopped answering while this page follows jobs; following resumes once it is back. */
-  jobConnectionLost: boolean;
+  /** Why the Studio does not answer while this page follows jobs (lost, or a sign-in expired); following resumes. */
+  jobConnection: JobConnection;
   /** Why the queue is paused, while the jobs this page follows show it paused; they carry on by themselves. */
   jobQueuePause: string | null;
   /** What this page's cancels still owe the person until the Studio records them (held, unsent or refused). */

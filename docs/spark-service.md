@@ -11,9 +11,9 @@ Studio that loses its service says to run that command. The [lane](spark-lane.md
 | Part | Module | Contract |
 | --- | --- | --- |
 | Places | `voices.spark.places` | `SparkPlaces.default()`: every path below. `check(places)` reads what the service needs; `Readiness.refusals()` says in words what is missing. |
-| Service | `voices.spark.service` | `run_service(places, parts, stop) -> int` starts in order and serves until `stop` is set; `serve()` runs it with everything real until SIGTERM or SIGINT. |
+| Service | `voices.spark.service` | `run_service(places, parts, stop, public_origin=None) -> int` starts in order and serves until `stop` is set; `serve(public_origin)` runs it with everything real until SIGTERM or SIGINT. |
 | Status | `voices.spark.service_status` | Stages, the status line, and `read_status(places, unit)`: one reading of systemd, the listener, the grant record and lingering. |
-| Unit | `voices.spark.unit` | `unit_text(voices)`: the unit file, each directive with its reason as a comment. |
+| Unit | `voices.spark.unit` | `unit_text(voices, public_origin=None)`: the unit file, each directive with its reason as a comment; `named_origin(text)` reads back the public origin a unit names. |
 | systemd | `voices.spark.systemctl` | `UserUnit(run)`: `show()` and `act(...)` through `systemctl --user`; tests inject `run`. |
 | Client | `voices.spark.client` | `ServiceClient(port)` and `probe(port)`: requests to the listener, never a model. |
 | Commands | `voices.cli_service` | `serve`, `service ...` and `release`. |
@@ -31,7 +31,7 @@ Nothing here imports Torch or MLX, and nothing but the service's lane runs DGX's
 | Speech engine | `~/.local/share/voices/engines/f-5151/bin/python`, Voices' own environment for the worker |
 | Checkpoints | DGX's `~/.local/share/dgx/models/hub`, read by path and offline: `models--<org>--<name>/snapshots/<revision>/` with its `config.json` |
 | GPU host | DGX's `serve.py`, run as `/usr/bin/python3 -B serve.py gpu-slot ...` with no shell; its handover notice |
-| Listener | `127.0.0.1:8765` |
+| Listener | `127.0.0.1:8765`, whatever [public origin](#public-origin) it admits |
 
 ## Start
 
@@ -46,8 +46,11 @@ Nothing here imports Torch or MLX, and nothing but the service's lane runs DGX's
    words. A `wait` is retried in process, never turned into an exit; the grant is never adopted.
 4. Say `starting`, check the machine, finish the library's and the outputs' interrupted publications, then build the
    Studio, whose job store recovers its jobs.
-5. Say `serving` and listen with the Studio and the job API, the runner on the lane, and the lane's watchdog and
-   quiet period.
+5. Listen with the Studio and the job API, the runner on the lane, and the lane's watchdog and quiet period; say
+   `serving` only once the bound socket accepts, so a command that follows finds the Studio.
+
+A stop that arrives once the Studio is built, or a listener that cannot bind, still closes what building it opened:
+the upload spool and the runner, whether or not the app's lifespan ran.
 
 The machine is checked after settling, so a grant an earlier service left goes back even when something the service
 needs has gone since; settling needs only DGX's `serve.py`.
@@ -70,7 +73,7 @@ too (`service_restarted`), instead of failing it as a worker that exits by itsel
 | 0 | Stopped | Done |
 | 78 | Refused: what a restart cannot cure. An unsafe state folder; a grant record that cannot be read; FFmpeg not on `PATH`; no engine interpreter; a worker file or the Studio's pages missing from this install; a pinned snapshot missing from the hub; an interrupted publication that cannot be finished | Not restarted (`RestartPreventExitStatus`) |
 | 1 | The listener ended by itself | Restarted |
-| 5 | The port is taken (`service_control`) | Restarted |
+| 5 | The port is taken (`service_control`): it says `stopping` with the port and that another program holds it | Restarted |
 | other | Anything else | Restarted |
 
 A refusal says `refused` with its words, which the command then prints as error `service_refused`.
@@ -82,14 +85,17 @@ stage is `waiting`, `settling`, `starting`, `serving`, `stopping` or `refused`. 
 environment first, so the worker never inherits it.
 
 `voices service status` reads, once each and changing nothing: `systemctl --user show voices.service`, a GET to
-`/api/service` on the listener, the grant record (without the lock) and `/var/lib/systemd/linger`. It runs no
+`/api/service` on the listener, the unit file's public origin, the grant record (without the lock) and
+`/var/lib/systemd/linger`. It runs no
 `gpu-slot` command. Its `state` is one of:
 
 | State | Meaning |
 | --- | --- |
 | `not_installed` | No unit file and systemd knows none |
-| `waiting`, `settling`, `serving`, `stopping` | Active, at that stage |
-| `starting` | Being started, or active and checking before it listens |
+| `serving` | Active and the listener answers |
+| `waiting`, `settling`, `stopping` | Active, at that stage |
+| `starting` | Being started, or active and not answering yet: checking, recovering or binding |
+| `not_answering` | Active and saying `serving`, but the listener does not answer: the journal says why; stop and start it |
 | `restarting` | Waiting to be restarted after a failure |
 | `failed` | Ended in failure; 78 is a refusal |
 | `stopped` | Not running |
@@ -115,7 +121,25 @@ reason is a comment above it.
 | `OOMPolicy` | `continue` | When the kernel ends the worker for memory, the service carries on and the job runs again. |
 | `WantedBy` | `default.target` | Starts with the user's manager: at boot once lingering is on. Voices does not turn lingering on; status reports it. |
 
-`tests/test_unit_text.py` holds the exact text.
+`tests/test_unit_text.py` holds the exact text, with a public origin and without.
+
+## Public origin
+
+`voices service install --public-origin https://studio.example.com` makes the Studio also admit that one origin,
+whose tunnel on this machine forwards its hostname to the listener, which stays on `127.0.0.1`. The unit's
+`ExecStart` then runs `voices serve --public-origin <origin>`, with the origin's reason as a comment above it.
+
+The value is one exact `https://` origin: lowercase DNS labels and an optional port other than 443, with no path,
+query, fragment, credentials, wildcard, space or control character, and not localhost. The one parser
+(`voices.edge.local_admission.parse_public_origin`) decides it, and the unit accepts only what it then writes as one
+word systemd reads literally: no `%` specifier, `$` variable, quote, backslash or `;`. A value it refuses, or a second
+`--public-origin`, is `invalid_input` (exit 2) and leaves the unit as it was; `voices serve` refuses such a value
+with 78, as a restart would read the same unit.
+
+Installing again without the option removes the origin and says so. The running service keeps what it started with
+until `voices service stop` and `voices service start`. `service status` and doctor name both:
+`public_origin.admitted`, what the answering Studio admits (its `/api/service` view's `public_origin`), and
+`public_origin.unit`, what the unit names.
 
 ## Commands
 
@@ -125,7 +149,7 @@ same in lines.
 ### `serve`
 
 ```bash
-voices serve
+voices serve [--public-origin https://studio.example.com]
 ```
 
 Runs the service in this process, as the unit does. `voices --json serve` refuses (`invalid_input`): JSON mode
@@ -134,19 +158,23 @@ reads the service through `service status`.
 ### `service install`, `start`, `stop`, `status`, `uninstall`
 
 ```bash
-voices service install
+voices service install [--public-origin https://studio.example.com]
 voices service start
 voices --json service status
 voices service stop
 voices service uninstall
 ```
 
-- `install` writes the unit, reloads systemd and enables it: `{"unit_file", "exec_start", "status"}`.
-- `start` resets a failed unit, starts it and watches up to 10 s until it is waiting, settling or serving:
-  `{"status"}`. A unit that fails or stops meanwhile is `service_control` (exit 5) naming why.
+- `install` writes the unit, reloads systemd and enables it:
+  `{"unit_file", "exec_start", "public_origin", "previous_public_origin", "status"}`.
+- `start` resets a failed unit, starts it and watches up to 10 s for its Studio to answer, so the next command finds
+  it: `{"status"}`, `serving`. A unit that fails, stops or is restarted meanwhile (a port another program holds) is
+  `service_control` (exit 5) with its words. So is a Studio that has not answered by then, naming what the service
+  does meanwhile (settling, waiting, starting, or running but not answering); it carries on, and `service status`
+  says when it serves.
 - `stop` stops it, the worker with it: `{"status"}`.
 - `status` writes the status document itself: `unit`, `state`, `says` (the service's last words), `unit_file`,
-  `systemd` (`load`, `active`, `sub`, `enabled`, `main_pid`, `result`, `exit_status`, `restarts`),
+  `public_origin` (`admitted`, `unit`), `systemd` (`load`, `active`, `sub`, `enabled`, `main_pid`, `result`, `exit_status`, `restarts`),
   `systemd_problem`, `listener` (`url`, `answering`, `version`, `problem`), `grant` (`recorded`, `grant`,
   `recorded_at`, `service_pid`, `problem`) and `linger`.
 - `uninstall` stops the unit and, unless a grant is still recorded (`grant_unsettled`, exit 5), disables it, clears
@@ -189,13 +217,15 @@ imports no Torch. A Mac's doctor reports `home: "mac"`.
 ## Tests
 
 The service runs in-process on the [test host](spark-slot.md#test-host) with real worker children on the fake
-engines, a temporary home and an injected listener; `systemctl` never runs.
+engines, a temporary home and an injected listener, or the real one on a free port; `systemctl` never runs.
 
 | Proves | File |
 | --- | --- |
 | The unit's exact text and each designed directive | `test_unit_text.py` |
-| Start order, settle before listen, each refusal's 78, stop, the listener, the status socket | `test_spark_service.py` |
+| Start order, settle before listen, each refusal's 78, stop, the status socket | `test_spark_service.py` |
+| `serving` only once the Studio answers, a taken port, a stop before listening, the public origin on loopback | `test_spark_service_listen.py` |
 | Lane cases 1 to 7 through the service | `test_spark_lane_crash.py` |
 | Lane cases 34 to 37: an older host, the private state root, the command and the worker as the service's child, old processes never signalled | `test_spark_service_host.py` |
 | The commands on both homes, with systemd and the listener stood in | `test_cli_service.py` |
+| `service start`'s watch, each status state, the public origin in the unit, status and doctor, hostile values | `test_cli_service_watch.py` |
 | `serve` and doctor in a child without Torch or the Mac's packages | `test_spark_imports.py` |

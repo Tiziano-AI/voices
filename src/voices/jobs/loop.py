@@ -64,11 +64,14 @@ class QueueLoop:
         self._thread.start()
 
     def close(self) -> None:
-        """Stop the thread once its current stage, or its current rest after a stall, has ended."""
+        """Stop the thread once its current stage, which the lane ends as a restart would, or its current rest
+        after a stall, has ended."""
         with self._book.lock:
             self._stopping = True
             self._book.changed.notify_all()
             thread = self._thread
+        if self._lane is not None:
+            self._lane.stop()
         if thread is not None:
             thread.join()
 

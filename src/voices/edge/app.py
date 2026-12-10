@@ -42,6 +42,7 @@ from voices.edge.storage import StudioSpool
 from voices.edge.studio_jobs import hold_studio_jobs
 from voices.home import current_home
 from voices.jobs.kind import StageContext
+from voices.jobs.lane import Lane
 from voices.jobs.runner import JobRunner
 from voices.jobs.store import JobStore
 from voices.jobs.takes import JobLimits
@@ -147,13 +148,15 @@ def create_edge_app(
     public_origin: PublicOrigin | None = None,
     spool_parent: Path | None = None,
     limits: JobLimits = JobLimits(),
+    lane: Lane | None = None,
 ) -> FastAPI:
     """Create the Studio app for one library and outputs folder, whose jobs live under ``job_root``.
 
-    Building the app recovers the jobs a previous Studio left there; the app runs them while it serves.
+    Building the app recovers the jobs a previous Studio left there; the app runs them while it serves, through
+    ``lane`` on the DGX Spark (the Mac's engine runs in this process).
     """
     app = StudioApp(_gate_policy(public_origin))
-    runner = JobRunner(JobStore(job_root), StageContext(engine, library, out_dir, compute), None, limits=limits)
+    runner = JobRunner(JobStore(job_root), StageContext(engine, library, out_dir, compute), lane, limits=limits)
     context = StudioContext(runner=runner, spool=StudioSpool.open(spool_parent))
     app.state.context = context
     checkpoints = speech_checkpoints(engine, compute)

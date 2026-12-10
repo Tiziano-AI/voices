@@ -8,6 +8,7 @@ EXIT_INPUT = 2
 EXIT_MISSING = 3
 EXIT_GENERATION = 4
 EXIT_INTERNAL = 5
+EXIT_REFUSED = 78  # The DGX Spark service refuses to start for a reason no restart can cure (EX_CONFIG).
 
 
 class VoicesError(Exception):
@@ -169,6 +170,44 @@ class GrantUnsettledError(VoicesError):
 
     code = "grant_unsettled"
     exit_code = EXIT_INTERNAL
+
+
+class ServiceRefusedError(VoicesError):
+    """The DGX Spark service will not start: something it needs is missing or unsafe, and a restart cannot fix it.
+
+    Its exit status is the one the service's unit names in ``RestartPreventExitStatus``, so systemd does not retry.
+    """
+
+    code = "service_refused"
+    exit_code = EXIT_REFUSED
+
+
+class ServiceRunningError(VoicesError):
+    """The DGX Spark service, or a speech engine it left, still runs, so only it may act on its grant."""
+
+    code = "service_running"
+    exit_code = EXIT_INPUT
+
+
+class ServiceNotRunningError(VoicesError):
+    """No Voices service answers on this DGX Spark's 127.0.0.1:8765."""
+
+    code = "service_not_running"
+    exit_code = EXIT_MISSING
+
+
+class ServiceControlError(VoicesError):
+    """systemd could not install, start, stop or describe the DGX Spark service, or the service failed to start."""
+
+    code = "service_control"
+    exit_code = EXIT_INTERNAL
+
+
+class WrongHomeError(VoicesError):
+    """The command belongs to Voices' other home: the Mac runs its Studio itself, the DGX Spark through a service."""
+
+    code = "wrong_home"
+    exit_code = EXIT_INPUT
 
 
 class SlotRefusedError(VoicesError):

@@ -158,3 +158,21 @@ def test_a_cancel_while_waiting_for_the_gpu_ends_the_wait_and_settles_the_grant(
     eventually(lambda: lane.phase == "idle")
     assert [call["operation"] for call in rig.calls()] == ["reserve", "status", "release"]
     assert not rig.recorded()
+
+
+def test_a_service_stopping_while_a_job_waits_for_the_gpu_puts_it_back_and_takes_no_other(rig: Rig):
+    rig.host.claim("local-image")
+    lane = rig.lane()
+    job = attempt("design")
+    rig.host.after_call = lambda call: lane.stop() if call["operation"] == "reserve" else None
+
+    with pytest.raises(LaneInterruption) as interruption:
+        lane.ensure_worker(job)
+    with pytest.raises(LaneInterruption) as next_one:
+        lane.ensure_worker(attempt("design"))
+
+    assert (interruption.value.code, next_one.value.code) == ("service_restarted", "service_restarted")
+    assert "Voices service is stopping" in interruption.value.text
+    eventually(lambda: lane.phase == "idle")
+    assert [call["operation"] for call in rig.calls()] == ["reserve", "status", "release"]
+    assert not rig.recorded()

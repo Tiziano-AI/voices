@@ -102,11 +102,14 @@ One mutex, the turn, lets one thread act on the grant and the worker at a time:
   the worker's process group at once. A cancelled job gets `EngineStoppedError`; memory pressure gets
   `LaneInterruption("memory_short")` and the stage runs again after the cadence. An answer that arrived before
   the stop stands. A worker that exits by itself fails the job with how it ended, unless memory shows the kernel
-  ended it.
+  ended it or it ended on a SIGTERM from outside Voices (a systemd stop of the control group): then the job is
+  requeued `service_restarted`.
 - `release_now()` lets an idle worker go at once, and a busy one once the queue is empty (`idle()`).
 
-`settle(stop)` is the service's start: it releases the recorded grant every 10 s until confirmed (every 0.25 s from
-its next try once a notice for it is live) and returns True, or False once `stop` is set. `close()` stops the
+`settle(stop, report)` is the [service's start](spark-service.md#start): it releases the recorded grant every 10 s
+until confirmed (every 0.25 s from its next try once a notice for it is live), passing the host's words to `report`
+after each try, and returns True, or False once `stop` is set. `stop()`, from the runner's close, ends the attempt
+in hand with `LaneInterruption("service_restarted")` and refuses every later one the same way. `close()` stops the
 keeper and the watchdog, ends the worker and tries one release; an unconfirmed record stays for the next start.
 
 ## Cadences and bounds
@@ -189,18 +192,19 @@ A handover overrides a step aside under way, never the reverse.
 `tests/spark_lane_rig.py` builds one lane on the [test host](spark-slot.md#test-host) and its notice, real worker
 children on the fake engines, scripted memory and a clock moved only by the lane's own waits (a test can make one
 thread's waits real). Its lanes have no quiet period unless a test sets one. Crash cases run a service in a child
-(`tests/spark_lane_child.py`) that dies before or after one host call, then rebuild the lane on the same state
-folder.
+(`tests/spark_lane_child.py`) that dies before or after one host call, then start the
+[service](spark-service.md#tests) on the same state folder.
 
 | Cases | File |
 | --- | --- |
-| 1 to 7: crashes, the old worker holding the lock, reboot | `test_spark_lane_crash.py` |
+| 1 to 7: crashes, the old worker holding the lock, reboot; each next service settles, then serves | `test_spark_lane_crash.py` |
 | 8 to 12: handover idle, loading, calling (a batch keeps its published row), just after the bind; notices that cannot be validated or are not for the grant | `test_spark_lane_handover.py` |
 | 13 to 16: bind answers | `test_spark_lane_bind.py` |
 | 17 to 20: lost and malformed replies | `test_spark_lane_replies.py` |
 | 21 to 26: cadence, memory, release cadence, settle after stop, unsettled start | `test_spark_lane_cadence.py` |
 | 27 to 33: stepping aside idle and busy, the hold-off's end and expiry, none after an ordinary release, no overlapping calls, statuses that say nothing; the quiet period and `release_now` | `test_spark_lane_step_aside.py` |
-| One full cycle through the test host's script run as a real child, one acquisition | `test_lane_real_cli.py` |
+| 34 to 37: an older host, the private state root, the command and the worker as the service's child, old processes never signalled | `test_spark_service_host.py` |
+| A stop while waiting for the GPU; one full cycle through the test host's script run as a real child | `test_spark_lane_flow.py`, `test_lane_real_cli.py` |
 | Reading the notice and the status, the dispatch gate | `test_spark_handover.py` |
 | The ordinary life, the engine's calls, cancel and memory pressure mid-call | `test_spark_lane_flow.py` |
 | Reading `/proc` and saying what pressure is | `test_spark_memory.py` |

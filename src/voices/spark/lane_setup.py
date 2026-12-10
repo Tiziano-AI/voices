@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Final, Literal, Protocol
 
 from voices.catalog import SPARK, Catalogue
-from voices.domain.engine_contracts import Role
+from voices.domain.engine_contracts import ModelPin, Role
 from voices.domain.errors import MissingDependencyError
 from voices.runtime_identity import RuntimeIdentity
 from voices.spark.memory import HOST_FLOOR, gib
@@ -115,10 +115,15 @@ class WorkerSetup:
     def load(self, role: Role) -> Frame:
         """The ``load`` request for a role: its pinned checkpoint, read from its snapshot folder in the hub."""
         pin = self.catalogue.pins[role]
-        snapshot = self.hub / f"models--{pin.model_id.replace('/', '--')}" / "snapshots" / pin.revision
+        snapshot = snapshot_folder(self.hub, pin)
         loop = self.loop if role in ("design", "base") else None
         frame: Frame = {"op": "load", "role": role, "model_id": pin.model_id, "revision": pin.revision, "loop": loop}
         return {**frame, "snapshot": os.path.normpath(snapshot.absolute())}
+
+
+def snapshot_folder(hub: Path, pin: ModelPin) -> Path:
+    """Where the Hugging Face hub keeps a pinned checkpoint's snapshot; the worker loads it by this path."""
+    return hub / f"models--{pin.model_id.replace('/', '--')}" / "snapshots" / pin.revision
 
 
 def worker_identity(hello: Frame, ready: Frame) -> RuntimeIdentity:
@@ -160,6 +165,8 @@ STARTING_NEEDS = "starting the speech engine with its first model"
 CANCELLED_WAITING = "The job was cancelled while it waited for the GPU."
 CANCELLED_RUNNING = "The job was cancelled, so Voices stopped its speech engine."
 REQUEUED = "The speech engine stopped before this job's turn, so the job waits for it to start again."
+LEAVING = "The Voices service is stopping, so the job waits to run again once it is back."
+TERMINATED = "The speech engine was stopped from outside Voices, so the job waits to run again."
 
 
 def model(role: Role) -> str:

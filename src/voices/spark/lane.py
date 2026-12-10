@@ -7,7 +7,9 @@ whether another studio waits. Keeping and giving back the grant is :class:`~voic
 quiet period, ``release_now``, the handover watchdog, stepping aside and settling. ``docs/spark-lane.md`` owns this.
 """
 
+import signal
 from collections.abc import Callable
+from typing import Final
 
 from voices.domain.engine_contracts import ROLES, Role
 from voices.domain.errors import (
@@ -29,6 +31,8 @@ from voices.spark.slot_cli import Admit, Refuse, SlotStatus, SlotUncertain, Wait
 from voices.spark.worker_process import WorkerProcess
 from voices.spark_worker.protocol import Frame
 
+TERMINATED: Final = ("exited", -signal.SIGTERM)  # A worker that SIGTERM ended, which the service never sends it.
+
 
 class SlotLane(LaneHold):
     """The DGX Spark service's lane over the host's ``gpu-slot`` command, its grant record and one worker.
@@ -42,7 +46,7 @@ class SlotLane(LaneHold):
     def ensure_worker(self, attempt: Attempt) -> None:
         self._idle = False
         self._start()
-        with self._turn(attempt):
+        with self._in_hand_until_leaving(attempt), self._turn(attempt):
             try:
                 while not self._ready_for(attempt.roles):
                     self._step(attempt)
@@ -51,7 +55,7 @@ class SlotLane(LaneHold):
                     self._phase = "settling"
 
     def call[T](self, attempt: Attempt, fn: Callable[[], T]) -> T:
-        with self._turn(attempt):
+        with self._in_hand_until_leaving(attempt), self._turn(attempt):
             self._look()
             if not self._ready_for(attempt.roles):
                 if self._gate.drain is not None:
@@ -245,7 +249,7 @@ class SlotLane(LaneHold):
             raise self._interruption(closed.why) from None
         except (WorkerGoneError, WorkerExitAmbiguousError) as error:
             self._drop_worker()
-            ending = self._ending(attempt, watch)
+            ending = self._ending(attempt, watch, error)
             if ending is None:
                 raise
             raise ending from error
@@ -254,13 +258,20 @@ class SlotLane(LaneHold):
         self._last_used = self._clock.now()
         return result
 
-    def _ending(self, attempt: Attempt, watch: Watch) -> Exception | None:
-        """What a worker that ended mid-request means for the job, when it is more than the worker's own ending."""
+    def _ending(
+        self, attempt: Attempt, watch: Watch, error: WorkerGoneError | WorkerExitAmbiguousError
+    ) -> Exception | None:
+        """What a worker that ended mid-request means for the job, when it is more than the worker's own ending.
+
+        A SIGTERM from outside the service is a stop of the service's unit, which systemd sends to the worker and
+        the service at once: the job goes back to the queue as it would at the restart that follows."""
         halted = watch.halted
         if attempt.cancelled.is_set() or (halted is not None and halted[0] == "cancelled"):
             return EngineStoppedError(said.CANCELLED_RUNNING)
         if halted is not None and halted[0] == "handover":
             return LaneInterruption("dgx_handover", halted[1])
+        if halted is None and isinstance(error, WorkerGoneError) and (error.ending, error.status) == TERMINATED:
+            return LaneInterruption("service_restarted", said.TERMINATED)
         if halted is not None:
             text = halted[1]
         else:

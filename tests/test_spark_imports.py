@@ -7,6 +7,7 @@ return `None`, as on a machine without it.
 """
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -43,13 +44,21 @@ def _absent_on_spark() -> list[str]:
     return sorted(absent)
 
 
-def _run_on_spark(script: str, *arguments: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+def _run_on_spark(
+    script: str, *arguments: str, cwd: Path | None = None, home: Path | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run ``script`` as on a DGX Spark install; ``home`` replaces ``HOME``, so nothing of this user's is read."""
+    env = None if home is None else {**os.environ, "HOME": str(home)}
+    if env is not None:
+        env.pop("XDG_CONFIG_HOME", None)
+        env.pop("VOICES_LIBRARY", None)
     return subprocess.run(
         [sys.executable, "-I", "-c", ABSENT_ON_SPARK + script, json.dumps(_absent_on_spark()), *arguments],
         capture_output=True,
         text=True,
         check=False,
         cwd=cwd,
+        env=env,
     )
 
 
@@ -105,25 +114,114 @@ def test_cli_help_runs_without_the_mac_only_packages(arguments):
     assert result.stderr == ""
 
 
-def test_doctor_does_not_crash_on_a_spark_home(tmp_path):
-    """Doctor reports no Spark-specific readiness yet; here it must only run and name the service's packages."""
-    library = tmp_path / "library"
+def test_doctor_on_a_spark_home_reports_the_service_without_the_gpu_host_or_torch(tmp_path):
+    """On the Spark, doctor runs without Torch or the Mac's packages and asks no GPU host: no ``serve.py`` exists
+    here, and systemd and the listener are stand-ins, so nothing of this Mac's user is read."""
+    library, home_dir = tmp_path / "library", tmp_path / "home"
+    home_dir.mkdir()
     result = _run_on_spark(
         """
 from types import SimpleNamespace
 from voices import home
 home.sys = SimpleNamespace(platform="linux")
 home.platform = SimpleNamespace(machine=lambda: "aarch64")
+from voices.spark import service_status, systemctl
+from voices.spark.client import Listener
+systemctl.run_systemctl = lambda arguments: systemctl.Ran(None, "", "systemctl is not installed here")
+service_status.probe = lambda port: Listener(f"http://127.0.0.1:{port}", False, None, None)
+service_status.lingering = lambda: None
 from voices.cli_entrypoint import main
 sys.argv = ["voices", "--json", "doctor", "--library", sys.argv[2]]
 main()
 """,
         str(library),
         cwd=tmp_path,
+        home=home_dir,
     )
     assert result.returncode == 0, result.stderr
     assert result.stderr == ""
     payload = json.loads(result.stdout)
+    assert payload["home"] == "spark"
     assert sorted(payload["runtime"]["packages"]) == ["huggingface-hub", "numpy", "pydantic"]
     assert payload["library"]["path"] == str(library.resolve())
     assert payload["library"]["voice_count"] == 0
+    assert payload["models"]["hub"] == str(home_dir / ".local/share/dgx/models/hub")
+    assert {pin["present"] for pin in payload["models"]["checkpoints"].values()} == {False}
+    assert payload["engine"]["present"] is False
+    service = payload["service"]
+    assert (service["state"], service["systemd_problem"]) == ("unknown", "systemd cannot be asked about "
+                                                                        "voices.service: systemctl is not installed "
+                                                                        "here.")  # fmt: skip
+    assert service["grant"] == {"recorded": False, "grant": None, "recorded_at": None, "service_pid": None,
+                                "problem": None}  # fmt: skip
+    assert "compute" not in payload
+    assert any("speech engine's environment" in refusal for refusal in payload["refusals"])
+    assert not (home_dir / ".local/state").exists()  # Doctor creates nothing.
+
+
+SPARK_HOME = """
+from types import SimpleNamespace
+from voices import home
+home.sys = SimpleNamespace(platform="linux")
+home.platform = SimpleNamespace(machine=lambda: "aarch64")
+"""
+
+
+def test_voices_serve_refuses_what_a_restart_cannot_cure_with_exit_status_78(tmp_path):
+    """The real command, entry point and exit path: no speech engine environment is installed in this home."""
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    script = SPARK_HOME + "from voices.cli_entrypoint import main\nsys.argv = ['voices', 'serve']\nmain()\n"
+    result = _run_on_spark(script, cwd=tmp_path, home=home_dir)
+    assert result.returncode == 78, result.stderr
+    assert "speech engine's environment is not installed" in result.stderr
+    assert result.stderr.splitlines()[0].startswith("starting: ")
+    state = home_dir / ".local/state/voices"
+    assert os.listdir(state) == ["spark"] and (state.stat().st_mode & 0o777) == 0o700
+
+
+def test_the_whole_start_runs_without_torch_or_the_macs_packages(tmp_path):
+    """Every step up to a listening Studio, on a home with every place in order and no GPU host asked."""
+    result = _run_on_spark(
+        SPARK_HOME
+        + """
+import threading
+from pathlib import Path
+from fastapi.testclient import TestClient
+from voices.catalog import SPARK
+from voices.spark.lane_setup import snapshot_folder
+from voices.spark.places import SparkPlaces
+from voices.spark.service import ServiceParts, run_service
+from voices.spark.worker_process import ENGINES, MAIN
+tmp = Path(sys.argv[2])
+(tmp / "engine/bin").mkdir(parents=True)
+(tmp / "engine/bin/python").symlink_to(sys.executable)
+for pin in SPARK.pins.values():
+    snapshot_folder(tmp / "hub", pin).mkdir(parents=True)
+    (snapshot_folder(tmp / "hub", pin) / "config.json").write_text("{}")
+(tmp / "web").mkdir()
+(tmp / "web/index.html").write_text("<!doctype html>")
+places = SparkPlaces(
+    library=tmp / "library", outputs=tmp / "outputs", state=tmp / "state", engine=tmp / "engine", hub=tmp / "hub",
+    serve_py=tmp / "serve.py", slot_python=Path(sys.executable), notice=tmp / "notice.json", worker_main=MAIN,
+    worker_engines=ENGINES, web_dist=tmp / "web",
+)
+seen, said = [], []
+def listen(app, port, stop, stopping):
+    with TestClient(app, base_url=f"http://127.0.0.1:{port}") as client:
+        seen.append(client.get("/api/service").json()["home"])
+        seen.append(client.get("/api/ui-config").json()["base_model_id"])
+    return True
+parts = ServiceParts(say=lambda stage, text: said.append(stage), listen=listen, which=lambda name: "/usr/bin/ffmpeg")
+code = run_service(places, parts, threading.Event())
+print(json.dumps({"code": code, "seen": seen, "said": said}))
+""",
+        str(tmp_path),
+        home=tmp_path,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {
+        "code": 0,
+        "seen": ["spark", "Qwen/Qwen3-TTS-12Hz-1.7B-Base"],
+        "said": ["starting", "serving", "stopping"],
+    }

@@ -15,6 +15,7 @@ from voices.cli_json import CliContext, run_cli_action
 from voices.cli_library import register_library_commands
 from voices.cli_outputs import outputs_app
 from voices.cli_record import record_app
+from voices.cli_service import register_service_commands
 from voices.cli_speech import register_speech_commands
 from voices.cli_transcribe import register_transcription_commands
 from voices.compute import ComputeSelection
@@ -58,3 +59,4 @@ register_library_commands(app)
 register_speech_commands(app)
 register_alignment_commands(app)
 register_transcription_commands(app)
+register_service_commands(app)

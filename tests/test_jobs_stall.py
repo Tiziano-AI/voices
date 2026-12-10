@@ -74,6 +74,7 @@ def test_a_store_full_after_publishing_pauses_the_queue_then_it_records_that_one
     assert len(engine.arguments("speak")) == 1
     assert len(list_output_artifacts(tmp_path / "outputs", "test_voice")) == 1
     assert [event[0] for event in lane.events] == ["ensure", "call", "idle", "idle"]
+    assert lane.stopped, "Closing the runner tells the lane its service stops."
 
 
 def test_a_store_full_before_the_engine_call_runs_nothing_until_it_records_then_runs_the_stage_once(tmp_path, library):

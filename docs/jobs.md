@@ -45,7 +45,7 @@ when it began waiting for that reason. Repeating the same code keeps `since`.
 | Code | Set by | Meaning |
 | --- | --- | --- |
 | `behind_job` | submit | Jobs submitted earlier run first. |
-| `service_restarted` | recovery | The runner restarted; the job waits to run again. |
+| `service_restarted` | recovery, the lane | The runner restarted, or a DGX Spark service stopping ended its attempt; the job waits to run again. |
 | `slot_wait`, `memory_short`, `stepping_aside`, `dgx_handover`, `grant_unsettled`, `loading_model` | the lane | Why its worker is not ready yet, or why the lane ended an attempt (the stage then runs again). |
 
 ## Running
@@ -77,6 +77,7 @@ call again, and a published stage never runs twice. Nothing restarts the thread;
 | `call(attempt, fn)` | once per stage | Run the engine call on that worker; end it and raise once `attempt.cancelled` is set. |
 | `idle()` | when the queue empties or pauses | Start the quiet period after which an idle worker is let go. |
 | `release_now()` | on request | Let an idle worker go at once; while a job runs, once the queue empties. |
+| `stop()` | from `close()` | End the attempt in hand with `LaneInterruption("service_restarted")` and take no other: the service is stopping. |
 
 Either blocking method may raise `LaneInterruption(code, text, holder)`: the stage never produced output, so it
 returns to `pending`, the job queues with that reason, and the next attempt runs the engine call again. Reports

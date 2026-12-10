@@ -23,12 +23,12 @@ export class EdgeRequestError extends Error {
 }
 
 /**
- * How a person brings each home's Studio back once it stops answering, with the installed product; null where that
- * home has no wording yet (the DGX Spark's comes with its service).
+ * How a person brings each home's Studio back once it stops answering, with the installed product: the Mac's runs in
+ * a Terminal, the DGX Spark's is a service that systemd restarts.
  */
-const RESTART_ADVICE: Record<Home, string | null> = {
+const RESTART_ADVICE: Record<Home, string> = {
   mac: 'Run "voices ui" in Terminal again and leave it running.',
-  spark: null,
+  spark: 'If it does not come back by itself, run "voices service start" on the DGX Spark.',
 };
 
 let studioHome: Home | null = null;

@@ -244,6 +244,16 @@ class Grants:
             raise RuntimeError("The grant record is used and settled only while the service lock is held.")
 
 
+def peek(state: SparkState) -> GrantRecord | None:
+    """The recorded grant as it stands, read without the lock and without creating anything: what a status shows.
+    None when nothing is recorded, or ``spark/`` does not exist; :class:`SparkStateError` or
+    :class:`GrantRecordError` when it cannot be read safely."""
+    if not os.path.lexists(state.spark):
+        return None
+    with state.directory() as spark_fd:
+        return _read(spark_fd, state.spark / RECORD)
+
+
 StopSettle = Literal["lock_held", "nothing_recorded", "released", "kept"]
 
 
@@ -258,6 +268,8 @@ def settle_after_stop(
     """Settle what a stopped service left: nothing while its lock is taken (the service, or a worker it left, still
     runs); otherwise release the recorded grant every ``SETTLE_INTERVAL`` seconds until the host confirms, within
     ``within`` seconds, and keep the record unless it does. Returns what happened and the host's last answer."""
+    if not os.path.lexists(state.spark):
+        return "nothing_recorded", None  # No service ever ran here; nothing is created.
     lock = ServiceLock.try_take(state)
     if lock is None:
         return "lock_held", None

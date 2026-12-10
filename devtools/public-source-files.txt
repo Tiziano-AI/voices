@@ -22,6 +22,7 @@ docs/audio-inference.md
 docs/jobs.md
 docs/performance-identity.md
 docs/spark-lane.md
+docs/spark-service.md
 docs/spark-slot.md
 docs/spark-worker.md
 examples/prompts/basic.jsonl
@@ -82,6 +83,7 @@ src/voices/cli_library.py
 src/voices/cli_outputs.py
 src/voices/cli_record.py
 src/voices/cli_review.py
+src/voices/cli_service.py
 src/voices/cli_speech.py
 src/voices/cli_support.py
 src/voices/cli_transcribe.py
@@ -123,6 +125,8 @@ src/voices/jobs/store.py
 src/voices/jobs/takes.py
 src/voices/runtime_identity.py
 src/voices/spark/__init__.py
+src/voices/spark/client.py
+src/voices/spark/doctor.py
 src/voices/spark/grant.py
 src/voices/spark/handover.py
 src/voices/spark/lane.py
@@ -130,7 +134,12 @@ src/voices/spark/lane_hold.py
 src/voices/spark/lane_setup.py
 src/voices/spark/lane_watch.py
 src/voices/spark/memory.py
+src/voices/spark/places.py
+src/voices/spark/service.py
+src/voices/spark/service_status.py
 src/voices/spark/slot_cli.py
+src/voices/spark/systemctl.py
+src/voices/spark/unit.py
 src/voices/spark/worker_group.py
 src/voices/spark/worker_engine.py
 src/voices/spark/worker_process.py
@@ -178,6 +187,7 @@ tests/job_scenarios.py
 tests/publication_scenarios.py
 tests/spark_lane_child.py
 tests/spark_lane_rig.py
+tests/spark_service_rig.py
 tests/studio_app.py
 tests/test_alignment.py
 tests/test_alignment_model_selection.py
@@ -189,6 +199,7 @@ tests/test_cli_entrypoint.py
 tests/test_cli_free_recording.py
 tests/test_cli_help_and_edge.py
 tests/test_cli_library_smoke.py
+tests/test_cli_service.py
 tests/test_clone_review_workflow.py
 tests/test_codex_environment.py
 tests/test_config.py
@@ -251,9 +262,12 @@ tests/test_spark_lane_handover.py
 tests/test_spark_lane_replies.py
 tests/test_spark_lane_step_aside.py
 tests/test_spark_memory.py
+tests/test_spark_service.py
+tests/test_spark_service_host.py
 tests/test_studio_bundle.py
 tests/test_timestamps.py
 tests/test_transcription.py
+tests/test_unit_text.py
 tests/test_worker_group.py
 tests/test_worker_main.py
 tests/test_worker_paths.py

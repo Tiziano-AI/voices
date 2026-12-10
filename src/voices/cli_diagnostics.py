@@ -14,10 +14,15 @@ from voices.cli_json import collection_payload, context_from_typer, emit_json, r
 from voices.cli_support import LibraryOption, console
 from voices.config import DEFAULT_OUTPUT_DIR, get_library_path
 from voices.domain.contracts import SUPPORTED_LANGUAGE_LABELS
-from voices.domain.errors import InvalidInputError
+from voices.domain.errors import InvalidInputError, WrongHomeError
 from voices.edge.app import LaunchOptions, launch_edge_server, studio_url
 from voices.edge.local_admission import parse_public_origin
+from voices.home import current_home
 from voices.runtime_identity import get_runtime_identity
+from voices.spark.doctor import spark_rows, spark_sections
+from voices.spark.places import SparkPlaces, check
+from voices.spark.service_status import read_status
+from voices.spark.systemctl import UserUnit
 from voices.store.library_store import list_voice_records
 from voices.studio_bundle import studio_bundle_path
 
@@ -45,6 +50,10 @@ def register_diagnostic_commands(root: typer.Typer) -> None:
         context = context_from_typer(ctx)
 
         def run() -> None:
+            if current_home() == "spark":
+                raise WrongHomeError(
+                    "On a DGX Spark the Voices service serves the Studio: `voices service start` starts it."
+                )
             if context.json_output:
                 raise InvalidInputError("JSON mode does not launch the browser studio.")
             lib = get_library_path(library)
@@ -69,6 +78,9 @@ def register_diagnostic_commands(root: typer.Typer) -> None:
         context = context_from_typer(ctx)
 
         def run() -> None:
+            if current_home() == "spark":
+                _spark_doctor(library, json_output=context.json_output)
+                return
             if context.json_output:
                 payload = _doctor_payload(library)
                 payload["compute"] = context.compute.describe()
@@ -119,6 +131,28 @@ def register_diagnostic_commands(root: typer.Typer) -> None:
         run_cli_action(context, run)
 
 
+def _spark_doctor(library: Path | None, *, json_output: bool) -> None:
+    """Report this DGX Spark's readiness for its service, and how the service stands, without asking the GPU host."""
+    places = SparkPlaces.default()
+    readiness, status = check(places), read_status(places, UserUnit())
+    lib = get_library_path(library)
+    if json_output:
+        emit_json({"home": "spark", **_common_payload(library), **spark_sections(readiness, status)})
+        return
+    runtime = get_runtime_identity()
+    table = Table(title="Voices Doctor", show_header=False)
+    table.add_column("Check", style="bold", no_wrap=True)
+    table.add_column("Value", overflow="fold")
+    table.add_row("home", "DGX Spark")
+    table.add_row("library", _readiness_value(lib))
+    table.add_row("voices", str(len(list_voice_records(lib))))
+    table.add_row("python", f"{runtime.python} ({runtime.executable})")
+    table.add_row("source", runtime.source_sha256)
+    for check_name, value in spark_rows(readiness, status):
+        table.add_row(check_name, value)
+    console.print(table)
+
+
 def _readiness_value(path: Path, required_file: Path | None = None) -> str:
     """Render one path with a simple existence state."""
     resolved = path.expanduser().resolve(strict=False)
@@ -149,24 +183,31 @@ def _library_source(cli_override: Path | None) -> dict[str, object]:
     }
 
 
-def _doctor_payload(library: Path | None) -> dict[str, object]:
-    """Build the readiness payload without loading MLX models."""
+def _common_payload(library: Path | None) -> dict[str, object]:
+    """What doctor reports alike on both homes: the library and this process's runtime."""
     lib = get_library_path(library)
-    records = list_voice_records(lib)
-    output_root = DEFAULT_OUTPUT_DIR.expanduser().resolve(strict=False)
-    web_dist = studio_bundle_path()
-    web_index = web_dist / "index.html"
-    ffmpeg_path = shutil.which("ffmpeg")
-    # The local MLX checkpoints, reported alike on either home.
-    pins = MAC.pins
     return {
         "auth_required": False,
         "library": {
             **_library_source(library),
             "path": str(lib),
             "exists": lib.exists(),
-            "voice_count": len(records),
+            "voice_count": len(list_voice_records(lib)),
         },
+        "runtime": get_runtime_identity().model_dump(mode="json"),
+    }
+
+
+def _doctor_payload(library: Path | None) -> dict[str, object]:
+    """Build the Mac's readiness payload without loading MLX models."""
+    output_root = DEFAULT_OUTPUT_DIR.expanduser().resolve(strict=False)
+    web_dist = studio_bundle_path()
+    web_index = web_dist / "index.html"
+    ffmpeg_path = shutil.which("ffmpeg")
+    pins = MAC.pins
+    return {
+        "home": "mac",
+        **_common_payload(library),
         "outputs": {
             "path": str(output_root),
             "exists": output_root.exists(),
@@ -180,7 +221,6 @@ def _doctor_payload(library: Path | None) -> dict[str, object]:
             "ready": ffmpeg_path is not None,
             "path": ffmpeg_path,
         },
-        "runtime": get_runtime_identity().model_dump(mode="json"),
         "model_cache": str(Path(HF_HUB_CACHE).expanduser().resolve()),
         "models": {
             "base": pins["base"].model_id,

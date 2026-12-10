@@ -123,6 +123,11 @@ class Rig:
         self.lock: ServiceLock | None = None
         self.lanes: list[SlotLane] = []
 
+    @property
+    def stderr(self) -> int:
+        """Where the rig's workers write their stderr: ``worker-stderr.log``."""
+        return self._stderr.fileno()
+
     def take_lock(self) -> ServiceLock:
         lock = ServiceLock.try_take(self.state)
         assert lock is not None, "the service lock is taken"

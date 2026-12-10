@@ -127,6 +127,20 @@ test('a lost Studio connection is shown while jobs are followed, and following r
   await expect(banner).toHaveCount(0);
 });
 
+test('on a DGX Spark a lost Studio names the service command, not "voices ui"', async ({ page }) => {
+  const config = (await (await page.request.get(`${baseUrl}/api/ui-config`)).json()) as Record<string, unknown>;
+  await page.route('**/api/ui-config', (route) => route.fulfill({ json: { ...config, home: 'spark' } }));
+  const watching = (url: URL) => url.pathname === '/api/jobs' && url.searchParams.has('watch');
+  await page.route(watching, (route) => route.abort('failed'));
+  await page.goto(baseUrl);
+  await page.getByLabel('Line', { exact: true }).fill('Finish while the service is away.');
+  await page.getByRole('button', { name: 'Play preview', exact: true }).click();
+  await expect(page.locator('.connection-banner')).toHaveText(
+    'Studio connection lost. If it does not come back by itself, run "voices service start" on the DGX Spark. ' +
+      'Queued and running work carries on once it is back.',
+  );
+});
+
 test('a design refused for a saved id names the way out on this form', async ({ page }) => {
   await page.goto(baseUrl);
   await page.getByRole('main').getByRole('button', { name: 'Design', exact: true }).click();

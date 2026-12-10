@@ -55,7 +55,8 @@ class Lane(Protocol):
     """What the runner asks of a home's lane.
 
     The runner calls ``ensure_worker``, ``call`` and ``idle`` from its one thread; ``release_now`` comes from
-    whoever asks for the GPU back (the ``release`` command or the Studio). Only ``ensure_worker`` and ``call`` block.
+    whoever asks for the GPU back (the ``release`` command or the Studio), and ``stop`` from the runner's ``close``.
+    Only ``ensure_worker`` and ``call`` block.
     """
 
     def ensure_worker(self, attempt: Attempt) -> None:
@@ -76,4 +77,9 @@ class Lane(Protocol):
 
     def release_now(self) -> None:
         """Let an idle worker go at once; while a job runs, as soon as the queue empties."""
+        ...
+
+    def stop(self) -> None:
+        """The runner is closing because its service stops: end the attempt in hand with :class:`LaneInterruption`
+        (``service_restarted``), so its stage goes back to the queue for the next start, and take no new one."""
         ...

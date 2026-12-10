@@ -82,6 +82,8 @@ class LaneHold:
         self._unsettled = said.unsettled(None)
         self._hold: HoldOff | None = None
         self._serving: Attempt | None = None
+        self._in_hand: Attempt | None = None  # The attempt ensure_worker or call holds, which stop ends.
+        self._leaving = threading.Event()  # The service stops: every attempt goes back to the queue.
         self._mutex = threading.Lock()  # The turn: whoever holds it alone acts on the grant and the worker.
         self._idle = True
         self._release_asked = False
@@ -117,16 +119,27 @@ class LaneHold:
         self._release_asked = True
         self._kick()
 
-    def settle(self, stop: threading.Event) -> bool:
+    def settle(self, stop: threading.Event, report: Callable[[str], None] | None = None) -> bool:
         """Give back a grant an earlier service recorded, before this one serves: release it until the host
         confirms, however long it answers ``wait``, every ``release_every`` seconds (every ``release_soon`` while a
-        handover notice for it is live). False once ``stop`` is set."""
+        handover notice for it is live), telling ``report`` why after each try that did not settle it. False once
+        ``stop`` is set."""
         self._start()
         with self._mutex:
             while not self._settle():
+                if report is not None:
+                    report(self._unsettled)
                 if self._clock.wait(stop, self._release_due() - self._clock.now()):
                     return False
             return True
+
+    def stop(self) -> None:
+        """The service stops: end the attempt in hand through its cancel event, as a restart, and take no new one;
+        either goes back to the queue (``service_restarted``). :meth:`close` follows once the runner has stopped."""
+        self._leaving.set()
+        attempt = self._in_hand
+        if attempt is not None:
+            attempt.cancelled.set()
 
     def close(self) -> None:
         """Stop the keeper and the watchdog, end the worker and try once to give the grant back; a record the host
@@ -267,6 +280,23 @@ class LaneHold:
         return self._record.grant
 
     # The turn, the keeper and the watchdog.
+
+    @contextmanager
+    def _in_hand_until_leaving(self, attempt: Attempt) -> Iterator[None]:
+        """Hold ``attempt`` as the one :meth:`stop` ends; once the service stops, however it ended, it goes back."""
+        self._in_hand = attempt
+        try:
+            if self._leaving.is_set():
+                raise LaneInterruption("service_restarted", said.LEAVING)
+            yield
+        except LaneInterruption:
+            raise
+        except Exception as error:
+            if not self._leaving.is_set():
+                raise
+            raise LaneInterruption("service_restarted", said.LEAVING) from error
+        finally:
+            self._in_hand = None
 
     @contextmanager
     def _turn(self, attempt: Attempt) -> Iterator[None]:

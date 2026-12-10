@@ -119,7 +119,8 @@ The studio shares CLI workflows and storage and listens only on `127.0.0.1`
 (also as `localhost`). Stop it in the terminal that launched it.
 Missing bundle assets need a UI rebuild or wheel reinstall; launch does not
 build them. `--public-origin https://HOST` admits one proxied hostname
-([admission](ARCH.md#local-http-contracts)).
+([admission](ARCH.md#local-http-contracts)). A DGX Spark refuses `ui`: its
+[service](docs/spark-service.md) serves the studio.
 
 ### JSON mode
 
@@ -360,7 +361,7 @@ For `voices design`, `--instruct` is the VoiceDesign description. Write it in En
 
 `Auto` remains an upstream Qwen capability, but it is not a supported product input in this repo.
 
-The local STT runtime can support a broader set of languages, but the product intentionally constrains `design`, `clone`, and `record` to the same 10 supported languages so the saved library and synthesis surface stay aligned.
+Local STT supports more languages, but `design`, `clone` and `record` accept only these 10, so the saved library and synthesis stay aligned.
 
 ## Prompt packs
 

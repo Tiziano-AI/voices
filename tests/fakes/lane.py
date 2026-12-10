@@ -41,6 +41,7 @@ class FakeLane:
         self.attempts: list[Attempt] = []
         self.before_worker = before_worker
         self.during_call = during_call
+        self.stopped = False  # Set once the runner closes.
 
     def ensure_worker(self, attempt: Attempt) -> None:
         self.attempts.append(attempt)
@@ -59,6 +60,9 @@ class FakeLane:
 
     def release_now(self) -> None:
         self.events.append(("release_now",))
+
+    def stop(self) -> None:
+        self.stopped = True
 
     def named(self, name: str) -> list[tuple[object, ...]]:
         """Return the events of one kind, in order."""

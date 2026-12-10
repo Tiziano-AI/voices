@@ -5,28 +5,43 @@ recognition's or an alignment's its result. Each is counted before it is kept: p
 first, and otherwise a take or a result ends its job ``failed`` and an intent is refused, in plain words, before
 anything of either is kept. The room an outcome is given stays its own until its record commits, so a submission
 meanwhile cannot take it too. A captured file no stage will read again is removed once its stage has ended, and
-counts as gone from then on.
+counts until it is gone from the disk. Each stage that has not ended holds room for its failure from its submit on,
+so a failure, however long the engine's diagnostic, stays within the room; and a job whose write raised counts
+until its client key settles it.
 """
 
+import errno
 import hashlib
+import os
 
 import numpy as np
 import pytest
 from fakes.engine import FakeEngine
-from helpers import seed_voice
+from helpers import make_design_draft, save_voice, seed_voice
 from job_scenarios import drain, runner
 from spark_client_rig import wav_bytes
 
 from voices.catalog import MAC
 from voices.domain.create_contracts import TranscriptionDraft, TranscriptionSegment
 from voices.domain.engine_contracts import EngineTranscript
-from voices.domain.errors import JobNotFoundError, JobQueueFullError
+from voices.domain.errors import GenerationError, JobNotFoundError, JobQueueFullError, JobStoreUnwritableError
+from voices.jobs.model import FAILURE_RECORD_BYTES, STAGE_ERROR_MAX_CHARS
 from voices.jobs.recognition import TranscribeJob
 from voices.jobs.runner import JobRunner
 from voices.jobs.stages import PreviewJob
-from voices.jobs.takes import FULL_AT_INTENT, FULL_AT_RESULT, FULL_AT_TAKE, JobLimits, Purpose, TakeIntent
+from voices.jobs.store import JobStore
+from voices.jobs.takes import (
+    FULL_AT_INTENT,
+    FULL_AT_RESULT,
+    FULL_AT_SUBMIT,
+    FULL_AT_TAKE,
+    JobLimits,
+    Purpose,
+    TakeIntent,
+)
 
 ONE = PreviewJob(voice_ids=("test_voice",), text="One.")
+TWO = ONE.model_copy(update={"text": "Two."})
 CLIP = wav_bytes()
 TRANSCRIBE = TranscribeJob(
     audio_name="clip.wav",
@@ -58,9 +73,33 @@ def total(jobs: JobRunner) -> int:
     return sum(jobs._book.store.size(job.id) for job in jobs.jobs())
 
 
+def voice(folder, reference: np.ndarray | None = None) -> None:
+    """Save ``test_voice`` in a folder's library, with ``reference`` as its reference audio when given."""
+    if reference is None:
+        seed_voice(folder / "library", "test_voice")
+    else:
+        save_voice(folder / "library", make_design_draft("test_voice"), reference)
+
+
+def measured(folder, engine: FakeEngine, reference: np.ndarray | None = None) -> tuple[int, int]:
+    """The bytes of a one-voice preview run alone, once submitted (its reference and record) and once finished (its
+    take and record): together, with the room its failure may need, more than it ever holds at once."""
+    voice(folder, reference)
+    jobs = runner(folder, engine)
+    job = jobs.submit(ONE, client_key="measure")
+    submitted = jobs._book.store.size(job.id)
+    drain(jobs)
+    return submitted, jobs._book.store.size(job.id)
+
+
+def fail_at_root(*_args: object) -> None:
+    raise OSError(errno.EIO, "injected disk fault")
+
+
 def test_take_budget_after_output(base):
     """The cold read's case: a preview admitted within the room stays within it once its take is kept."""
-    limit = 12_000
+    submitted, finished = measured(base / "measure", FakeEngine())
+    limit = submitted + finished + FAILURE_RECORD_BYTES  # Its reference and its take both, until the first is gone.
     jobs = runner(base, FakeEngine(), limits=JobLimits(take_bytes=limit))
     job = jobs.submit(ONE, client_key="one")
     drain(jobs)
@@ -70,12 +109,9 @@ def test_take_budget_after_output(base):
 
 
 def test_a_take_that_would_pass_the_room_ends_its_job_in_plain_words_before_it_is_kept(base):
-    measure = runner(base / "measure", FakeEngine())
-    seed_voice(base / "measure" / "library", "test_voice")
-    submitted = measure._book.store.size(measure.submit(ONE, client_key="one").id)
-
-    engine = long_takes()
-    jobs = runner(base, engine, limits=JobLimits(take_bytes=submitted + 2_000))
+    submitted, _finished = measured(base / "measure", FakeEngine())
+    engine, limit = long_takes(), submitted + FAILURE_RECORD_BYTES + 2_000
+    jobs = runner(base, engine, limits=JobLimits(take_bytes=limit))
     job = jobs.submit(ONE, client_key="one")
     drain(jobs)
 
@@ -85,6 +121,7 @@ def test_a_take_that_would_pass_the_room_ends_its_job_in_plain_words_before_it_i
     assert error is not None and (error.code, error.message) == ("job_queue_full", FULL_AT_TAKE)
     assert len(engine.arguments("speak")) == 1
     assert kept(base, job.id) == ["job.json"], "Nothing of the take was kept."
+    assert total(jobs) <= limit, "Its failure was recorded in the room the job held for it."
 
 
 def test_a_take_makes_room_by_removing_an_older_ended_job_never_its_own(base):
@@ -106,19 +143,15 @@ def test_a_take_makes_room_by_removing_an_older_ended_job_never_its_own(base):
 
 
 def test_saving_a_take_that_would_pass_the_room_is_refused_before_anything_is_kept(base):
-    measure = runner(base / "measure", FakeEngine())
-    seed_voice(base / "measure" / "library", "test_voice")
-    done = measure.submit(ONE, client_key="one")
-    drain(measure)
-    size = measure._book.store.size(done.id)
-
-    jobs = runner(base, FakeEngine(), limits=JobLimits(take_bytes=size + 4_000))
+    submitted, finished = measured(base / "measure", FakeEngine())
+    limit = submitted + finished + FAILURE_RECORD_BYTES
+    jobs = runner(base, FakeEngine(), limits=JobLimits(take_bytes=limit))
     job = jobs.submit(ONE, client_key="one")
     drain(jobs)
     published: list[str] = []
 
     def louder(_output, audio: bytes) -> TakeIntent:
-        return TakeIntent({"level": "louder"}, audio + bytes(8_000))  # Another WAV than the take: kept beside it.
+        return TakeIntent({"level": "louder"}, audio + bytes(limit))  # Another WAV than the take: kept beside it.
 
     def publish(_intent: TakeIntent, publication_id: str):
         published.append(publication_id)
@@ -137,7 +170,7 @@ def test_saving_a_take_that_would_pass_the_room_is_refused_before_anything_is_ke
         "published": f"{job.publication_id(0)}.export",
         "request_sha256": "asked again",
     }, "An intent that reuses the take itself adds only its record, which fits."
-    assert jobs._book.store.size(job.id) <= size + 4_000
+    assert jobs._book.store.size(job.id) <= limit
 
 
 def test_take_budget_race(base, monkeypatch):
@@ -148,7 +181,8 @@ def test_take_budget_race(base, monkeypatch):
     admitted = measure._book.store.size(probe.id)
     drain(measure)
     held = measure._book.store.size(probe.id)
-    limit = held + admitted // 2  # A finished preview fits, and a new one beside it only before the take is kept.
+    admitted += FAILURE_RECORD_BYTES  # What a new preview holds room for at submit: its failure too.
+    limit = held + admitted  # A finished preview fits beside a new one, but not while its reference is still kept.
     assert 2 * admitted <= limit
 
     jobs = runner(base, long_takes(), limits=JobLimits(take_bytes=limit))
@@ -185,7 +219,8 @@ def test_a_recognition_whose_result_would_pass_the_room_ends_its_job_before_the_
 
     engine.handlers["recognize"] = long_transcript
     measure = runner(base / "measure", FakeEngine())
-    limit = measure._book.store.size(measure.submit(TRANSCRIBE, client_key="one", attachment=CLIP).id) + 10_000
+    submitted = measure._book.store.size(measure.submit(TRANSCRIBE, client_key="one", attachment=CLIP).id)
+    limit = submitted + FAILURE_RECORD_BYTES + 10_000
     jobs = runner(base, engine, limits=JobLimits(take_bytes=limit))
     job = jobs.submit(TRANSCRIBE, client_key="one", attachment=CLIP)
     drain(jobs)
@@ -195,4 +230,105 @@ def test_a_recognition_whose_result_would_pass_the_room_ends_its_job_before_the_
     error = ended.stages[0].error
     assert error is not None and (error.code, error.message) == ("job_queue_full", FULL_AT_RESULT)
     assert len(engine.arguments("recognize")) == 1
+    assert total(jobs) <= limit
+
+
+@pytest.mark.parametrize("bound", ["slot", "bytes"])
+def test_a_job_whose_write_raised_keeps_its_room_until_its_key_settles_it(base, monkeypatch, bound):
+    """The cold read's case: a preview that appeared though its root flush failed still holds its slot and its bytes,
+    so the next submission cannot take them too; once its key settles it, it counts as the job it is."""
+    submitted, _finished = measured(base / "measure", FakeEngine())
+    admission = submitted + FAILURE_RECORD_BYTES
+    limits = JobLimits(open_jobs=1) if bound == "slot" else JobLimits(take_bytes=admission + admission // 2)
+    refusal = "1 jobs are already waiting or running. Wait for some to finish or cancel one."
+    engine = FakeEngine()
+    jobs = runner(base, engine, limits=limits)
+    flush = JobStore._flush_directory
+
+    def flush_unless_root(store: JobStore, fd: int) -> None:
+        if os.path.samestat(os.fstat(fd), store.root.stat()):
+            fail_at_root()
+        flush(store, fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(JobStore, "_flush_directory", flush_unless_root)
+        with pytest.raises(JobStoreUnwritableError):
+            jobs.submit(ONE, client_key="one")
+    (appeared,) = [path.name for path in (base / "jobs").iterdir()]
+
+    with pytest.raises(JobQueueFullError) as refused:
+        jobs.submit(TWO, client_key="two")
+    assert str(refused.value) == (refusal if bound == "slot" else FULL_AT_SUBMIT)
+    assert jobs.submit(ONE, client_key="one").id == appeared, "Its key settles it: the job that appeared."
+    with pytest.raises(JobQueueFullError):
+        jobs.submit(TWO, client_key="two")
+    drain(jobs)
+    jobs.submit(TWO, client_key="two")
+    drain(jobs)
+    assert len(engine.arguments("speak")) == 2
+    assert total(jobs) <= limits.take_bytes
+
+
+def test_a_job_whose_write_raised_and_never_appeared_frees_its_room_once_its_key_settles_it(base, monkeypatch):
+    jobs = runner(base, FakeEngine(), limits=JobLimits(open_jobs=1))
+    with monkeypatch.context() as patch:
+        patch.setattr("voices.store.durable.rename", fail_at_root)
+        with pytest.raises(JobStoreUnwritableError):
+            jobs.submit(ONE, client_key="one")
+    assert list((base / "jobs").iterdir()) == []
+    with pytest.raises(JobQueueFullError):
+        jobs.submit(TWO, client_key="two")  # Its key has not yet settled whether the first appeared.
+    assert jobs.keyed("one") is None
+    jobs.submit(TWO, client_key="two")
+
+
+def test_a_reference_its_removal_left_on_the_disk_was_counted_with_the_take_all_along(base, monkeypatch):
+    """The cold read's case: a stage's captured reference is removed only after its take is recorded, and that removal
+    may fail; the room never counts it gone before it is, so the disk stays within the room either way."""
+    reference = np.zeros(24_000, dtype=np.float32)  # Larger than the room a failure holds, so counting it shows.
+    submitted, finished = measured(base / "measure", long_takes(), reference)
+    remove_blob = JobStore.remove_blob
+
+    def keep_references(store: JobStore, job_id: str, name: str, *, flush: bool = True) -> None:
+        if name.startswith("ref-"):
+            raise OSError(errno.EIO, "injected disk fault")
+        remove_blob(store, job_id, name, flush=flush)
+
+    monkeypatch.setattr(JobStore, "remove_blob", keep_references)
+    limit = finished + FAILURE_RECORD_BYTES + 2_000  # The finished preview fits; not its reference beside its take.
+    jobs = runner(base / "tight", long_takes(), limits=JobLimits(take_bytes=limit))
+    voice(base / "tight", reference)
+    job = jobs.submit(ONE, client_key="one")
+    drain(jobs)
+    error = jobs.get(job.id).stages[0].error
+    assert error is not None and error.message == FULL_AT_TAKE
+    assert total(jobs) <= limit
+
+    roomy = submitted + finished + FAILURE_RECORD_BYTES
+    again = runner(base / "roomy", long_takes(), limits=JobLimits(take_bytes=roomy))
+    voice(base / "roomy", reference)
+    kept_job = again.submit(ONE, client_key="one")
+    drain(again)
+    assert again.get(kept_job.id).state == "done"
+    assert any(name.startswith("ref-") for name in kept(base / "roomy", kept_job.id)), "Its removal failed."
+    assert total(again) <= roomy
+
+
+def test_a_failure_however_long_its_diagnostic_stays_within_the_room(base):
+    """The cold read's case: an engine's huge diagnostic, with no disk fault, is cut short and recorded in the room its
+    job held for its failure from its submit on, which no other submission can take meanwhile."""
+    submitted, _finished = measured(base / "measure", FakeEngine())
+    limit = submitted + FAILURE_RECORD_BYTES
+
+    def fail(**_: object) -> None:
+        raise GenerationError("\x01" * 4_000_000)  # Each character is six bytes once escaped in the record.
+
+    jobs = runner(base, FakeEngine(speak=fail), limits=JobLimits(take_bytes=limit))
+    job = jobs.submit(ONE, client_key="one")
+    with pytest.raises(JobQueueFullError, match=FULL_AT_SUBMIT):
+        jobs.submit(TWO, client_key="two")  # Its bytes would fit beside the first job, but not with its failure's.
+    drain(jobs)
+    error = jobs.get(job.id).stages[0].error
+    assert error is not None and error.code == "generation"
+    assert len(error.message) == STAGE_ERROR_MAX_CHARS and error.message.endswith("\u2026")
     assert total(jobs) <= limit

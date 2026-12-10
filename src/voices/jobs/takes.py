@@ -13,14 +13,18 @@ replace changed after it committed) keeps that refusal in its receipt until the 
 again and changes nothing, and any other request for that take is refused in plain words.
 
 An intent is kept only within the room kept for takes (``voices.jobs.room``, whose bounds, ``JobLimits``, and words
-live here), and a take is published under the room's lock, so it is never removed while it is published.
+live here), and a take is published under the room's lock, so it is never removed while it is published. Before a
+job is removed to make room, each intent still waiting is settled against its journal (:func:`settle_intents`): what
+it published is recorded in its place, or it is forgotten when nothing went out, so the key's receipt names what was
+published once that publication's own receipt is dropped; while a journal cannot say, the job is not removed.
 """
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -29,7 +33,8 @@ from voices.domain.errors import InputConflictError, InvalidInputError, JobNotFo
 from voices.jobs.book import JobBook
 from voices.jobs.kind import Contract
 from voices.jobs.model import Job, JsonObject, with_stage
-from voices.jobs.store import encode, sha256, stage_output_name
+from voices.jobs.stages import published_result
+from voices.jobs.store import sha256, stage_output_name
 from voices.store import publication
 
 TAKE_KINDS = frozenset(("preview", "review"))
@@ -56,6 +61,18 @@ REFUSED_TAKE = (
     "Saving this take as voice '{voice_id}' was refused because that voice changed while it was being saved, so this "
     "take is not saved again. Record or import it again to save it."
 )
+RECEIPTS_HELD = (
+    "Finished jobs that their callers may still ask for again hold the rest, and Voices keeps them until their time "
+    "is up."
+)
+TOO_LARGE_TO_KEEP = (
+    "Voices could not keep a record this large of a finished job, so it did not keep this. Ask for less at once "
+    "(fewer voices, a shorter text or a shorter recording), then try again."
+)
+
+
+class RecordTooLargeError(InvalidInputError):
+    """A kept job's record would pass what its key's receipt can hold (``voices.jobs.receipts``)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,9 +123,10 @@ class JobLimits:
 class TakeShelf:
     """The kept takes of one job book, published under ``lock``, the lock its room (``voices.jobs.room``) also
     makes room and purges under, so a take is never removed while it is being published. ``grow`` makes room for a
-    kept job to grow by some bytes while that lock is held, or refuses in the words given."""
+    kept job to record an intent (the job, then, and the WAV it keeps beside it) while that lock is held, or refuses
+    in the words given."""
 
-    def __init__(self, book: JobBook, lock: threading.Lock, grow: Callable[[str, int, str], None]) -> None:
+    def __init__(self, book: JobBook, lock: threading.Lock, grow: Callable[[Job, Job, int, str], None]) -> None:
         self._book = book
         self._lock = lock
         self._grow = grow
@@ -151,18 +169,15 @@ class TakeShelf:
 
     def _intend(self, job_id: str, index: int, purpose: Purpose, request_sha256: str, intent: TakeIntent) -> _Pending:
         """Record an intent, and its WAV when that is not the take itself, before anything is published; refuse it
-        first when what it adds would pass the room kept for takes."""
+        first when what it adds would pass the room kept for takes, or what its key's receipt can hold."""
         job = self._book.get(job_id)
         stage, digest = job.stages[index], sha256(intent.audio)
         separate = digest != stage.output_sha256
         name = f"{purpose.name}-{index}.wav" if separate else stage_output_name(index)
         pending = _Pending(request_sha256=request_sha256, intent=intent.record, audio=name, audio_sha256=digest)
         entry = pending.model_dump(mode="json")
-        if job.kind in KEEPING_KINDS:
-            noted = with_stage(job, index, job.since, result={**(stage.result or {}), purpose.name: entry})
-            # The record grows twice over: by the intent now, and by the result recorded in its place once published.
-            grows = 2 * max(0, len(encode(noted)) - len(encode(job))) + (len(intent.audio) if separate else 0)
-            self._grow(job_id, grows, FULL_AT_INTENT)
+        noted = _noted(job, index, purpose.name, entry, job.since)
+        self._grow(job, noted, len(intent.audio) if separate else 0, FULL_AT_INTENT)
         if separate:
             with self._book.recording():
                 self._book.store.write_blob(job_id, name, intent.audio)
@@ -175,7 +190,7 @@ class TakeShelf:
         published = purpose.publish(TakeIntent(pending.intent, audio), publication_id)
         result: JsonObject = {**published, "request_sha256": pending.request_sha256}
         self._record(job_id, index, purpose.name, result)
-        self._discard_audio(job_id, index, pending)
+        _discard_audio(self._book, job_id, index, pending)
         with suppress(OSError, VoicesError):
             publication.forget(purpose.root, publication_id)
         return result
@@ -183,19 +198,74 @@ class TakeShelf:
     def _drop(self, job_id: str, index: int, name: str, pending: _Pending) -> None:
         """Forget an intent whose publication never happened."""
         self._record(job_id, index, name, None)
-        self._discard_audio(job_id, index, pending)
+        _discard_audio(self._book, job_id, index, pending)
 
     def _record(self, job_id: str, index: int, name: str, entry: JsonObject | None) -> None:
-        def recorded(job: Job, now: datetime) -> Job:
-            kept = {key: value for key, value in (job.stages[index].result or {}).items() if key != name}
-            return with_stage(job, index, now, result={**kept, name: entry} if entry is not None else kept or None)
+        self._book.change(job_id, lambda job, now: _noted(job, index, name, entry, now))
 
-        self._book.change(job_id, recorded)
 
-    def _discard_audio(self, job_id: str, index: int, pending: _Pending) -> None:
-        if pending.audio != stage_output_name(index):
-            with suppress(OSError, VoicesError):
-                self._book.store.remove_blob(job_id, pending.audio)
+def settle_intents(book: JobBook, roots: Sequence[Path], job_id: str) -> bool:
+    """Settle each intent a kept job still waits on against the journals of ``roots`` before the job is removed to
+    make room: record what it published in its place, as :meth:`TakeShelf.publish` would have, or forget it when
+    nothing of it was published; call it holding the room's lock. False, changing nothing, while a journal cannot
+    say: the job is then kept, with its intents and their receipts, for a later attempt."""
+    entries: dict[tuple[int, str], JsonObject | None] = {}
+    intents: list[tuple[int, _Pending]] = []
+    try:
+        job = book.get(job_id)
+        for stage in job.stages:
+            for name, kept in (stage.result or {}).items():
+                pending = _pending(kept, job_id)
+                if pending is not None:
+                    found = _published(roots, f"{job.publication_id(stage.index)}.{name}")
+                    entries[stage.index, name] = None if found is None else _result(found, pending)
+                    intents.append((stage.index, pending))
+    except OSError, VoicesError:
+        return False
+    if entries:
+        book.change(job_id, partial(_all_noted, entries))
+    for index, pending in intents:
+        _discard_audio(book, job_id, index, pending)
+    return True
+
+
+def _published(roots: Sequence[Path], publication_id: str) -> publication.Receipt | None:
+    """The receipt of a publication that finished in one of ``roots`` (settling it first, as a repeat would), or
+    None when none did; raise while a journal cannot say."""
+    for root in roots:
+        if publication.published(root, publication_id):
+            found = publication.receipt(root, publication_id)
+            if found is not None and found.state == "done":
+                return found
+    return None
+
+
+def _result(found: publication.Receipt, pending: _Pending) -> JsonObject:
+    """What a publication of ``pending`` returned, read back from its receipt: the outputs pair, or the voice saved,
+    with that voice's record whole as the intent fixed it."""
+    result, voice = published_result(found), pending.intent.get("voice")
+    if found.kind == "voice" and voice is not None:
+        result["voice"] = voice
+    return {**result, "request_sha256": pending.request_sha256}
+
+
+def _noted(job: Job, index: int, name: str, entry: JsonObject | None, now: datetime) -> Job:
+    """A job whose stage records ``entry`` for one purpose, or nothing for it once ``entry`` is None."""
+    kept = {key: value for key, value in (job.stages[index].result or {}).items() if key != name}
+    return with_stage(job, index, now, result={**kept, name: entry} if entry is not None else kept or None)
+
+
+def _all_noted(entries: Mapping[tuple[int, str], JsonObject | None], job: Job, now: datetime) -> Job:
+    for (index, name), entry in entries.items():
+        job = _noted(job, index, name, entry, now)
+    return job
+
+
+def _discard_audio(book: JobBook, job_id: str, index: int, pending: _Pending) -> None:
+    """Remove an intent's own WAV once nothing reads it; the take itself stays."""
+    if pending.audio != stage_output_name(index):
+        with suppress(OSError, VoicesError):
+            book.store.remove_blob(job_id, pending.audio)
 
 
 def _pending(kept: object, job_id: str) -> _Pending | None:

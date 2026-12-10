@@ -4,7 +4,8 @@ A job removed to make room, or purged, is hidden in one rename made durable befo
 left are released (``voices.jobs.retire``), so a fault at any step leaves either the job with its receipts or a
 hidden folder that the next purge or start finishes; a later submission never trips over a job half gone. A finished
 job removed to make room leaves its key's receipt, so its key and its id answer with the job as it ended, and a
-repeat of its request does not run it again, in this process or after a restart.
+repeat of its request does not run it again, in this process or after a restart. That receipt names what each of its
+takes published, even a publication a crash kept from being recorded; while a journal cannot say, the job stays.
 """
 
 import errno
@@ -12,16 +13,18 @@ import os
 
 import pytest
 from fakes.engine import FakeEngine
-from helpers import seed_voice
+from helpers import make_design_draft, seed_voice
 from job_scenarios import PREVIEW, drain, runner
 from studio_app import run, studio_client
 
-from voices.domain.errors import JobKeyConflictError, JobNotFoundError, JobStoreUnwritableError
+from voices.domain.errors import JobKeyConflictError, JobNotFoundError, JobQueueFullError, JobStoreUnwritableError
+from voices.edge.job_views import job_views
 from voices.jobs.runner import JobRunner
-from voices.jobs.stages import publish_speech
+from voices.jobs.stages import publish_speech, save_voice
 from voices.jobs.store import JobStore
-from voices.jobs.takes import JobLimits, Purpose, TakeIntent
+from voices.jobs.takes import FULL_AT_SUBMIT, JobLimits, Purpose, TakeIntent
 from voices.store import durable
+from voices.store.library_store import finalize_voice_record
 from voices.store.output_store import list_output_artifacts
 
 ONE_TAKE = JobLimits(takes=1)
@@ -156,3 +159,75 @@ def test_the_listener_looks_a_removed_jobs_key_up_and_shows_the_job_as_it_ended(
     assert [(view["id"], view["state"]) for view in found] == [(first["id"], "done")]
     assert (shown.status_code, shown.json()["state"]) == (200, "done")
     assert (repeated.status_code, repeated.json()["id"]) == (202, first["id"])
+
+
+def test_an_export_published_but_not_recorded_is_named_by_the_receipt_its_removal_leaves(base):
+    """The cold read's case: removing the job records the pair its export published before that export's own receipt
+    goes, so the key's receipt shows it, after a restart too, and nothing is published twice."""
+    jobs = runner(base, FakeEngine(), limits=ONE_TAKE)
+    job_id, _export = exported_unrecorded(base, jobs)
+    journal = base / "outputs" / ".publications" / f"{job_id}.0.export.json"
+    (pair,) = list_output_artifacts(base / "outputs", "test_voice")
+    jobs.submit(SECOND, client_key="second")  # Making room removes the first preview.
+    assert not journal.exists()
+
+    for again in (jobs, runner(base, FakeEngine(), limits=ONE_TAKE)):
+        removed = again.get(job_id)
+        assert removed.stages[0].result == {
+            "export": {
+                "voice_id": "test_voice",
+                "wav": pair.wav_path.name,
+                "sidecar": pair.sidecar_path.name,
+                "request_sha256": "asked",
+            }
+        }
+        (view,) = job_views([removed], [removed], removed.since)
+        artifact = view.stages[0].artifact
+        assert artifact is not None and artifact.audio_url == f"/api/outputs/test_voice/{pair.wav_path.name}"
+    assert pairs(base) == 1
+
+
+def test_a_removal_that_cannot_read_what_an_export_published_keeps_the_job_and_its_receipts(base):
+    jobs = runner(base, FakeEngine(), limits=ONE_TAKE)
+    job_id, _export = exported_unrecorded(base, jobs)
+    journal = base / "outputs" / ".publications" / f"{job_id}.0.export.json"
+    whole = journal.read_bytes()
+    journal.write_bytes(b"{")
+
+    with pytest.raises(JobQueueFullError, match=FULL_AT_SUBMIT):
+        jobs.submit(SECOND, client_key="second")
+    assert [job.id for job in jobs.jobs()] == [job_id], "Kept as it was, its intent still waiting."
+    assert "intent" in (jobs.get(job_id).stages[0].result or {})["export"]
+    assert journal.read_bytes() == b"{" and not (base / "jobs" / f".receipt-{job_id}.json").exists()
+
+    journal.write_bytes(whole)
+    jobs.submit(SECOND, client_key="second")
+    (pair,) = list_output_artifacts(base / "outputs", "test_voice")
+    assert (jobs.get(job_id).stages[0].result or {})["export"]["wav"] == pair.wav_path.name
+    assert not journal.exists() and pairs(base) == 1
+
+
+def test_a_save_published_but_not_recorded_is_named_by_the_receipt_its_removal_leaves(base):
+    jobs = runner(base, FakeEngine(), limits=ONE_TAKE)
+    job = jobs.submit(PREVIEW, client_key="first")
+    drain(jobs)
+    voices: list[dict[str, object]] = []
+
+    def prepare(_output, audio: bytes) -> TakeIntent:
+        voices.append(finalize_voice_record(make_design_draft("kept_voice"), audio).model_dump(mode="json"))
+        return TakeIntent({"voice": voices[-1], "overwrite": False}, audio)
+
+    def saved_then_died(intent: TakeIntent, publication_id: str):
+        save_voice(intent.record, intent.audio, publication_id, jobs.context)
+        raise OSError("died after saving")
+
+    with pytest.raises(OSError, match="died after saving"):
+        jobs.takes.publish(job.id, 0, "asked", Purpose("save", base / "library", prepare, saved_then_died, "Spent."))
+    journal = base / "library" / ".publications" / f"{job.id}.0.save.json"
+    assert journal.exists() and (base / "library" / "kept_voice").is_dir()
+
+    jobs.submit(SECOND, client_key="second")  # Making room removes the first preview.
+    assert jobs.get(job.id).stages[0].result == {
+        "save": {"voice_id": "kept_voice", "voice": voices[0], "request_sha256": "asked"}
+    }
+    assert not journal.exists()

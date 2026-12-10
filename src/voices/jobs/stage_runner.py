@@ -9,9 +9,10 @@ to the job's folder and recorded, and a kind that publishes marks the stage ``pu
 ``<job>.<stage>``; from that mark on the publication always finishes, and a published stage is never run again.
 Once a stage has ended, the captured files no stage left to run reads are removed.
 
-Only the engine's own failure fails a stage, or a take or a result past the room kept for takes (``voices.jobs.room``),
-which ends its job before anything of it is kept, or a publication that, once settled, published nothing. That room
-is reserved before the take is written and held until its record commits. A store that refuses a write (a full disk,
+Only the engine's own failure fails a stage, or a take or a result past the room kept for takes or past what its
+job's receipt can hold (``voices.jobs.room``), which ends its job before anything of it is kept, or a publication that,
+once settled, published nothing. That room is reserved before the take is written and held until its record commits;
+a failure needs none, its job holding room for it from its submit on. A store that refuses a write (a full disk,
 a folder made unwritable) raises out of :meth:`StageRunner.run`, so the queue pauses with every job as it last
 recorded it; so do outputs or a library that refuse a publication's write, and a publication that began and cannot
 be finished yet (committed, or its record cannot say): the stage stays ``publishing`` until it publishes, once, and is
@@ -20,7 +21,7 @@ stage's next attempt records it without a worker or the engine. Any other stage 
 pause before its outcome was recorded: it goes back to ``pending`` and runs again, waiting for its worker as before.
 """
 
-from collections.abc import Callable, Collection
+from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -52,13 +53,12 @@ from voices.jobs.model import (
     with_stage,
 )
 from voices.jobs.stages import KINDS, publication_failure, published_result
-from voices.jobs.store import encode, stage_output_name, unwritable
-from voices.jobs.takes import FULL_AT_RESULT, FULL_AT_TAKE
+from voices.jobs.store import stage_output_name, unwritable
+from voices.jobs.takes import FULL_AT_RESULT, FULL_AT_TAKE, RecordTooLargeError
 from voices.store import publication
 
 Change = Callable[[Job, datetime], Job]
-Room = Callable[[str, int, Collection[str], str | None], AbstractContextManager[None]]  # TakeRoom.growing
-RECORD_SLACK = 64  # What a record's revision and times may add between its room being reserved and its commit.
+Room = Callable[[Job, Job, int, str], AbstractContextManager[None]]  # TakeRoom.growing
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,27 +238,26 @@ class StageRunner:
         self, attempt: Attempt, kind: Kind, outcome: StageOutput | StageError, made_by: str, digest: str | None
     ) -> None:
         """Keep an engine call's outcome: write its take, record it, and publish it for a kind that publishes; or
-        record its failure. One past the room kept for takes fails the stage instead, before anything is kept. A
-        store that refuses a write keeps the outcome in memory for the next attempt and raises, pausing the queue."""
+        record its failure, in the room its job holds for it. A take or a result the room refuses fails the stage
+        instead, before anything of it is kept. A store that refuses a write keeps the outcome in memory for the next
+        attempt and raises, pausing the queue."""
         try:
             with ExitStack() as held:
                 if isinstance(outcome, StageOutput):
                     try:
                         held.enter_context(self._reserve(attempt, kind, outcome, digest))
-                    except JobQueueFullError as full:
-                        outcome = StageError.of(full)
-                if isinstance(outcome, StageError):
-                    held.enter_context(self._reserve(attempt, kind, outcome, digest))  # Never refused.
-                elif outcome.audio is not None and digest is None:
-                    with self._book.recording():
-                        name = stage_output_name(attempt.stage)
-                        digest = self._book.store.write_blob(attempt.job_id, name, outcome.audio)
+                    except (JobQueueFullError, RecordTooLargeError) as refused:
+                        outcome = StageError.of(refused)
                 if isinstance(outcome, StageError):
                     self._end(attempt, _close_stage(attempt.stage, state="failed", error=outcome))
                     if digest is not None:  # A take kept before its room was refused on a later attempt.
                         self.discard_output(attempt.job_id, attempt.stage)
                     publishing = False
                 else:
+                    if outcome.audio is not None and digest is None:
+                        with self._book.recording():
+                            name = stage_output_name(attempt.stage)
+                            digest = self._book.store.write_blob(attempt.job_id, name, outcome.audio)
                     publishing = self._produced(attempt, kind, outcome, digest)
         except JobStoreUnwritableError:
             self._unkept = _Unkept(attempt.job_id, attempt.stage, made_by, outcome, digest)
@@ -269,19 +268,14 @@ class StageRunner:
             self.publish(attempt.job_id, attempt.stage)
 
     def _reserve(
-        self, attempt: Attempt, kind: Kind, outcome: StageOutput | StageError, digest: str | None
+        self, attempt: Attempt, kind: Kind, output: StageOutput, digest: str | None
     ) -> AbstractContextManager[None]:
-        """Reserve room for an outcome's take, unless written, and its record's growth, less the files it frees."""
+        """Reserve room for a take, unless written, and its record's growth; the captured files it frees still count
+        until they are gone."""
         job, now = self._book.get(attempt.job_id), self._book.clock()
-        if isinstance(outcome, StageError):
-            after, audio, refusal = _close_stage(attempt.stage, state="failed", error=outcome)(job, now), 0, None
-        else:
-            after = _kept(job, attempt.stage, kind, outcome, "0" * 64, now)
-            audio = len(outcome.audio) if outcome.audio is not None and digest is None else 0
-            refusal = FULL_AT_RESULT if outcome.audio is None else FULL_AT_TAKE
-        after = after.model_copy(update={"revision": job.revision + 1})
-        grows = audio + max(0, len(encode(after)) - len(encode(job))) + RECORD_SLACK
-        return self._room(job.id, grows, unread_inputs(after), refusal)
+        after = _kept(job, attempt.stage, kind, output, "0" * 64, now).model_copy(update={"revision": job.revision + 1})
+        audio = len(output.audio) if output.audio is not None and digest is None else 0
+        return self._room(job, after, audio, FULL_AT_RESULT if output.audio is None else FULL_AT_TAKE)
 
     def _produced(self, attempt: Attempt, kind: Kind, output: StageOutput, digest: str | None) -> bool:
         """Settle a finished call: discarded when cancelled, else returned, or marked for publishing (True)."""

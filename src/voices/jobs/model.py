@@ -11,9 +11,9 @@ Job states: ``queued`` (with a reason and the time it started waiting for it) un
 
 from collections.abc import Sequence
 from datetime import datetime
-from typing import Literal
+from typing import Final, Literal
 
-from pydantic import BaseModel, ConfigDict, JsonValue
+from pydantic import BaseModel, ConfigDict, JsonValue, field_validator
 
 from voices.domain.errors import EXIT_INTERNAL, JobInterruptedError, VoicesError
 
@@ -36,6 +36,10 @@ JsonObject = dict[str, JsonValue]
 
 BEHIND_JOB_TEXT = "Waiting for the jobs submitted before it."
 RESTARTED_TEXT = "Voices restarted; the job waits to run again."
+STAGE_ERROR_MAX_CHARS: Final = 2_000  # A failure's message is cut to this many characters, ending in an ellipsis.
+# The most a job's record grows by when one of its stages fails: the longest message with every character escaped
+# as JSON's six-byte \u0000, its code and indentation, and what the stage's and the job's other fields change by.
+FAILURE_RECORD_BYTES: Final = 6 * STAGE_ERROR_MAX_CHARS + 1_024
 
 
 class WaitReason(BaseModel):
@@ -50,13 +54,23 @@ class WaitReason(BaseModel):
 
 
 class StageError(BaseModel):
-    """Why a stage failed, as a product error's code, message and CLI exit code."""
+    """Why a stage failed, as a product error's code, message and CLI exit code. The message is bounded
+    (``STAGE_ERROR_MAX_CHARS``), so a failure always fits the room its job holds for it, however long the diagnostic
+    an engine gave; text that is not valid Unicode is replaced, so the record always writes."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     code: str
     message: str
     exit_code: int
+
+    @field_validator("message")
+    @classmethod
+    def _bounded(cls, message: str) -> str:
+        message = message.encode("utf-8", "replace").decode("utf-8")
+        if len(message) <= STAGE_ERROR_MAX_CHARS:
+            return message
+        return message[: STAGE_ERROR_MAX_CHARS - 1] + "\u2026"
 
     @classmethod
     def of(cls, error: Exception, note: str | None = None) -> "StageError":

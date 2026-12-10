@@ -10,6 +10,7 @@ from helpers import MOCK_AUDIO, seed_voice
 from job_scenarios import PREVIEW, RENDER, drain, runner, take
 
 from voices.domain.errors import InputConflictError, InvalidInputError, JobNotFoundError, JobQueueFullError
+from voices.jobs.model import FAILURE_RECORD_BYTES
 from voices.jobs.review import ReviewJob
 from voices.jobs.stages import publish_speech
 from voices.jobs.store import sha256
@@ -107,8 +108,8 @@ def test_takes_still_open_fill_the_room_and_a_new_take_is_refused(tmp_path, libr
     with pytest.raises(JobQueueFullError, match="fill the room kept for takes"):
         by_count.submit(PREVIEW.model_copy(update={"text": "Another."}), client_key="refused")
 
-    # Room for one review's take with its record (a record counts too), not for two.
-    by_bytes = runner(tmp_path, FakeEngine(), limits=JobLimits(take_bytes=2 * len(TAKE)))
+    # Room for one review's take with its record and its failure's room (both count too), not for two.
+    by_bytes = runner(tmp_path, FakeEngine(), limits=JobLimits(take_bytes=2 * len(TAKE) + FAILURE_RECORD_BYTES))
     by_bytes.submit(reviewing("Kept."), client_key="open", attachment=TAKE)
     with pytest.raises(JobQueueFullError):
         by_bytes.submit(reviewing("Refused."), client_key="refused", attachment=TAKE)
@@ -182,7 +183,7 @@ def test_a_job_removed_after_its_take_was_published_but_not_recorded_leaves_no_r
     assert receipt.exists()
 
     clock.advance(timedelta(hours=25).total_seconds())
-    jobs.room.purge(timedelta(hours=24))
+    jobs.room.purge()
 
     with pytest.raises(JobNotFoundError):
         jobs.get(job.id)

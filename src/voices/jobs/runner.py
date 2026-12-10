@@ -67,13 +67,12 @@ from voices.jobs.model import (
     waiting,
     with_stage,
 )
-from voices.jobs.room import TakeRoom
+from voices.jobs.room import KEEP_ENDED, TakeRoom
 from voices.jobs.stage_runner import StageRunner
 from voices.jobs.stages import KINDS, JobRequest, capture, request_digest
 from voices.jobs.store import JobStore, new_job_id, stage_output_name
 from voices.jobs.takes import JobLimits, TakeShelf
 
-KEEP_ENDED = timedelta(hours=24)
 _CLIENT_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 
 
@@ -104,10 +103,9 @@ class JobRunner:
         self._book = JobBook(store, clock)
         self._lane = lane
         self.context = context
-        self.room = TakeRoom(self._book, limits, (context.library, context.out_dir))
+        self.room = TakeRoom(self._book, limits, (context.library, context.out_dir), keep)
         self.takes = TakeShelf(self._book, self.room.lock, self.room.grow)
         self._stages = StageRunner(self._book, context, lane, self.room.growing)
-        self._keep = keep
         self._active: Attempt | None = None
         self._current: str | None = None  # The job whose stages the queue runs until it ends.
         self._idle = True
@@ -274,7 +272,7 @@ class JobRunner:
         self._active = attempt
         if attempt is None:
             if newly_idle:
-                self.room.purge(self._keep)
+                self.room.purge()
                 if self._lane is not None:
                     self._lane.idle()
             return False
@@ -314,7 +312,7 @@ class JobRunner:
                 if stage.state in ("done", "failed"):  # Its result or a save's refusal is recorded.
                     self._stages.forget(KINDS[job.kind], job.publication_id(stage.index))
             self._stages.tidy(job)  # A crash may have brought back an input removed without a flush.
-        self.room.purge(self._keep)
+        self.room.purge()
 
     def _resume(self, job: Job) -> None:
         """Finish an interrupted publication; requeue a stage proven unpublished unless the job was cancelled, or

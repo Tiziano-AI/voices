@@ -6,8 +6,13 @@ its store's root, ``.receipt-<job_id>.json``: its record as it ended, without th
 The receipt is written and flushed before the job's folder is hidden, so whatever the disk does next, the key finds
 either its job or its receipt. A submission of that key with the same request gets the job as it ended, without
 running it again; another request is refused as a key reused. Its audio is gone. A receipt is kept until its job
-would have gone anyway (``KEEP_ENDED`` after it ended), and at most ``JobLimits.receipts`` are kept, the oldest going
-first. A receipt that cannot be read is reported and left as it is, and its key submits nothing until it is gone.
+would have gone anyway (``KEEP_ENDED`` after it ended); none is dropped before then, so at most
+``JobLimits.receipts`` are kept and, while that many are, no job is removed before its time. A receipt that cannot be
+read is reported and left as it is, and its key submits nothing until it is gone.
+
+Writing and reading share one bound, ``MAX_RECEIPT_BYTES`` of the receipt as written: the writer refuses, before
+anything changes, what the reader would refuse. The room keeps every kept job's receipt within it from its submit on
+(``voices.jobs.room``), so a job is never removed to make room with a receipt no start could read back.
 """
 
 import os
@@ -25,7 +30,7 @@ from voices.jobs.store import encode
 from voices.store import durable
 
 RECEIPT = re.compile(r"\.receipt-([0-9a-f]{32})\.json")
-MAX_RECEIPT_BYTES = 8 * 1024 * 1024  # Far above any ended job's record without its inputs.
+MAX_RECEIPT_BYTES = 8 * 1024 * 1024  # The most a receipt holds, written or read: its record as encoded.
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
@@ -37,6 +42,11 @@ def receipt_name(job_id: str) -> str:
 def compacted(job: Job) -> Job:
     """A job's record as its receipt keeps it: as it ended, without the captured inputs its stages read."""
     return job.model_copy(update={"stages": tuple(stage.model_copy(update={"input": None}) for stage in job.stages)})
+
+
+def receipt_bytes(job: Job) -> int:
+    """How many bytes a job's receipt would hold, were it removed to make room now."""
+    return len(encode(compacted(job)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,12 +80,15 @@ class Receipts:
         return LoadedReceipts(tuple(receipts), damaged)
 
     def write(self, job: Job) -> None:
-        """Keep a removed job's receipt: written beside its final name, flushed, renamed over it, then flushed."""
-        name = receipt_name(job.id)
+        """Keep a removed job's receipt: written beside its final name, flushed, renamed over it, then flushed. One
+        larger than ``MAX_RECEIPT_BYTES`` is refused with :class:`JobRecordError` before anything is written."""
+        name, data = receipt_name(job.id), encode(job)
+        if len(data) > MAX_RECEIPT_BYTES:
+            raise JobRecordError(f"The receipt of job {job.id} would be larger than any receipt Voices reads back.")
         with self._root() as root_fd:
             if durable.entry(root_fd, f"{name}.tmp") is not None:
                 durable.unlink(root_fd, f"{name}.tmp")
-            durable.write_file(root_fd, f"{name}.tmp", encode(job))
+            durable.write_file(root_fd, f"{name}.tmp", data)
             durable.sync_file(root_fd, f"{name}.tmp")
             durable.rename(root_fd, f"{name}.tmp", name)
             durable.sync_directory(root_fd)

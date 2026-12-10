@@ -2,7 +2,8 @@
 
 Two things: a job record or a key's receipt (``voices.jobs.receipts``) that cannot be read, which its client key's
 next submission is refused over, since it cannot tell whether that request already ran; and a second copy of a
-client key's job, which a start sets aside under ``.copy-<id>`` before anything runs, so no start ever runs it.
+client key's job, or a job of a key whose receipt shows it already ended, which a start sets aside under
+``.copy-<id>`` before anything runs, so no start ever runs it.
 Each is named, with what a person can do, until it is removed. So is each publication a start had to leave as it is
 in its library or outputs (:func:`recover_publications`).
 """
@@ -38,7 +39,7 @@ class SetAside:
         self._exists = exists
         self._lock = threading.Lock()
         self._damaged: dict[str, str] = {}  # Name -> why it cannot be read.
-        self._copies: dict[str, str | None] = {}  # Set-aside folder -> the job run for its key, when known.
+        self._copies: dict[str, str | None] = {}  # Set-aside folder -> the job or receipt kept for its key.
 
     def unreadable(self, name: str, cause: str) -> None:
         """Note a job folder or a receipt whose record cannot be read."""
@@ -46,7 +47,7 @@ class SetAside:
             self._damaged[name] = cause
 
     def copy(self, name: str, kept: str | None) -> None:
-        """Note a second copy set aside, and the job run for its key when known."""
+        """Note a second copy set aside, and the job or receipt kept for its key when known."""
         with self._lock:
             self._copies[name] = kept
 
@@ -63,6 +64,8 @@ class SetAside:
         ]
         for name, kept in copies.items():
             other = "a job Voices kept for the same request" if kept is None else f"the job in {self._root / kept}"
+            if kept is not None and RECEIPT.fullmatch(kept):
+                other = f"a job that already ended, whose receipt is kept in {self._root / kept}"
             text = (
                 f"The job kept in {self._root / name} is a second copy of {other}, so Voices set it aside and never "
                 "runs it. Remove that folder. Other work carries on."

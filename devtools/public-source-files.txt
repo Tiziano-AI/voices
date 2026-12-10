@@ -302,6 +302,7 @@ tests/test_jobs_latch.py
 tests/test_jobs_publication_pause.py
 tests/test_jobs_publication_receipt.py
 tests/test_jobs_reads_during_commit.py
+tests/test_jobs_receipts.py
 tests/test_jobs_recovery.py
 tests/test_jobs_refused_save.py
 tests/test_jobs_retire.py

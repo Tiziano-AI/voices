@@ -15,11 +15,11 @@ does, except where [a restart](#recovery) says otherwise.
 | `voices.jobs.review` | Review: transcribe one decoded take, or keep a supplied transcript, and suggest a voice id. |
 | `voices.jobs.recognition` | Transcribe and align: recognize, or place supplied words in, one sent clip decoded to 16 kHz; the output is the Mac's result document, naming the clip by its file name. |
 | `voices.jobs.takes` | Kept preview and review takes and their once-only publication. |
-| `voices.jobs.room` | The room kept for takes and results: admission, reservations held until a record commits, removal of the oldest ended jobs. |
+| `voices.jobs.room` | The room kept for takes, results and receipts: admission, reservations held until a record commits, removal of the oldest ended jobs. |
 | `voices.jobs.retire` | Removing a job in steps that a stop at any point leaves resumable. |
 | `voices.jobs.receipts` | The receipt a job removed to make room leaves for its client key. |
 | `voices.jobs.store` | One folder per job, written so that a crash never leaves half a record. |
-| `voices.jobs.book` | The runner's jobs in memory and on disk; every change wakes waiters. It settles a submission whose write raised, holds a cancel the store cannot record and sets aside a key's second record. |
+| `voices.jobs.book` | The runner's jobs in memory and on disk; every change wakes waiters. It settles a submission whose write raised, holds a cancel the store cannot record and keeps one record per client key. |
 | `voices.jobs.aside` | What a start reports and leaves as it is: unreadable records, set-aside copies, unfinished publications. |
 | `voices.jobs.runner` | `JobRunner`: submit, cancel, the queue and recovery. |
 | `voices.jobs.stage_runner` | One attempt at a stage: worker, engine call, take and publication; it keeps an engine call's outcome the store refused until it can record it. |
@@ -36,7 +36,7 @@ returns the job it already made, whether that job waits, runs or has ended and i
 another request is refused with `job_key_conflict` and queues nothing. Submissions of one key take turns; other keys
 do not wait for them. A submission whose write raised may still have made its job (its folder renamed into place
 before a flush failed): before any new id, the key's next submission, in this process or after a restart, flushes
-and returns that job, or clears what it left hidden and makes one.
+and returns that job, or clears what it left hidden and makes one. Until then it holds its place and its room.
 
 A job captures at submit everything its stages use. A speech stage keeps the voice's record and the reference WAV
 it read (`ref-<sha256>.wav` in the job folder) with the resolved language and model pin, so it speaks with what the
@@ -82,20 +82,21 @@ person [publishes it once](studio-jobs.md#kept-takes). A stage whose input needs
 transcript) skips the lane.
 
 `step()` runs one stage on the caller's thread and returns False once nothing waits; `start()` and `close()` run
-the queue on one background thread. A failed engine call fails its stage and the job's later stages still run.
+the queue on one background thread. A failed engine call fails its stage (its message cut to 2,000 characters)
+and the job's later stages still run.
 
-A failure to record progress (a full disk, a folder made unwritable) anywhere in a job's path pauses the queue
-instead of ending that thread, and so do outputs or a library that refuse a publication's write, and a stage's
-publication that committed and cannot be finished yet; only the engine's own failure fails a stage, a take or a
-result past the [room kept for takes](studio-jobs.md#kept-takes), or a publication that, once settled, published nothing
-([receipts](publication.md#receipts)). `stall` then keeps
-since when and why, naming the folder that refused, in words for a person; every job not ended shows it, and the
-lane hears `idle()`. Every 5 seconds the thread proves the store writes again before any lane or engine work, then
-carries on from what each job last recorded, as a restart would, with one difference: an engine call's outcome (its
-take, or its failure) that the store refused is kept in memory, and recorded without the engine running again. A
-stage recorded `publishing` publishes again under its id and gets the first publication back; any other stage whose
-outcome was neither recorded nor kept returns to `pending`; a published stage never runs twice. A refused write
-leaves no part of a take on disk. Nothing restarts the thread; it never stops before `close()`.
+A failure to record progress (a full disk, a folder made unwritable) anywhere in a job's path pauses the queue instead
+of ending that thread, and so do outputs or a library that refuse a publication's write, and a stage's publication that
+committed and cannot be finished yet; only the engine's own failure fails a stage, a take or a result past the [room
+kept for takes](studio-jobs.md#kept-takes) or [a receipt's bound](#store), or a publication that, once settled,
+published nothing ([receipts](publication.md#receipts)). `stall` then keeps since when and why, naming the folder that
+refused, in words for a person; every job not ended shows it, and the lane hears `idle()`. Every 5 seconds the thread
+proves the store writes again before any lane or engine work, then carries on from what each job last recorded, as a
+restart would, with one difference: an engine call's outcome (its take, or its failure) that the store refused is kept
+in memory, and recorded without the engine running again. A stage recorded `publishing` publishes again under its id and
+gets the first publication back; any other stage whose outcome was neither recorded nor kept returns to `pending`; a
+published stage never runs twice. A refused write leaves no part of a take on disk. Nothing restarts the thread; it
+never stops before `close()`.
 
 ## The lane
 
@@ -109,9 +110,8 @@ leaves no part of a take on disk. Nothing restarts the thread; it never stops be
 
 A person's cancel reaches the lane through the attempt's latch alone. It orders permission to dispatch, nothing
 more physical: after `cancel()` returned, no new dispatch is permitted for that attempt; a dispatch permitted just
-before the cancel may still enter the engine just after it. That is a call under way, which the lane ends; on the
-Mac, with no lane, it finishes and its take is discarded. `admit(halt=None)` returns the dispatch it permits, or None
-once cancelled; `withdraw(dispatch)` ends it; an attempt permits one dispatch at a time. A halt given with a dispatch
+before the cancel may still enter the engine just after it. That is a call under way ([Cancelling](#cancelling)).
+`admit(halt=None)` returns the dispatch it permits, or None once cancelled; `withdraw(dispatch)` ends it; an attempt permits one dispatch at a time. A halt given with a dispatch
 (what ends it from outside) runs at most once, only after the cancel's caller has left the job's lock, and never for
 a later dispatch: a delayed cancel finds it withdrawn. The cancelled state lives in the latch: `attempt.cancelled` is
 read or waited on, and only `attempt.cancel()` sets it. A service stop is not a person's cancel: the DGX Spark's lane
@@ -142,23 +142,25 @@ called; any other stage starts a new attempt. The DGX Spark's lane is [`SlotLane
 
 ## Store
 
-`<root>/<job_id>/job.json` is the record, where a job id is the first 16 hex digits of its client key's SHA-256
-(its mark) and 16 random ones; beside it are the captured files and stage outputs, each read back only while its
-bytes match the recorded digest. A new job appears in one rename of a hidden folder (`.new-<id>`) and a record is
-replaced by renaming a hidden temporary over it. A job is removed in steps (`voices.jobs.retire`): one removed to make
-room first writes its key's receipt (`.receipt-<id>.json`); the folder is renamed `.gone-<id>` and the book forgets the
-job; once that rename is flushed, every receipt its publications left (`<job>` and `<job>.…` in the library's and
-the outputs' journals) is settled as at start and dropped, then its files go. A stop or a refusal at any step leaves
-either the job with its receipts or a `.gone-` folder that the next purge, submission or start finishes, so no
-retried export publishes a second pair. A key's second record is set aside as `.copy-<id>`. Every change goes through
-`voices.store.durable` only, on both homes; the Mac Studio's store outlives the Studio
-([where](studio-jobs.md#store-and-restart)). A record is flushed before it is shown, and each file it names is
-flushed before it. Two steps flush no folder of their own: a take's or an intent's WAV is named durably by the
-folder flush of the record saved next beside it (until then the stage reads `running` and a restart discards the
-WAV; this relies on the file system committing one folder's changes in order, as APFS and ext4 do), and a captured
-file no stage reads again is removed unflushed (a start removes it again). A one-voice preview flushes nine times:
-four at submit (its reference, its record, its folder, the root), two as it starts running, one for its take and two
-as it ends (`tests/test_publication_effects.py`).
+`<root>/<job_id>/job.json` is the record, where a job id is the first 16 hex digits of its client key's SHA-256 (its
+mark) and 16 random ones; beside it are the captured files and stage outputs, each read back only while its bytes match
+the recorded digest. A new job appears in one rename of a hidden folder (`.new-<id>`) and a record is replaced by
+renaming a hidden temporary over it. A job is removed in steps: one removed to make room first records each take intent
+its journal shows published and forgets the rest (it stays while a journal cannot say), then writes its key's receipt
+(`.receipt-<id>.json`); the folder is renamed `.gone-<id>` and the book forgets the job; once that rename is flushed,
+every receipt its publications left (`<job>` and `<job>.…` in the library's and the outputs' journals) is settled as at
+start and dropped, then its files go. A stop or a refusal at any step leaves either the job with its receipts or a
+`.gone-` folder that the next purge, submission or start finishes, so no retried export publishes a second pair. A
+receipt, written or read, holds at most 8 MiB (`MAX_RECEIPT_BYTES`): a kept job whose record could pass it, with room
+for each unended stage to fail, is refused (`invalid_input`) at submit or fails before its take, result or intent is
+kept; one kept before that bound goes only once its time is up. Every change goes through `voices.store.durable` only,
+on both homes; the Mac Studio's store outlives the Studio ([where](studio-jobs.md#store-and-restart)). A record is
+flushed before it is shown, and each file it names is flushed before it. Two steps flush no folder of their own: a
+take's or an intent's WAV is named durably by the folder flush of the record saved next beside it (until then the stage
+reads `running` and a restart discards the WAV; this relies on the file system committing one folder's changes in order,
+as APFS and ext4 do), and a captured file no stage reads again is removed unflushed (a start removes it again). A
+one-voice preview flushes nine times: four at submit (its reference, its record, its folder, the root), two as it starts
+running, one for its take and two as it ends (`tests/test_publication_effects.py`).
 
 ## Recovery
 
@@ -183,20 +185,20 @@ ended is in one of four places, and a start does exactly this:
    page and the command line say so where they report the cancel held. A store that still cannot write fails the
    restart's recovery instead.
 
-Receipts left by ended stages (`done`, or `failed` with a save's refusal) are dropped. Ambiguous work fails closed.
-Of two records of one client key only the furthest along runs, else the first submitted: before anything runs, the
-others are renamed `.copy-<id>` and that rename flushed, so no later start runs them either. Each such copy, each
-record or key receipt that cannot be read, and each publication the start had to leave is listed in `problems` (its
-place and, in plain words, why and what to do) while it is there, and left untouched; as a job id begins with its
-client key's mark ([Store](#store)), an unreadable record's or receipt's key submits nothing (`job_record_damaged`,
-naming it) until it is removed. A staged take or captured file whose bytes no
-longer match fails its stage with `job_record_damaged`; a `publishing` stage's own publication is settled first, so
-it is `done` when that was published, and otherwise its message says that nothing of it was published.
+Receipts left by ended stages (`done`, or `failed` with a save's refusal) are dropped. Ambiguous work fails closed. Of a
+key's folders and receipt only the furthest along counts, else the first submitted: before anything runs, every other
+folder is renamed `.copy-<id>` and that rename flushed, so it never runs, even when the key's receipt counts. Each such
+copy, each record or key receipt that cannot be read, and each publication the start had to leave is listed in
+`problems` (its place and, in plain words, why and what to do) while it is there, and left untouched; as a job id begins
+with its client key's mark ([Store](#store)), an unreadable record's or receipt's key submits nothing
+(`job_record_damaged`, naming it) until it is removed. A staged take or captured file whose bytes no longer match fails
+its stage with `job_record_damaged`; a `publishing` stage's own publication is settled first, so it is `done` when that
+was published, and otherwise its message says that nothing of it was published.
 
-Ended jobs are kept for 24 hours after they end (`KEEP_ENDED`), then removed ([Store](#store)) at start or when the
-queue empties; their client key may then submit a new job. A key's receipt is kept as long, and at most
-`JobLimits.receipts` (1,024) of them, the oldest dropped first. No publication receipt outlives its job, even one left
-by a crash between publishing a take and recording it; a hidden job whose receipts cannot be settled yet waits.
+Ended jobs are kept for 24 hours (`KEEP_ENDED`), then removed ([Store](#store)) at start or when the queue empties;
+their client key may then submit a new job. A key's receipt is kept as long, never less: at `JobLimits.receipts` (1,024)
+only jobs whose time is up make room, and new work is refused. No publication receipt outlives its job, even one left by
+a crash between publishing a take and recording it; a hidden job whose receipts cannot be settled yet waits.
 
 A write the store refuses outside the queue (a submit, a take's export or save) changes nothing and is refused with
 `JobStoreUnwritableError` (`job_store_unwritable`), saying where Voices cannot save and what to do; a cancel is held

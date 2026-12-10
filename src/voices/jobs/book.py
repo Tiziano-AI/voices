@@ -29,8 +29,10 @@ is gone. Only once that flush succeeds may its owner settle what the job left el
 job removed to make room first leaves its key's receipt (``voices.jobs.receipts``), so the key finds the job as it
 ended rather than nothing, and a repeat of its request never runs it again.
 
-At load, of two records of one client key only one runs (the furthest along, else the first submitted): the others
-are set aside on disk, durably, before anything can run, so no later start runs them either. They, and records that
+At load, of the records of one client key, its job folders and its receipt, only one counts (the furthest along,
+else the first submitted), and a receipt that counts is the key's: every other folder is set aside on disk, durably,
+before anything can run, so neither this start nor a later one runs it, and a key that ended never runs again. A
+folder with its receipt's own id outlived a removal cut short and is the job. Set-aside folders, and records that
 cannot be read, are reported (:meth:`JobBook.problems`, ``voices.jobs.aside``) for as long as they are there.
 """
 
@@ -45,7 +47,7 @@ from typing import Final
 from voices.domain.errors import JobNotFoundError, JobRecordError, JobStoreUnwritableError
 from voices.jobs.aside import JobProblem, SetAside
 from voices.jobs.model import Job
-from voices.jobs.receipts import Receipts, compacted
+from voices.jobs.receipts import Receipts, compacted, receipt_name
 from voices.jobs.store import JobStore, key_mark, unwritable
 
 Clock = Callable[[], datetime]
@@ -86,16 +88,21 @@ class JobBook:
         self._sequence = 0
 
     def load(self) -> None:
-        """Read every job and receipt from the store, noting each record that cannot be read, and set aside every
-        second copy of a client key's job, durably, before showing any job. A store that refuses raises."""
+        """Read every job and receipt from the store, noting each record that cannot be read; of a client key's
+        records, set aside every folder but the one that counts, durably, before showing any job. A store that
+        refuses raises."""
         loaded, kept = self.store.load(), self.receipts.load()
-        copies: dict[str, list[Job]] = {}
-        for job in loaded.jobs:
-            copies.setdefault(job.client_key, []).append(job)
-        runs = {key: sorted(records, key=_precedence) for key, records in copies.items()}
+        live = {job.id for job in loaded.jobs}
+        records: dict[str, list[Job]] = {}
+        for job in (*loaded.jobs, *(receipt for receipt in kept.receipts if receipt.id not in live)):
+            records.setdefault(job.client_key, []).append(job)
+        firsts = [min(found, key=_precedence) for found in records.values()]
         with self.recording():
             aside = [
-                (self.store.set_aside(repeat.id), first.id) for first, *repeats in runs.values() for repeat in repeats
+                (self.store.set_aside(job.id), first.id if first.id in live else receipt_name(first.id))
+                for first in firsts
+                for job in records[first.client_key]
+                if job is not first and job.id in live
             ]
             if aside:
                 self.store.flush()
@@ -106,13 +113,12 @@ class JobBook:
         for name, first in aside:
             self.aside.copy(name, first)
         with self.lock:
-            for first, *repeats in runs.values():
-                self._show_new(first.model_copy(update={"revision": first.revision + GAP}), first.revision)
-                self._sequence = max(self._sequence, *(repeat.sequence for repeat in repeats), first.sequence)
-            for receipt in sorted(kept.receipts, key=lambda job: job.sequence):
-                self._sequence = max(self._sequence, receipt.sequence)
-                if receipt.client_key not in self._keys:  # A job still kept outlived a removal cut short.
-                    self._receipts[receipt.client_key] = receipt
+            self._sequence = max([self._sequence, *(job.sequence for job in (*loaded.jobs, *kept.receipts))])
+            for first in firsts:
+                if first.id in live:
+                    self._show_new(first.model_copy(update={"revision": first.revision + GAP}), first.revision)
+                else:
+                    self._receipts[first.client_key] = first
 
     def problems(self) -> list[JobProblem]:
         """Each record Voices cannot read and each copy it set aside, while it is there, in plain words naming it."""
@@ -162,6 +168,11 @@ class JobBook:
             if found is not None:
                 self._show_new(found, found.revision)
         return found
+
+    def unsure_ids(self) -> frozenset[str]:
+        """The new jobs whose write raised and whose client key has not settled them: each may be on the disk."""
+        with self.lock:
+            return frozenset(self._unsure.values())
 
     def damaged(self, client_key: str) -> str | None:
         """Name a job folder or receipt this key may have made whose record could not be read, while it is there."""
@@ -350,6 +361,6 @@ class JobBook:
 
 
 def _precedence(job: Job) -> tuple[bool, int, int, str]:
-    """Which of a client key's records runs: the furthest along (ended, then most stages begun), else the first."""
+    """Which of a client key's records counts: the furthest along (ended, then most stages begun), else the first."""
     begun = sum(stage.state != "pending" for stage in job.stages)
     return (not job.ended, -begun, job.sequence, job.id)

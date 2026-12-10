@@ -97,8 +97,8 @@ starts while it stays.
 removes it only if it still holds that grant and flushes the folder. On any other answer it repeats after
 `interval` while another call could still end, at the client's timeout, within `within` seconds of the start,
 then returns the last answer with the record kept; `within=0` makes exactly one try. It needs the held lock. The
-caller reaps its worker first: the host answers wait while the recorded worker runs, and a zombie counts as
-running.
+caller reaps its worker, [whole group and all](spark-worker.md#ending-the-whole-group), first: the host answers
+wait while the recorded worker runs, a zombie counts as running, and it cannot see what the worker left behind.
 
 ## Test host
 

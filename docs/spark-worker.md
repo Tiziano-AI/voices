@@ -104,9 +104,9 @@ demand, and logs every event to `fake-engine.log` there.
 
 ## The service side
 
-`voices.spark.worker_process` starts, asks and ends the worker for the lane; nothing else in the service signals or
-reaps a worker. `voices.spark.worker_root` owns the worker's folder (`prepare_root`) and environment
-(`worker_environment`).
+`voices.spark.worker_process` starts, asks and ends the worker for the lane; only its `voices.spark.worker_group`
+signals or reaps a worker, and nothing else in the service may reap the service's children.
+`voices.spark.worker_root` owns the worker's folder (`prepare_root`) and environment (`worker_environment`).
 
 - `spawn(python, main, engines, root, lock_fd, *, stderr=None, hello_within=10, grace=2)` makes `root` and its
   `home`, `cache`, `tmp`, `calls` and `refs` folders private (mode 0700) where missing, and refuses a link, another
@@ -122,23 +122,64 @@ reaps a worker. `voices.spark.worker_root` owns the worker's folder (`prepare_ro
   this worker to the grant; nothing else sends `open`.
 - `request(frame, timeout)` numbers a request (ids rise from 1), checks it as the worker will, sends it and returns
   its reply within `timeout` seconds: a result, or a refusal after which the worker keeps serving. Requests go one
-  at a time.
+  at a time. While it waits it also checks every 50 ms whether the worker has exited, so a process the worker
+  started that keeps its pipes open cannot hide the exit until the deadline.
 - `stop(deadline)` sends SIGTERM to the worker's process group, SIGKILL after the grace (at once when only 3 s are
-  left before `deadline`, a `time.monotonic` value) and reaps it, returning its status. It signals only the worker it
-  started while that worker is unreaped, under the lock its reaping takes, so a reaped worker, or one reaped by
-  anything else, is never signalled again. Any thread may call it; an exchange under way then ends with its account.
+  left before `deadline`, a `time.monotonic` value), and [ends the rest of the group](#ending-the-whole-group) before
+  it reaps the worker and returns its status. Any thread may call it; an exchange under way then ends with its
+  account.
 
 Anything else ends the worker and raises; nothing abnormal comes back as a reply:
 
 | Raised | `ending` | When |
 | --- | --- | --- |
-| `WorkerGoneError`: reaped, it holds no GPU memory | `not_started` | The interpreter could not be executed. |
-| | `exited` | It closed its pipe and exited within the grace: `status` is its exit status (3 to 7 [above](#codes-and-exits)) or minus the signal that ended it; after a fatal reply or event, `fatal_code` and `detail` are its code and words. |
+| `WorkerGoneError`: reaped, and nothing of its process group is alive | `not_started` | The interpreter could not be executed. |
+| | `exited` | It exited by itself, within the grace once its pipe closed or it gave a fatal answer: `status` is its exit status (3 to 7 [above](#codes-and-exits)) or minus the signal that ended it; after a fatal reply or event, `fatal_code` and `detail` are its code and words. |
 | | `stopped` | `stop` ended it. |
 | | `broke_protocol` | A hello from another process or group, a frame breaking the protocol, a reply to another request, a second answer, output while nothing was asked, or a closed pipe or fatal answer without exiting: ended as by `stop`. |
 | | `overdue` | No hello, `ready` or reply in its time: ended as by `stop`. |
-| `WorkerExitAmbiguousError` | | Still not reaped at the deadline, or reaped by something else in this process. Its `stop` tries again. |
+| `WorkerExitAmbiguousError` | | By the deadline the worker still runs, or it has exited but something in its group is still alive; or something else in this process reaped it. Its `stop` tries again. |
 
 The lane releases a grant only once `status` is set, keeps the grant recorded and starts no other worker while an
 exit is ambiguous, and sends `open` only after a validated bind. The errors' messages are for a person, such as "The
 speech engine did not answer within 600 s, so Voices stopped it."
+
+### Ending the whole group
+
+The worker leads its own process group, and whatever it starts stays in that group unless it leaves it. "Reaped"
+means that the worker has exited and that no other process of its group is alive, however it ended:
+
+1. The worker's exit is seen without reaping it (`waitid` with `WNOWAIT`). Until it is reaped it stays a zombie,
+   which keeps its process id, and so its group's (the same number), from being anyone else's. The service signals
+   the group only in that time, while the worker runs or is such a zombie, under the lock its reaping takes.
+2. Once the worker has exited, whatever else in its group is alive gets SIGKILL, again until nothing is. Nothing
+   else joins the group meanwhile: only its members start processes in it (the service's other children could move
+   into it, and never do), and on Linux a process started while the signal goes out gets it too.
+3. Only then is the worker reaped. A member that has exited but whose new parent has not yet collected it (a
+   zombie) holds no memory and counts as gone.
+
+When that is not established by the deadline (`stop`'s, or the grace plus 3 s once the worker closed its pipe or
+said it would stop) the ending is `WorkerExitAmbiguousError`, never `WorkerGoneError`. The worker stays an unreaped
+zombie, so the next `stop` can still reach its group and only its group.
+
+How each system answers whether anything else in the group is alive:
+
+| | Linux (the Spark) | macOS (where the tests run) |
+| --- | --- | --- |
+| `kill(-group, 0)` with only the zombie worker left | Succeeds, because Linux counts a zombie as a member: it proves nothing | Fails with EPERM: macOS skips zombies |
+| What the service reads | Every `/proc/<pid>/stat`: state (field 3), process group (5), threads (20). A member has exited when it is Z or X with at most one thread; a Z main thread beside running threads is alive. A `/proc` that cannot be read counts as members left. | `kill(-group, 0)`: success means something besides zombies is alive. EPERM also comes when the only members left run as another user, which the service could not signal anyway. |
+| Checked here | `/proc` reading against made-up trees; the kernel behaviour in this column comes from the kernel's source, not from a run | With real processes, `tests/test_worker_group.py` |
+
+**What group signals cannot reach.** A process that leaves the worker's group (`setsid`, `setpgid`) gets none of
+these signals and the service does not see it: "reaped" says nothing about it. What covers it:
+
+- The unit's `KillMode=control-group`: when the service stops or dies, systemd ends every process in the service's
+  control group, whatever its session or group. While the service runs, nothing ends it.
+- The host's GPU census: while it holds a GPU compute context, every new admission of either studio waits, and
+  the host does not make its shared services yield beside it.
+
+What does not: the host's `release`. It waits only for the bound worker's process and for GPU processes descending
+from the live service; once the worker has exited, nothing links a process that left its group to the service
+(orphans pass to the user's systemd manager), so `release` answers `released` while it may still hold GPU memory.
+A process that left the group without a GPU context is in no census at all. `main.py` starts no process: only an
+engine library that starts one and moves it out of the group meets this case.

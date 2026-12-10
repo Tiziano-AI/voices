@@ -9,18 +9,25 @@ every line it reads after `open` to `rogue-requests.log`, and writes `rogue-stra
 Plan keys, all optional:
 
 - `ignore_term`: ignore SIGTERM from the start, so only SIGKILL ends it.
+- `child`: before its hello, start a child that stays in its process group, ignores SIGTERM, holds an exclusive
+  lock on `rogue-child.lock` for as long as it lives and writes `rogue-child.json` (its pid and group) once it has
+  the lock; it ends by itself after `CHILD_LIFETIME` seconds, so a service that fails to end it leaks it only that
+  long. `keeps_pipes` keeps the worker's frame pipes open, as a forked engine helper would; `closes_pipes` closes
+  them, as a helper started with only its own descriptors would.
 - `hello`: `ok`, `wrong_pid`, `wrong_pgid`, `twice`, `noise_first` (a line that is not a frame, then hello),
   `silent` (say nothing and wait) or an integer: exit with that status first.
 - `ready`: `ok` or `wrong_grant`.
 - `replies`: one behaviour per request after `open`, in order, then `ok`: `ok`, `wrong_id`, `twice`, `noise_first`,
-  `stray_later` (answer, then a stray line a moment later), `silent`, `cut` (half a frame, then exit 3), `huge`
-  (over 1 MiB with no newline), `close_stdout` (close the frames and keep running), `fatal_stay` (a `cuda_fatal`
-  reply, then keep running), `fatal_event` (a `bad_frame` event, then exit 3), or an integer: exit with that status
-  without answering.
+  `stray_later` (answer, then a stray line a moment later), `ok_then_exit` (answer, then exit 0 a moment later,
+  while nothing is asked), `silent`, `cut` (half a frame, then exit 3), `huge` (over 1 MiB with no newline),
+  `close_stdout` (close the frames and keep running), `fatal_stay` (a `cuda_fatal` reply, then keep running),
+  `fatal_exit` (a `cuda_fatal` reply, then exit 5), `fatal_event` (a `bad_frame` event, then exit 3), or an
+  integer: exit with that status without answering.
 
 An `ok` answer is a valid result of a `load`, the one request these tests send.
 """
 
+import fcntl
 import json
 import os
 import signal
@@ -32,6 +39,7 @@ from pathlib import Path
 GRANT_ELSEWHERE = "voices-00000000-0000-4000-8000-000000000000"
 PLAN_FILE = Path("rogue-worker.json")
 PLAN: dict[str, object] = json.loads(PLAN_FILE.read_text()) if PLAN_FILE.exists() else {}
+CHILD_LIFETIME = 20.0
 
 
 def _descriptors() -> list[list[object]]:
@@ -60,6 +68,23 @@ def _send(frame: dict[str, object] | bytes) -> None:
 def _forever() -> None:
     while True:
         time.sleep(60)
+
+
+def _child(kind: object) -> None:
+    """Start the plan's child in this process group and return once it holds its lock."""
+    if os.fork() == 0:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if kind == "closes_pipes":
+            for fd in (0, 1):
+                os.close(fd)
+        lock = os.open("rogue-child.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        Path("rogue-child.part").write_text(json.dumps({"pid": os.getpid(), "pgid": os.getpgid(0)}))
+        os.rename("rogue-child.part", "rogue-child.json")
+        time.sleep(CHILD_LIFETIME)
+        os._exit(0)
+    while not Path("rogue-child.json").exists():
+        time.sleep(0.005)
 
 
 def _hello() -> None:
@@ -109,8 +134,10 @@ def _answer(behaviour: object, request: dict[str, object]) -> None:
     if behaviour == "fatal_event":
         _send({"event": "fatal", "code": "bad_frame", "message": "rogue says bad frame"})
         os._exit(3)
-    if behaviour == "fatal_stay":
-        _send({"id": request["id"], "ok": False, "code": "cuda_fatal", "message": "rogue stays"})
+    if behaviour in ("fatal_stay", "fatal_exit"):
+        _send({"id": request["id"], "ok": False, "code": "cuda_fatal", "message": "rogue hit the GPU"})
+        if behaviour == "fatal_exit":
+            os._exit(5)
         return
     if behaviour == "wrong_id":
         ok["id"] = int(str(request["id"])) + 1
@@ -120,6 +147,9 @@ def _answer(behaviour: object, request: dict[str, object]) -> None:
         time.sleep(0.1)
         _send(b"a stray line while nothing was asked\n")
         Path("rogue-stray.done").write_text("")
+    if behaviour == "ok_then_exit":
+        time.sleep(0.05)
+        os._exit(0)
 
 
 def main() -> None:
@@ -127,6 +157,8 @@ def main() -> None:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     start = {"pid": os.getpid(), "pgid": os.getpgid(0), "ppid": os.getppid(), "fds": _descriptors()}
     Path("rogue-start.json").write_text(json.dumps({**start, "environ": dict(os.environ)}))
+    if "child" in PLAN:
+        _child(PLAN["child"])
     _hello()
     opening = sys.stdin.buffer.readline()
     if not opening:

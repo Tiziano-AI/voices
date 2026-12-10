@@ -19,7 +19,7 @@ import pytest
 from worker_child import FAKE_ENGINES, GRANT, SHIPPED_ENGINES, call_dir, design, engine_log, load
 
 from voices.domain.errors import SparkStateError, WorkerExitAmbiguousError, WorkerGoneError
-from voices.spark import worker_process
+from voices.spark import worker_group
 from voices.spark.grant import ServiceLock, SparkState
 from voices.spark.worker_process import MAIN, spawn
 from voices.spark.worker_root import worker_environment
@@ -54,7 +54,7 @@ def signals(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
         sent.append((group, number))
         real(group, number)
 
-    monkeypatch.setattr(worker_process, "_killpg", record)
+    monkeypatch.setattr(worker_group, "_killpg", record)
     return sent
 
 
@@ -327,27 +327,30 @@ def test_a_call_or_an_open_past_its_deadline_ends_the_worker(start_worker, worke
     assert (gone.value.ending, gone.value.status) == ("overdue", -signal.SIGTERM)
 
 
-def test_a_worker_that_is_never_reaped_is_ambiguous_until_a_later_stop_reaps_it(start_worker, monkeypatch, signals):
+def test_a_worker_that_is_never_seen_to_exit_is_ambiguous_until_a_later_stop_reaps_it(
+    start_worker, monkeypatch, signals
+):
     worker = start_worker(grace=0.1)
-    monkeypatch.setattr(worker_process, "_waitpid", lambda _pid, _options: (0, 0))
+    monkeypatch.setattr(worker_group, "_waitid", lambda *_: None)
     with pytest.raises(WorkerExitAmbiguousError) as unsure:
         worker.stop(time.monotonic() + 0.5)
     assert worker.status is None and unsure.value.pid == worker.pid
     assert signals == [(worker.pid, signal.SIGTERM), (worker.pid, signal.SIGKILL)]
     with pytest.raises(WorkerExitAmbiguousError):
         worker.open(GRANT)
-    monkeypatch.setattr(worker_process, "_waitpid", os.waitpid)
+    monkeypatch.setattr(worker_group, "_waitid", os.waitid)
     assert unsure.value.stop(time.monotonic() + 5) in (-signal.SIGTERM, -signal.SIGKILL)
     assert all(group == worker.pid for group, _ in signals)
 
 
-def test_a_worker_reaped_elsewhere_is_ambiguous_and_never_signalled_again(start_worker, monkeypatch, signals):
+@pytest.mark.parametrize("seam", ["_waitid", "_waitpid"])
+def test_a_worker_reaped_elsewhere_is_ambiguous_and_never_signalled_again(start_worker, monkeypatch, signals, seam):
     worker = start_worker()
 
-    def reaped_elsewhere(_pid: int, _options: int) -> tuple[int, int]:
+    def reaped_elsewhere(*_: int) -> None:
         raise ChildProcessError
 
-    monkeypatch.setattr(worker_process, "_waitpid", reaped_elsewhere)
+    monkeypatch.setattr(worker_group, seam, reaped_elsewhere)  # Seen as it exits, or as it is reaped.
     with pytest.raises(WorkerExitAmbiguousError):
         worker.stop(time.monotonic() + 5)
     with pytest.raises(WorkerExitAmbiguousError):

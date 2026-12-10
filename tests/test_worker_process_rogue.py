@@ -6,6 +6,7 @@ wrong, the service ends and reaps it and raises how it ended: a misbehaving work
 
 import json
 import os
+import select
 import signal
 import sys
 import time
@@ -16,6 +17,7 @@ import pytest
 from worker_child import GRANT
 
 from voices.domain.errors import WorkerGoneError
+from voices.spark import worker_process
 from voices.spark.worker_root import worker_environment
 
 ROGUE = Path(__file__).parent / "fakes" / "rogue_worker.py"
@@ -67,6 +69,18 @@ def test_a_worker_is_returned_only_after_a_valid_hello_from_itself(rogue, hello,
     with pytest.raises(WorkerGoneError) as gone:
         rogue({"hello": hello}, hello_within=0.5)
     assert (gone.value.ending, gone.value.status) == (ending, status)
+
+
+def test_a_hello_already_waiting_when_the_service_first_reads_is_taken(rogue, monkeypatch):
+    real_init = worker_process.WorkerProcess.__init__
+
+    def init_once_hello_is_waiting(self: Any, process: Any, grace: float) -> None:
+        select.select([process.stdout], [], [], 10)
+        real_init(self, process, grace)
+
+    monkeypatch.setattr(worker_process.WorkerProcess, "__init__", init_once_hello_is_waiting)
+    worker = rogue({})
+    assert (worker.hello["pid"], worker.status) == (worker.pid, None)
 
 
 def test_a_worker_that_ignores_terminate_before_its_hello_is_killed(rogue):

@@ -4,9 +4,9 @@
 in the worker's private root, with only :func:`~voices.spark.worker_root.worker_environment` and, beyond the
 standard three, only the service lock's descriptor; it returns at the barrier after a valid ``hello``.
 :meth:`WorkerProcess.open` alone opens the barrier. Any other ending of a worker reaches the lane as
-:class:`~voices.domain.errors.WorkerGoneError` (reaped) or :class:`~voices.domain.errors.WorkerExitAmbiguousError`,
-never as a reply. Signals go only to the group of the child this object started, while it is unreaped, under the
-lock its reaping takes, so neither its id nor its group can have been reused. ``docs/spark-worker.md`` owns this.
+:class:`~voices.domain.errors.WorkerGoneError` (reaped, its whole process group ended) or
+:class:`~voices.domain.errors.WorkerExitAmbiguousError`, never as a reply. Only its
+:class:`~voices.spark.worker_group.WorkerGroup` signals and reaps it. ``docs/spark-worker.md`` owns this.
 """
 
 import os
@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Final, NoReturn
 
 from voices.domain.errors import WorkerEnding, WorkerExitAmbiguousError, WorkerGoneError
+from voices.spark.worker_group import GroupUnsettled, WorkerGroup
 from voices.spark.worker_root import prepare_root, worker_environment
 from voices.spark_worker import protocol
 from voices.spark_worker.protocol import Frame
@@ -33,12 +34,8 @@ HELLO_WITHIN: Final = 10.0
 OPEN_WITHIN: Final = 120.0  # Opening imports Torch and starts CUDA.
 TERM_GRACE: Final = 2.0
 KILL_WAIT: Final = 3.0
-_POLL: Final = 0.01
+WATCH: Final = 0.05  # How often a wait for the pipes also checks that the worker still runs.
 _CHUNK: Final = 64 * 1024
-
-# The seams a test replaces. Nothing else in this module reaps or signals a process.
-_waitpid = os.waitpid
-_killpg = os.killpg
 
 _EXITS: Final = {
     0: "The speech engine ended.",
@@ -112,8 +109,9 @@ class _Overdue(Exception):
 class WorkerProcess:
     """One worker this process started and owns until it has reaped it. Only :func:`spawn` makes one.
 
-    ``status`` stays None until this process has reaped the worker; then it is the exit status, or minus the
-    signal that ended it. Frames are exchanged one request at a time; ``stop`` may come from any thread.
+    ``status`` stays None until this process has reaped the worker, which it does only once nothing else in the
+    worker's process group is alive; then it is the exit status, or minus the signal that ended it. Frames are
+    exchanged one request at a time; ``stop`` may come from any thread.
     """
 
     def __init__(self, process: subprocess.Popen[bytes], grace: float) -> None:
@@ -122,7 +120,7 @@ class WorkerProcess:
         self.pid: Final = process.pid
         self.hello: Frame = {}
         self.ready: Frame | None = None
-        self._process = process
+        self._group = WorkerGroup(process)
         self._input, self._output = process.stdin, process.stdout
         self._grace = grace
         self._readable = selectors.DefaultSelector()
@@ -131,18 +129,16 @@ class WorkerProcess:
         self._writable.register(self._input.fileno(), selectors.EVENT_WRITE)
         os.set_blocking(self._input.fileno(), False)
         self._buffer = b""
-        self._state = threading.Lock()  # Signalling and reaping, so that no signal can follow the reap.
+        self._state = threading.Lock()  # The account of how the worker ends.
         self._turn = threading.Lock()  # One exchange of frames at a time, and the pipes it uses.
         self._ending_lock = threading.Lock()  # One ending under way at a time; an exchange waits for it.
-        self._status: int | None = None
-        self._lost = False
         self._ending: tuple[WorkerEnding, str | None, str | None, str | None] | None = None
         self._opened = False
         self._last_id = 0
 
     @property
     def status(self) -> int | None:
-        return self._status
+        return self._group.status
 
     def open(self, grant: str, timeout: float = OPEN_WITHIN) -> Frame:
         """Open the barrier for ``grant`` and return the worker's ``ready``; call it only after a validated bind.
@@ -175,11 +171,12 @@ class WorkerProcess:
             return self._exchange(line, timeout, lambda reply: _reply(request, reply))
 
     def stop(self, deadline: float) -> int:
-        """End the worker by its process group and reap it; return its status. ``deadline`` is on time.monotonic.
+        """End the worker's whole process group and reap it; return its status. ``deadline`` is on time.monotonic.
 
-        SIGTERM, then SIGKILL after the grace, or sooner when only ``KILL_WAIT`` is left before the deadline. Raise
-        :class:`WorkerExitAmbiguousError` when the worker is still not reaped at the deadline; calling ``stop``
-        again tries again. A reaped worker is never signalled: its status is returned as it is.
+        SIGTERM to the group, then SIGKILL after the grace, or sooner when only ``KILL_WAIT`` is left before the
+        deadline; whatever is left of the group once the worker has exited gets SIGKILL at once. Raise
+        :class:`WorkerExitAmbiguousError` when the worker is not reaped by the deadline; calling ``stop`` again
+        tries again. A reaped worker is never signalled: its status is returned as it is.
         """
         status = self._end(deadline, "stopped", "Voices stopped the speech engine.")
         if self._turn.acquire(blocking=False):
@@ -206,15 +203,15 @@ class WorkerProcess:
                 self._require_running()
                 yield
             finally:
-                if self._status is not None:
+                if self._group.status is not None:
                     self._close()
 
     def _exchange(self, line: bytes | None, timeout: float, check: Callable[[Frame], Frame]) -> Frame:
         """Send ``line`` (when given), then read one frame and validate it with ``check``, within ``timeout``."""
         deadline = time.monotonic() + timeout
         try:
-            self._quiet()
-            if line is not None:
+            if line is not None:  # The hello comes unasked, and may already be waiting.
+                self._quiet()
                 self._send(line, deadline)
             answer = check(protocol.decode(self._line(deadline)))
             if self._buffer:
@@ -238,10 +235,10 @@ class WorkerProcess:
         with self._ending_lock:
             pass
         with self._state:
-            ending, status, lost = self._ending, self._status, self._lost
-        if status is not None:
+            ending = self._ending
+        if self._group.status is not None:
             raise self._gone()
-        if ending is not None or lost:
+        if ending is not None or self._group.lost:
             raise self._ambiguous()
 
     def _quiet(self) -> None:
@@ -259,10 +256,7 @@ class WorkerProcess:
             try:
                 view = view[os.write(self._input.fileno(), view) :]
             except BlockingIOError:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise _Overdue from None
-                self._writable.select(remaining)
+                self._ready(self._writable, deadline)
             except BrokenPipeError:
                 raise _Closed from None
 
@@ -270,10 +264,7 @@ class WorkerProcess:
         while (end := self._buffer.find(b"\n")) < 0:
             if len(self._buffer) >= protocol.MAX_FRAME_BYTES:
                 raise _Broken("sent a message longer than the protocol allows")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise _Overdue
-            if not self._readable.select(remaining):
+            if not self._ready(self._readable, deadline):
                 continue
             chunk = os.read(self._output.fileno(), _CHUNK)
             if not chunk:
@@ -282,9 +273,27 @@ class WorkerProcess:
         line, self._buffer = self._buffer[: end + 1], self._buffer[end + 1 :]
         return line
 
+    def _ready(self, pipe: selectors.BaseSelector, deadline: float) -> bool:
+        """Wait up to ``WATCH`` for ``pipe``; raise once ``deadline`` has passed, or the worker has exited with
+        the pipe still not ready (a process it started may hold the pipe open, so no end of file comes)."""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _Overdue
+        if pipe.select(min(remaining, WATCH)):
+            return True
+        if self._group.ended() and not pipe.select(0):
+            raise _Closed
+        return False
+
     def _closed(self, fatal_code: str | None, detail: str | None) -> NoReturn:
-        """The worker closed its pipe or said it would exit: give it the grace to exit by itself, else end it."""
-        if self._reap_until(time.monotonic() + self._grace) is not None:
+        """The worker closed its pipe, said it would exit or exited: give it the grace to exit, else end it."""
+        now = time.monotonic()
+        try:
+            status = self._group.reap(now + self._grace, now + self._grace + KILL_WAIT)
+        except GroupUnsettled:
+            self._decide("exited", None, fatal_code, detail)
+            raise self._ambiguous() from None
+        if status is not None:
             self._decide("exited", None, fatal_code, detail)
             raise self._gone()
         what = "closed its connection" if fatal_code is None else "said it would stop"
@@ -321,47 +330,24 @@ class WorkerProcess:
 
     def _finish(self, deadline: float) -> int:
         now = time.monotonic()
-        self._signal(signal.SIGTERM)
-        status = self._reap_until(min(now + self._grace, max(now, deadline - KILL_WAIT)))
-        if status is None:
-            self._signal(signal.SIGKILL)
-            status = self._reap_until(deadline)
+        try:
+            self._group.signal(signal.SIGTERM)
+            status = self._group.reap(min(now + self._grace, max(now, deadline - KILL_WAIT)), deadline)
+            if status is None:
+                self._group.signal(signal.SIGKILL)
+                status = self._group.reap(deadline, deadline)
+        except GroupUnsettled:
+            status = None
         if status is None:
             raise self._ambiguous()
         return status
 
-    def _signal(self, number: signal.Signals) -> None:
-        with self._state:
-            if self._status is None and not self._lost:
-                try:
-                    _killpg(self.pid, number)
-                except ProcessLookupError, PermissionError:
-                    pass  # Only the unreaped leader is left; macOS answers EPERM for such a group.
-
-    def _reap_until(self, deadline: float) -> int | None:
-        """Reap the worker once it has ended, checking until ``deadline``; None while it runs or cannot be reaped."""
-        while True:
-            with self._state:
-                if self._status is None and not self._lost:
-                    try:
-                        pid, raw = _waitpid(self.pid, os.WNOHANG)
-                    except ChildProcessError:
-                        self._lost = True  # Reaped elsewhere: its id may be reused, so it is never signalled again.
-                    else:
-                        if pid == self.pid:
-                            self._status = os.waitstatus_to_exitcode(raw)
-                            self._process.returncode = self._status
-                status, lost = self._status, self._lost
-            remaining = deadline - time.monotonic()
-            if status is not None or lost or remaining <= 0:
-                return status
-            time.sleep(min(_POLL, remaining))
-
     def _gone(self) -> WorkerGoneError:
         ending, reason, fatal_code, detail = self._ending or ("exited", None, None, None)
+        status = self._group.status
         if reason is None:
-            reason = _exit_reason(self._status, fatal_code)
-        return WorkerGoneError(reason, ending=ending, status=self._status, fatal_code=fatal_code, detail=detail)
+            reason = _exit_reason(status, fatal_code)
+        return WorkerGoneError(reason, ending=ending, status=status, fatal_code=fatal_code, detail=detail)
 
     def _ambiguous(self) -> WorkerExitAmbiguousError:
         message = (

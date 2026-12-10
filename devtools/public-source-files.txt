@@ -124,6 +124,7 @@ src/voices/runtime_identity.py
 src/voices/spark/__init__.py
 src/voices/spark/grant.py
 src/voices/spark/slot_cli.py
+src/voices/spark/worker_group.py
 src/voices/spark/worker_process.py
 src/voices/spark/worker_root.py
 src/voices/spark_worker/__init__.py
@@ -231,6 +232,7 @@ tests/test_spark_imports.py
 tests/test_studio_bundle.py
 tests/test_timestamps.py
 tests/test_transcription.py
+tests/test_worker_group.py
 tests/test_worker_main.py
 tests/test_worker_paths.py
 tests/test_worker_process.py

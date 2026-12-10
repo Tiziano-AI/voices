@@ -108,7 +108,9 @@ its script checks use the same locked development toolchain as the repository.
 Both Python-project and skill type checks use the npm Basedpyright package
 through the web project's selected Node runtime, not a Python-distributed Node
 binary. Run the project check separately with
-`pnpm --dir web exec basedpyright --project ..`.
+`pnpm --dir web exec basedpyright --project ..`. Ruff and Basedpyright check
+`src/voices/spark_worker` (and `tests/fakes/fake_engines.py`) as Python 3.14, the
+DGX Spark engine environment's interpreter; everything else is 3.15.
 `uv run python devtools/sync_skill.py --check` is a separate read-only check for
 an explicitly managed standalone skill. Plain sync replaces that installation;
 it is not a prerequisite for testing and is not a native plugin installer.

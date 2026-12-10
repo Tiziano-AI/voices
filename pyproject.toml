@@ -60,12 +60,16 @@ pythonpath = ["tests"]
 [tool.ruff]
 line-length = 120
 target-version = "py315"
+# The DGX Spark worker and its test engines run on the engine environment's CPython 3.14.
+per-file-target-version = { "src/voices/spark_worker/*.py" = "py314", "tests/fakes/fake_engines.py" = "py314" }
 
 [tool.ruff.lint]
 select = ["E", "F", "I"]
 
 [tool.basedpyright]
 pythonVersion = "3.15"
+# The DGX Spark worker runs on the engine environment's CPython 3.14 (see src/voices/spark_worker).
+executionEnvironments = [{ root = "src/voices/spark_worker", pythonVersion = "3.14" }]
 venvPath = "."
 venv = ".venv"
 include = ["src", "devtools"]

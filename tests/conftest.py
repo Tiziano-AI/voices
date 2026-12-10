@@ -1,7 +1,13 @@
-"""Shared fixtures: the CLI's model commands run on a fake engine instead of MLX, and publications skip the flush."""
+"""Shared fixtures: the CLI's model commands run on a fake engine instead of MLX, publications skip the flush, and
+DGX Spark worker children never outlive their test."""
+
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
 
 import pytest
 from fakes.engine import FakeEngine
+from worker_child import WorkerChild, make_root
 
 from voices import cli_json
 from voices.store import durable
@@ -22,3 +28,24 @@ def fake_engine(monkeypatch: pytest.MonkeyPatch) -> FakeEngine:
     engine = FakeEngine()
     monkeypatch.setattr(cli_json, "home_engine", lambda: engine)
     return engine
+
+
+@pytest.fixture
+def worker_root(tmp_path: Path) -> Path:
+    """A private worker root with `calls/` and `refs/`."""
+    return make_root(tmp_path)
+
+
+@pytest.fixture
+def spawn(worker_root: Path) -> Iterator[Callable[..., WorkerChild]]:
+    """Start real worker children in `worker_root`; each is killed and reaped when the test ends."""
+    children: list[WorkerChild] = []
+
+    def start(**options: Any) -> WorkerChild:
+        child = WorkerChild(worker_root, **options)
+        children.append(child)
+        return child
+
+    yield start
+    for child in children:
+        child.kill()

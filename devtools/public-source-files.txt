@@ -21,6 +21,7 @@ devtools/sync_skill.py
 docs/audio-inference.md
 docs/jobs.md
 docs/performance-identity.md
+docs/spark-worker.md
 examples/prompts/basic.jsonl
 plugin.json
 pyproject.toml
@@ -112,6 +113,10 @@ src/voices/jobs/runner.py
 src/voices/jobs/stages.py
 src/voices/jobs/store.py
 src/voices/runtime_identity.py
+src/voices/spark_worker/__init__.py
+src/voices/spark_worker/engines.py
+src/voices/spark_worker/main.py
+src/voices/spark_worker/protocol.py
 src/voices/store/__init__.py
 src/voices/store/durable.py
 src/voices/store/library_store.py
@@ -137,6 +142,7 @@ tests/fakes/__init__.py
 tests/fakes/clock.py
 tests/fakes/crashing_disk.py
 tests/fakes/engine.py
+tests/fakes/fake_engines.py
 tests/fakes/lane.py
 tests/fixtures/LICENSE.Apache-2.0
 tests/fixtures/NOTICE.md
@@ -201,7 +207,11 @@ tests/test_spark_imports.py
 tests/test_studio_bundle.py
 tests/test_timestamps.py
 tests/test_transcription.py
+tests/test_worker_main.py
+tests/test_worker_paths.py
+tests/test_worker_protocol.py
 tests/ui_test_server.py
+tests/worker_child.py
 typings/mlx_audio/stt/models/base.pyi
 typings/mlx_audio/audio_io.pyi
 typings/mlx_audio/stt/models/qwen3_asr/qwen3_asr.pyi

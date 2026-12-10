@@ -324,3 +324,27 @@ def test_popen_not_returning_ends_the_service(launches: Callable[..., Launch], e
     assert "did not return within 0.05 s" in exits.reasons[0]
     assert exits.threads[0] is not threading.main_thread()
     exits.threads[0].join(5.0)
+
+
+def test_observe_after_concurrent_custodian_reap_does_not_kill_service(
+    launches: Callable[..., Launch], exits: Exits, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launch = launches()
+    start(launch, tmp_path, EXITS)
+    real_waitid = launch_module._waitid
+    raced = False
+
+    def racing_waitid(idtype: int, pid: int, options: int) -> Any:
+        nonlocal raced
+        if not raced:
+            raced = True
+            # While the first observer is past its state snapshot, another thread observes and reaps the leader.
+            monkeypatch.setattr(launch_module, "_waitid", real_waitid)
+            until(launch.observe)
+            launch.reap()
+            raise ChildProcessError()
+        return real_waitid(idtype, pid, options)
+
+    monkeypatch.setattr(launch_module, "_waitid", racing_waitid)
+    assert launch.observe() is True
+    assert raced and exits.reasons == []

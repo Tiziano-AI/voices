@@ -131,3 +131,26 @@ def test_pip_receives_private_copy_of_verified_lock_bytes_not_mutable_source_pat
     pip_call = next(call for call in installer.calls if call.step == "install")
     assert pip_call.argv[pip_call.argv.index("-r") + 1] == str(target / SCRATCH / LOCK_COPY)
     assert pip_call.env["PIP_CONFIG_FILE"] == os.devnull
+
+
+def test_concurrent_directory_appearing_at_target_before_staging_publish_is_never_marked_or_deleted(
+    tmp_path, monkeypatch
+):
+    from voices.spark import engine_install
+
+    target, wheels = where(tmp_path)
+    real_rename = engine_install._rename_noreplace
+
+    def plant_before_publish(parent: int, source: str, dest: str) -> None:
+        # Simulate an unmarked directory appearing at target between preflight and atomic staging publish.
+        target.mkdir()
+        (target / "planted.txt").write_text("must never be marked or deleted")
+        real_rename(parent, source, dest)
+
+    monkeypatch.setattr(engine_install, "_rename_noreplace", plant_before_publish)
+    with pytest.raises(EngineInstallError):
+        install(target, wheels, PYTHON, run=FakeInstaller(), sync=noop)
+
+    assert (target / "planted.txt").read_text() == "must never be marked or deleted"
+    assert not (target / INSTALLING).exists()
+    assert not list(target.parent.glob(f".{target.name}.staging-*"))

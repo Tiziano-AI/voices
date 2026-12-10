@@ -374,3 +374,52 @@ def test_the_host_is_asked_only_while_its_answer_can_arrive_within_the_budget(
     )
     assert answer == Kept(mine.grant, "too little of the settle's time was left to ask the DGX host")
     assert asked == [] and peek(state) == mine
+
+
+def test_the_next_start_runs_census_even_without_a_grant_record(
+    tree: Tree, state: SparkState, host: FakeSlotHost, started: dict[str, object]
+) -> None:
+    tree.cgroup(WORKER, 4200)  # Stray worker branch with no grant.json.
+    answer = at_start(tree, state, host, started)
+    assert isinstance(answer, Kept) and answer.grant is None and WORKER in answer.reason
+    assert kinds(tree, "host") == []
+
+
+def test_release_note_persists_before_removal_and_retry_skips_second_host_release(
+    tree: Tree, state: SparkState, host: FakeSlotHost, started: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mine = record(state)
+    host.claim("voices", mine.grant)
+    tree.cgroup("service")
+    tree.cgroup(WORKER)
+    who = control(tree)
+
+    # 1. If persisting settle.json fails after host ack, grant.json stays (release time is not lost).
+    real_note = GrantStore.note
+    monkeypatch.setattr(GrantStore, "note", lambda self, _s: (_ for _ in ()).throw(OSError(5, "Input/output error")))
+    first = after_stop(tree, state, host, **who)
+    assert isinstance(first, Settled) and first.cleanup is not None and peek(state) == mine
+
+    # 2. If settle.json succeeds and remove() fails, a second settle does ONLY remove() with no second host release.
+    monkeypatch.setattr(GrantStore, "note", real_note)
+    real_remove = GrantStore.remove
+    monkeypatch.setattr(GrantStore, "remove", lambda self, _r: (_ for _ in ()).throw(OSError(5, "Input/output error")))
+    second = after_stop(tree, state, host, **who)
+    assert isinstance(second, Settled) and second.cleanup is not None and peek(state) == mine
+    note = last_settle(state)
+    assert note is not None and note.released and note.grant == mine.grant
+    releases_before_retry = len(host.released)
+
+    # Next start refuses to serve while remove() still fails (after stop-time .control exited).
+    tree.cgroup(".control")
+    tree.cgroup("service", ME)
+    tree.process("self", "service")
+    blocked = at_start(tree, state, host, started)
+    assert isinstance(blocked, Kept) and len(host.released) == releases_before_retry
+
+    # Once remove() works again, startup finishes local cleanup with ZERO extra host release calls.
+    monkeypatch.setattr(GrantStore, "remove", real_remove)
+    done = at_start(tree, state, host, started)
+    assert isinstance(done, Started) and done.settled == Settled(mine.grant)
+    done.lock.close()
+    assert len(host.released) == releases_before_retry and peek(state) is None

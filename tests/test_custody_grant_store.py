@@ -164,3 +164,13 @@ def test_a_note_cannot_carry_an_infinite_time(store: GrantStore) -> None:
     with pytest.raises(ValueError):
         store.note(LastSettle(new_grant(), True, None, BOOT, float("inf")))
     assert grant_store.MAX_REASON < grant_store.MAX_NOTE_BYTES
+
+
+def test_a_note_with_heavy_json_escapes_stays_within_max_note_bytes_and_round_trips(
+    state: SparkState, store: GrantStore
+) -> None:
+    grant = new_grant()
+    store.note(LastSettle(grant, False, "\x00" * 2000, BOOT, 42.0))
+    assert (state.spark / SETTLE).stat().st_size <= grant_store.MAX_NOTE_BYTES
+    read_back = last_settle(state)
+    assert read_back is not None and read_back.grant == grant and read_back.reason is not None

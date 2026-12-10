@@ -86,8 +86,9 @@ def _branch(kernel: Kernel, name: str) -> list[tuple[str, tuple[int, ...]]] | Un
         return populated
     if isinstance(populated, Absent) or not populated:
         return []
-    found = _found(kernel, name)
-    return [found] if found is not None else []
+    # Never drop a positive population observation if a follow-up read races or fails.
+    members = kernel.members(name)
+    return [(name, members if isinstance(members, tuple) else ())]
 
 
 def _own(kernel: Kernel, name: str, pid: int) -> list[tuple[str, tuple[int, ...]]] | Unreadable:

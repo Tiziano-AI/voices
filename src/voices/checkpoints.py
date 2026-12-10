@@ -15,6 +15,7 @@ snapshot lacks, keeping every file already there; nothing else in the hub is tou
 that folder is DGX's, so it is never created there. ``docs/spark-engine.md`` owns this.
 """
 
+import errno
 import os
 import stat
 from collections.abc import Callable
@@ -111,7 +112,15 @@ def find_checkpoints(catalogue: Catalogue, hub: Path) -> tuple[Checkpoint, ...]:
 
 def find_checkpoint(role: Role, pin: ModelPin, hub: Path) -> Checkpoint:
     snapshot = snapshot_folder(hub, pin)
-    if not snapshot.is_dir():
+    try:
+        info = os.stat(snapshot)
+    except FileNotFoundError:
+        return Checkpoint(role, pin.model_id, pin.revision, snapshot, "missing")
+    except OSError as error:
+        if error.errno in (errno.ENOTDIR, errno.ELOOP):
+            return Checkpoint(role, pin.model_id, pin.revision, snapshot, "missing")
+        raise
+    if not stat.S_ISDIR(info.st_mode):
         return Checkpoint(role, pin.model_id, pin.revision, snapshot, "missing")
     recorded = _recorded(hub, pin)
     if recorded is None:
@@ -179,15 +188,17 @@ def _recorded(hub: Path, pin: ModelPin) -> dict[str, int] | None:
 
     try:
         files = get_cached_repo_tree(pin.model_id, revision=pin.revision, cache_dir=hub)
-    except CachedRepoTreeNotFoundError:
+        recorded: dict[str, int] = {}
+        for entry in files:
+            path, size = entry.path, entry.size
+            inside = (
+                isinstance(path, str) and "\0" not in path and all(p not in ("", ".", "..") for p in path.split("/"))
+            )
+            if not inside or type(size) is not int or size < 0:
+                return None
+            recorded[path] = size
+    except CachedRepoTreeNotFoundError, AttributeError, KeyError, TypeError, ValueError:
         return None
-    recorded: dict[str, int] = {}
-    for entry in files:
-        path, size = entry.path, entry.size
-        inside = isinstance(path, str) and "\0" not in path and all(p not in ("", ".", "..") for p in path.split("/"))
-        if not inside or type(size) is not int or size < 0:
-            return None
-        recorded[path] = size
     return recorded or None
 
 
@@ -195,8 +206,12 @@ def _whole(path: Path, size: int) -> bool:
     """Whether the snapshot's entry leads, through its link, to a regular file of the recorded size."""
     try:
         info = os.stat(path)
-    except OSError:
+    except FileNotFoundError:
         return False
+    except OSError as error:
+        if error.errno in (errno.ENOTDIR, errno.ELOOP):
+            return False
+        raise
     return stat.S_ISREG(info.st_mode) and info.st_size == size
 
 

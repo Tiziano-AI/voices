@@ -13,6 +13,7 @@ when the kernel says its name is missing from a parent that was opened on the mo
 import os
 import re
 import stat
+import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -103,24 +104,19 @@ class Kernel:
         return f"/{self.place}/{branch}" if branch else f"/{self.place}"
 
     def mounted(self) -> Unreadable | None:
-        """None when this process's mount table has the cgroup root as a cgroup2 mount of the whole hierarchy, on the
-        device the root opens on; otherwise why not. Another mount view, file system or device is never ``C``."""
-        try:
-            table = (self.proc / "self" / "mountinfo").read_text(encoding="utf-8")
-            device = os.stat(self.root, follow_symlinks=False).st_dev
-        except (OSError, UnicodeDecodeError) as error:
-            return Unreadable(f"the cgroup2 mount at {self.root} cannot be checked: {_said(error)}")
-        mount: tuple[list[str], list[str]] | None = None
-        for line in table.splitlines():
-            fields, _, kinds = line.partition(" - ")
-            parts = fields.split(" ")
-            if len(parts) >= 5 and parts[4] == str(self.root):
-                mount = (parts, kinds.split(" "))  # The last one listed is the one on top.
-        if mount is None:
-            return Unreadable(f"nothing is mounted at {self.root}")
-        parts, kinds = mount
-        if kinds[0] != "cgroup2" or parts[3] != "/" or parts[2] != f"{os.major(device)}:{os.minor(device)}":
-            return Unreadable(f"{self.root} is not the whole cgroup2 hierarchy ({kinds[0]} of {parts[3]})")
+        """None when this process's mount table has the cgroup root as a cgroup2 mount of the whole hierarchy, matching
+        the opened root descriptor's device and mount id; otherwise why not."""
+        opened = self._open_root()
+        if isinstance(opened, Unreadable):
+            return opened
+        root_fd, _, _ = opened
+        os.close(root_fd)
+        here = self.cgroup_of()
+        if isinstance(here, Unreadable):
+            if self.proc == PROC:
+                return here
+        elif here == "/":
+            return Unreadable(f"{self.root} is viewed from a rootless or containerized cgroup namespace")
         return None
 
     def members(self, branch: str = "") -> tuple[int, ...] | Absent | Unreadable:
@@ -172,7 +168,7 @@ class Kernel:
             try:
                 fd = os.open("cgroup.kill", _WRITE, dir_fd=directory)
                 try:
-                    if not _on_mount(fd, directory):
+                    if not _on_mount(fd, directory, self.proc):
                         return Unreadable(f"{where} is not a cgroup file")
                     os.write(fd, b"1")
                 finally:
@@ -195,7 +191,7 @@ class Kernel:
             if not isinstance(directory, int):
                 raise OSError(f"{self.path(branch)} cannot be opened: {_text(directory)}")
             fd = os.open("cgroup.procs", _WRITE, dir_fd=directory)
-            if not _on_mount(fd, directory):
+            if not _on_mount(fd, directory, self.proc):
                 os.close(fd)
                 raise OSError(f"{self.path(branch)}/cgroup.procs is not a cgroup file")
             return fd
@@ -250,14 +246,47 @@ class Kernel:
             if isinstance(opened, int):
                 os.close(opened)
 
-    def _open(self, branch: str) -> int | Absent | Unreadable:
-        """Open ``C/branch`` from the mount's root one directory at a time, never through a link or off the mount."""
-        names = self._names(branch)
-        where = str(self.root)
-        fd: int | None = None
+    def _open_root(self) -> tuple[int, int, str | None] | Unreadable:
+        """Open ``self.root`` without following symlinks and verify its device and mount id against ``mountinfo``."""
         try:
             fd = os.open(self.root, _DIRECTORY)
+        except OSError as error:
+            return Unreadable(f"the cgroup2 mount at {self.root} cannot be checked: {_said(error)}")
+        try:
+            table = (self.proc / "self" / "mountinfo").read_text(encoding="utf-8")
             device = os.fstat(fd).st_dev
+            mount: tuple[list[str], list[str]] | None = None
+            for line in table.splitlines():
+                fields, _, kinds = line.partition(" - ")
+                parts = fields.split(" ")
+                if len(parts) >= 5 and parts[4] == str(self.root):
+                    mount = (parts, kinds.split(" "))
+            if mount is None:
+                return Unreadable(f"nothing is mounted at {self.root}")
+            parts, kinds = mount
+            if kinds[0] != "cgroup2" or parts[3] != "/" or parts[2] != f"{os.major(device)}:{os.minor(device)}":
+                return Unreadable(f"{self.root} is not the whole cgroup2 hierarchy ({kinds[0]} of {parts[3]})")
+            mnt_id = _mnt_id(self.proc, fd)
+            if mnt_id is not None and mnt_id != parts[0]:
+                return Unreadable(f"{self.root} mount id {mnt_id} does not match mountinfo ({parts[0]})")
+            opened, fd = fd, -1
+            return opened, device, mnt_id
+        except (OSError, UnicodeDecodeError) as error:
+            return Unreadable(f"the cgroup2 mount at {self.root} cannot be checked: {_said(error)}")
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+    def _open(self, branch: str) -> int | Absent | Unreadable:
+        """Open ``C/branch`` from the verified root descriptor, never through a link or across any mount."""
+        names = self._names(branch)
+        root = self._open_root()
+        if isinstance(root, Unreadable):
+            return root
+        fd: int | None
+        fd, device, root_mnt = root
+        where = str(self.root)
+        try:
             for depth, name in enumerate(names, 1):
                 where = f"{where}/{name}"
                 try:
@@ -268,6 +297,8 @@ class Kernel:
                 os.close(parent)
                 if os.fstat(fd).st_dev != device:
                     return Unreadable(f"{where} is not on the cgroup2 mount")
+                if root_mnt is not None and _mnt_id(self.proc, fd) != root_mnt:
+                    return Unreadable(f"{where} crosses onto another mount")
             opened, fd = fd, None
             return opened
         except OSError as error:
@@ -286,7 +317,7 @@ class Kernel:
             except OSError as error:
                 return Unreadable(f"{where} cannot be opened: {_said(error)}")
             try:
-                if not _on_mount(fd, directory):
+                if not _on_mount(fd, directory, self.proc):
                     return Unreadable(f"{where} is not a cgroup file")
                 return _whole(fd, where)
             except OSError as error:
@@ -319,10 +350,29 @@ def _whole(fd: int, where: str) -> bytes | Unreadable:
     return b"".join(chunks)
 
 
-def _on_mount(fd: int, directory: int) -> bool:
-    """Whether ``fd`` is a regular file on the same file system as the directory it was opened in."""
+def _mnt_id(proc: Path, fd: int) -> str | None:
+    """Kernel mount id of open descriptor ``fd`` from ``proc/self/fdinfo/<fd>``, or None when absent off Linux."""
+    path = proc / "self" / "fdinfo" / str(fd)
+    try:
+        text = path.read_text(encoding="ascii")
+    except FileNotFoundError:
+        return "?" if sys.platform == "linux" and proc == PROC else None
+    except OSError, UnicodeDecodeError:
+        return "?"
+    for line in text.splitlines():
+        if line.startswith("mnt_id:"):
+            value = line.partition(":")[2].strip()
+            return value or "?"
+    return "?"
+
+
+def _on_mount(fd: int, directory: int, proc: Path) -> bool:
+    """Whether ``fd`` is a regular file on the exact same device and mount as ``directory``."""
     info = os.fstat(fd)
-    return stat.S_ISREG(info.st_mode) and info.st_dev == os.fstat(directory).st_dev
+    if not stat.S_ISREG(info.st_mode) or info.st_dev != os.fstat(directory).st_dev:
+        return False
+    dir_mnt = _mnt_id(proc, directory)
+    return dir_mnt is None or _mnt_id(proc, fd) == dir_mnt
 
 
 def _lines(data: bytes) -> list[bytes] | None:

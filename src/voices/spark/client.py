@@ -219,7 +219,9 @@ class ServiceClient:
         return self._view(self.request("GET", "/api/service"))
 
     def release(self) -> ServiceView:
-        """Ask the service to let the GPU go: an idle speech engine at once, a busy one once its queue is empty."""
+        """Identify the listener on one connection, then ask it to let the GPU go."""
+        if self._first is None:
+            self.connect()
         return self._view(self.request("POST", "/api/service/release"))
 
     def connect(self) -> ServiceView:
@@ -250,11 +252,14 @@ class ServiceClient:
         if self._pinned is None:
             return self._send(method, path, timeout=timeout, **sent)
         if self._first is None:
-            self._open_pinned(self._timeout if timeout is None else timeout)
-            try:
-                return self._send(method, path, timeout=timeout, **sent)
-            finally:
-                self._pinned.disconnect()
+            if method != "GET":
+                self.connect()
+            else:
+                self._open_pinned(self._timeout if timeout is None else timeout)
+                try:
+                    return self._send(method, path, timeout=timeout, **sent)
+                finally:
+                    self._pinned.disconnect()
         if not self._pinned.is_alive():
             self.connect()
             if not self._pinned.is_alive():

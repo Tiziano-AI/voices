@@ -28,10 +28,10 @@ from typing import Final
 
 from voices.domain.errors import VoicesError
 from voices.spark.custody.census import ProvedEmpty, census
-from voices.spark.custody.grant_store import GrantStore, LastSettle
+from voices.spark.custody.grant_store import GrantStore, LastSettle, last_settle
 from voices.spark.custody.seam import CONTROL, SERVICE, Kernel, Unreadable
 from voices.spark.custody.systemd import Facts, check_service_place, check_stop_post_place, unit_facts
-from voices.spark.grant import GrantRecord, ServiceLock, SparkState, peek
+from voices.spark.grant import GrantRecord, ServiceLock, SparkState, peek, spark_missing
 from voices.spark.slot_cli import Released, SlotCli, SlotUncertain, Wait
 
 SETTLE_EVERY: Final = 0.25
@@ -94,8 +94,8 @@ def settle_after_stop(
         refusal = check_stop_post_place(kernel, environ=environ, facts=facts)
         if refusal is not None:
             return Refused(refusal)
-        if not os.path.lexists(state.spark):
-            return Settled(None)  # No service kept state here, so none recorded a grant.
+        if spark_missing(state):
+            return Settled(None)  # Verified ENOENT: no service kept state here, so none recorded a grant.
         deadline = clock() + within
         lock = _kill_until_locked(kernel, state, deadline, clock, sleep)
         if lock is None:
@@ -134,15 +134,19 @@ def settle_at_start(
         return Kept(_recorded_grant(state), "a process of an earlier start of the service still holds its lock")
     try:
         store, own = GrantStore(state, lock), (SERVICE, os.getpid())
-        outcome = _settle(kernel, store, cli, clock() + within, own, kill=False, clock=clock, sleep=sleep)
+        outcome = _settle(
+            kernel, store, cli, clock() + within, own, kill=False, require_census=True, clock=clock, sleep=sleep
+        )
     except (VoicesError, OSError) as error:
         outcome = Kept(_recorded_grant(state), str(error))
     except BaseException:
         lock.close()
         raise
-    if isinstance(outcome, Settled):
+    if isinstance(outcome, Settled) and outcome.cleanup is None:
         return Started(lock, outcome)
     lock.close()
+    if isinstance(outcome, Settled):
+        return Kept(outcome.grant, outcome.cleanup or "local cleanup after release did not finish")
     return outcome
 
 
@@ -157,7 +161,7 @@ def settle_by_operator(
 ) -> Settled | Kept | Refused:
     """``voices service settle`` from outside the unit, within ``within`` seconds."""
     try:
-        if not os.path.lexists(state.spark):
+        if spark_missing(state):
             return Settled(None)
         lock = ServiceLock.try_take(state)
     except (VoicesError, OSError) as error:
@@ -209,13 +213,28 @@ def _settle(
     own: tuple[str, int] | None,
     *,
     kill: bool,
+    require_census: bool = False,
     clock: Clock,
     sleep: Sleep,
 ) -> Settled | Kept:
-    """Under the lock: prove the census unless the record is from an earlier boot, then release exactly its grant."""
+    """Under the lock: prove the census, then release any recorded grant (or finish local cleanup if already noted)."""
     record = store.recorded()
     if record is None:
+        if require_census:
+            answer = census(kernel, own)
+            if not isinstance(answer, ProvedEmpty):
+                return Kept(None, answer.reason)
         return Settled(None)
+    if _already_released(store, record):
+        if require_census:
+            answer = census(kernel, own)
+            if not isinstance(answer, ProvedEmpty):
+                return Kept(record.grant, answer.reason)
+        try:
+            store.remove(record)
+        except (VoicesError, OSError) as error:
+            return Settled(record.grant, f"its record could not be removed: {error}")
+        return Settled(record.grant)
     boot = kernel.boot_id()
     if isinstance(boot, Unreadable) or boot == record.boot_id:  # Only a boot proved earlier skips the census.
         answer = census(kernel, own)
@@ -226,6 +245,14 @@ def _settle(
         if not isinstance(answer, ProvedEmpty):
             return _kept(kernel, store, record, answer.reason)
     return _release(kernel, store, cli, record, deadline, clock, sleep)
+
+
+def _already_released(store: GrantStore, record: GrantRecord) -> bool:
+    try:
+        note = last_settle(store.state)
+    except VoicesError, OSError:
+        return False
+    return note is not None and note.released and note.grant == record.grant
 
 
 def _release(
@@ -241,11 +268,13 @@ def _release(
             sleep(pause)
         answer = cli.release(record.grant)
     noted = _note(kernel, store, record.grant, released=True)
+    if noted is not None:  # Keep the record until the release time is durably persisted.
+        return Settled(record.grant, noted)
     try:
         store.remove(record)
     except (VoicesError, OSError) as error:
         return Settled(record.grant, f"its record could not be removed: {error}")
-    return Settled(record.grant, noted)
+    return Settled(record.grant)
 
 
 def _kill_until_locked(

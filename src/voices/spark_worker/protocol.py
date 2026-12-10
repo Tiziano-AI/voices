@@ -1,17 +1,8 @@
-"""Worker protocol v1: the frames between the DGX Spark service and its one GPU worker, and the files they name.
+"""Worker protocol v1: JSON-line frames between the DGX Spark service and its GPU worker.
 
-The service imports this module as ``voices.spark_worker.protocol``; the worker, which runs on the engine
-environment's CPython 3.14 with ``-I -B -S`` and never imports Voices, loads it by path. So it imports only the
-standard library, stays valid Python 3.14, and both sides validate every frame with the same checks.
-
-A frame is one UTF-8 JSON object on one line of at most ``MAX_FRAME_BYTES`` with its newline: string keys, at most
-``MAX_DEPTH`` levels deep, finite numbers, integers of at most ``MAX_INTEGER_DIGITS`` digits, no duplicate key and no
-key its kind does not define. Anything else, in either direction, is a :class:`FrameError`. The worker says
-``hello`` and blocks; once the service has bound it to a GPU-slot grant it sends ``open``, and only then does the
-worker import its engine and answer ``ready`` (or ``fatal``). Each later request carries an ``id`` above the last and
-is answered before the next is read, with ``ok: true`` and the result or ``ok: false`` and a code. Audio travels as
-files under the worker's root, named by base name only: a call's input and its ``out.wav`` in ``calls/<call>/``,
-references as ``refs/ref-<sha256>.wav``.
+Stdlib-only and Python 3.14 compatible (loaded by path under ``-I -B -S``). Every frame is one UTF-8 JSON object line
+within ``MAX_FRAME_BYTES``, ``MAX_DEPTH``, and ``MAX_INTEGER_DIGITS``, with unique string keys and exact fields; any
+violation raises :class:`FrameError`.
 """
 
 import hashlib
@@ -114,26 +105,30 @@ def message(text: str) -> str:
 
 
 def _plain(value: object, depth: int = 0) -> None:
-    """Refuse containers nested past ``MAX_DEPTH`` and keys that are not strings, which JSON would rewrite."""
+    """Refuse nesting past ``MAX_DEPTH``, non-string keys, and integers past ``MAX_INTEGER_DIGITS``."""
     if depth > MAX_DEPTH:
         raise FrameError(f"frame nests deeper than {MAX_DEPTH} levels")
     if isinstance(value, dict):
         for key, item in cast(dict[object, object], value).items():
             if not isinstance(key, str):
-                raise FrameError(f"frame has a key that is not a string: {key!r}")
+                raise FrameError(f"frame has a key of type {type(key).__name__}, not str")
             _plain(item, depth + 1)
     elif isinstance(value, (list, tuple)):
         for item in cast(Sequence[object], value):
             _plain(item, depth + 1)
+    elif type(value) is int and abs(value) >= 10**MAX_INTEGER_DIGITS:
+        raise FrameError(f"frame carries an integer of more than {MAX_INTEGER_DIGITS} digits")
 
 
 def encode(frame: Mapping[str, object]) -> bytes:
-    """Return one frame as its line, refusing what JSON cannot carry exactly or a line over the bound."""
+    """Encode one frame line, refusing non-JSON values, deep nesting, oversized ints, or oversized lines."""
+    if not isinstance(frame, Mapping):
+        raise FrameError("frame must be a mapping")
     _plain(frame)
     try:
         line = json.dumps(frame, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8") + b"\n"
-    except (TypeError, ValueError, OverflowError, RecursionError) as error:  # UnicodeEncodeError is a ValueError.
-        raise FrameError(f"frame cannot be encoded: {error}") from error
+    except (TypeError, ValueError, OverflowError, RecursionError) as error:
+        raise FrameError(f"frame cannot be encoded: {type(error).__name__}") from error
     if len(line) > MAX_FRAME_BYTES:
         raise FrameTooLarge(f"frame of {len(line)} bytes exceeds {MAX_FRAME_BYTES}")
     return line
@@ -387,7 +382,8 @@ def check_request(frame: Frame) -> Frame:
     """Validate a request as the service sends it and as the worker receives it."""
     op = _object(frame, "request").get("op")
     if not isinstance(op, str) or op not in _REQUESTS:
-        raise FrameError(f"unknown request {op!r}")
+        shown = repr(op) if isinstance(op, str) and len(op) <= 64 else f"of type {type(op).__name__}"
+        raise FrameError(f"unknown request {shown}")
     _check(frame, {"op": _exactly(op), **_REQUESTS[op]}, f"{op} request")
     if op == "load":
         if os.path.basename(frame["snapshot"]) != frame["revision"]:
@@ -423,10 +419,13 @@ def check_reply(request: Frame, frame: Frame) -> Frame:
     """Validate the answer to one request: its result, a refusal, or a ``fatal`` event."""
     if _object(frame, "reply").get("event") == "fatal":
         return check_fatal(frame)
-    answer = _exactly(request["id"])
+    req = _object(request, "reply request")
+    req_id, op = req.get("id"), req.get("op")
+    if not _ID(req_id) or not isinstance(op, str) or op not in _RESULTS:
+        raise FrameError("reply request must name a valid op and id")
+    answer = _exactly(req_id)
     if frame.get("ok") is not True:
         return _check(frame, {"id": answer, **_REFUSAL}, "refusal")
-    op = request["op"]
     fields: dict[str, Check] = {
         "id": answer,
         "ok": _exactly(True),
@@ -435,7 +434,7 @@ def check_reply(request: Frame, frame: Frame) -> Frame:
         "facts": _facts,
     }
     _check(frame, fields, f"{op} result")
-    if any(frame[key] != request[key] for key in _ECHOES if key in fields):
+    if any(key not in req or frame[key] != req[key] for key in _ECHOES if key in fields):
         raise FrameError(f"{op} result does not echo the inputs it was sent")
     return frame
 

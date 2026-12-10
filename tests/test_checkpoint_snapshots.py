@@ -220,3 +220,10 @@ def test_reading_never_downloads_even_where_the_hub_could_be_reached(hub, monkey
     assert run("model", "fetch")[0] == 0
     check(replace(SparkPlaces.default(), hub=hub)).refusals()
     assert no_network == []
+
+
+def test_malformed_tree_json_list_is_reported_as_unrecorded_not_attribute_error(hub):
+    trees = hub / f"models--{DESIGN.model_id.replace('/', '--')}" / "trees"
+    (trees / f"{DESIGN.revision}.json").write_text("[]", encoding="utf-8")
+    (design,) = [pin for pin in find_checkpoints(SPARK, hub) if pin.role == "design"]
+    assert design.state == "unrecorded" and not design.present

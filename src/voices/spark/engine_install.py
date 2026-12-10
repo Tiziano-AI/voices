@@ -1,22 +1,19 @@
-"""``voices engine install``: build the DGX Spark's speech engine environment, offline, from a wheelhouse.
+"""``voices engine install``: offline build of the DGX Spark's locked CPython 3.14.9 speech engine.
 
-Runs argument vectors only (never a shell) with a clean environment whose ``HOME``, caches, ``TMPDIR`` and private
-lock copy stay inside ``target/.voices-install`` and ``PIP_CONFIG_FILE=/dev/null``:
-1. Probe ``<python> -I -S -c <probe>`` for regular CPython 3.14.9.
-2. Create ``venv`` with bundled pip.
-3. ``pip install --isolated --no-index --find-links <wheelhouse> --only-binary :all: --no-deps --require-hashes``
-   from the private copy of the verified lock bytes.
-4. Uninstall ``pip`` and verify the interpreter and installed distributions against the lock.
-
-Staging folders carry an inode-bound marker (``.voices-engine-installing.json``) until ``voices-engine.json`` is
-flushed last; unmarked existing folders are refused untouched. ``docs/spark-engine.md`` owns this.
+Runs argument vectors only with ``PIP_CONFIG_FILE=/dev/null`` and scratch/lock copy inside ``.voices-install``.
+Staging dirs are created private and random, marked with inode-bound ``.voices-engine-installing.json``, and
+published without replacement; unmarked folders are refused untouched. ``docs/spark-engine.md`` owns this.
 """
 
+import ctypes
 import fcntl
 import json
 import os
+import secrets
 import signal
+import stat
 import subprocess
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -42,38 +39,33 @@ from voices.spark.engine_env import (
 )
 from voices.store import durable
 
-SCRATCH: Final = ".voices-install"  # The installer's home, caches and temporary files, inside the engine's folder.
-LOCK_COPY: Final = "engine.lock.txt"  # Private 0600 copy of the verified lock bytes inside SCRATCH.
+SCRATCH: Final = ".voices-install"
+LOCK_COPY: Final = "engine.lock.txt"
 PROBE: Final = (
     "import json, sys; print(json.dumps({'implementation': sys.implementation.name, 'version': "
     "'.'.join(map(str, sys.version_info[:3])), 'abiflags': sys.abiflags, 'prefix': sys.prefix}))"
 )
-PROBE_ENVIRONMENT: Final = {"LC_ALL": "C.UTF-8", "PATH": "/usr/bin:/bin"}  # A probe writes nothing.
+PROBE_ENVIRONMENT: Final = {"LC_ALL": "C.UTF-8", "PATH": "/usr/bin:/bin"}
 PROBE_WITHIN: Final = 30.0
 VENV_WITHIN: Final = 300.0
-PIP_WITHIN: Final = 3600.0  # Unpacking several GB of CUDA wheels and compiling their bytecode.
-_TAIL: Final = 12  # Lines of a failed step's own output an error carries.
+PIP_WITHIN: Final = 3600.0
+_TAIL: Final = 12
 
 Outcome = Literal["installed", "already_installed"]
 
 
 @dataclass(frozen=True, slots=True)
 class Ran:
-    """How one installer process ended: its exit status and its two outputs."""
-
     status: int
     stdout: str
     stderr: str
 
 
-# Run one argument vector with exactly this environment, in this folder, within this many seconds.
 Runner = Callable[[Sequence[str], Mapping[str, str], Path, float], Ran]
 
 
 @dataclass(frozen=True, slots=True)
 class Installed:
-    """What ``install`` did: built the engine, or found it installed; whether it first removed an unfinished one."""
-
     outcome: Outcome
     replaced_unfinished: bool
     report: EngineReport
@@ -255,8 +247,6 @@ def _probe_facts(ran: Ran) -> dict[str, str] | None:
 
 
 def _check_wheelhouse(wheelhouse: Path, lock: Lock) -> None:
-    """Every pin needs a wheel of its name and version in the folder (pip then checks its hash); say all that lack
-    one at once, before anything is created."""
     try:
         names = os.listdir(wheelhouse)
     except OSError as error:
@@ -276,7 +266,6 @@ def _check_wheelhouse(wheelhouse: Path, lock: Lock) -> None:
 
 
 def _lock_parent(folder: Path) -> int:
-    """Create the engines' folder where missing and take its install lock, without waiting; return it open."""
     try:
         durable.make_directories(folder)
         parent = durable.open_directory(folder)
@@ -292,30 +281,54 @@ def _lock_parent(folder: Path) -> int:
     return parent
 
 
+def _rename_noreplace(parent: int, source: str, target: str) -> None:
+    """Atomically rename ``source`` to ``target`` under ``parent``, refusing to replace any existing entry."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin":
+        fn = libc.renameatx_np
+        flags = 4  # RENAME_EXCL
+    else:
+        fn = libc.renameat2
+        flags = 1  # RENAME_NOREPLACE
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    if fn(parent, os.fsencode(source), parent, os.fsencode(target), flags) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), target)
+
+
 def _create_staging(parent: int, name: str, lock: Lock) -> tuple[int, int]:
-    """Create ``name`` under ``parent`` and record its device/inode marker before anything else enters it."""
-    durable.make_directory(parent, name, 0o755)
+    """Create and mark private random staging first, then publish to ``name`` without replacing anything."""
+    staging = f".{name}.staging-{secrets.token_hex(8)}"
+    durable.make_directory(parent, staging, 0o700)
     wrote_marker = False
+    published = False
     try:
-        folder = durable.open_directory(name, dir_fd=parent)
+        folder = durable.open_directory(staging, dir_fd=parent)
         try:
             info = os.fstat(folder)
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700 or os.listdir(folder):
+                raise EngineInstallError(f"Staging folder {staging} could not be verified as newly created.")
             marker = InstallingMarker(lock.sha256, info.st_dev, info.st_ino)
             durable.write_file(folder, INSTALLING, marker.data(), 0o600)
             wrote_marker = True
             durable.sync_file(folder, INSTALLING)
             durable.sync_directory(folder)
+            os.fchmod(folder, 0o755)
+            _rename_noreplace(parent, staging, name)
+            published = True
+            durable.sync_directory(parent)
         except BaseException:
-            if wrote_marker:
+            if wrote_marker and not published:
                 with suppress(OSError):
                     durable.unlink(folder, INSTALLING)
             raise
         finally:
             os.close(folder)
-        durable.sync_directory(parent)
     except BaseException:
-        with suppress(OSError):
-            durable.remove_directory(parent, name)
+        if not published:
+            with suppress(OSError):
+                durable.remove_directory(parent, staging)
         raise
     return info.st_dev, info.st_ino
 

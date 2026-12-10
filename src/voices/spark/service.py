@@ -144,7 +144,16 @@ def _settle_then_serve(
         except _CANNOT_START as error:
             raise _cannot_start(parts, error) from error
     parts.say("starting", STARTING)
-    missing = check(places, parts.which).refusals()
+    try:
+        missing = check(places, parts.which).refusals()
+    except OSError as error:
+        why = f"Cannot inspect the service's checkpoints or files: {error.strerror or error}."
+        if not lasting(error):
+            parts.say("stopping", f"{why} {AGAIN}")
+            raise SparkStateUnavailableError(
+                f"The Voices service cannot start for now, and a restart may help: {why}"
+            ) from error
+        raise _refused(parts, why) from error
     if missing:
         raise _refused(parts, " ".join(missing))
     app = create_edge_app(

@@ -12,8 +12,10 @@ import pytest
 from fakes.slot_host import FakeSlotHost
 from spark_cli_rig import SERVING_WORDS, FakeSystemd, Shown, run, runner
 
+import voices
 from voices import cli_service
 from voices.cli import app
+from voices.runtime_identity import source_sha256
 from voices.spark.client import ServiceClient
 from voices.spark.grant import Grants, ServiceLock, SparkState
 
@@ -164,8 +166,10 @@ def test_uninstall_refuses_while_a_grant_stays_recorded_then_removes_the_unit(sp
 
 def view() -> dict[str, object]:
     queue = {"waiting": 0, "running": 0, "ended": 1, "stalled": None, "cancels_held": 0, "problems": []}
-    return {"home": "spark", "version": "0.5.0", "source_sha256": "0" * 64, "library": "/home/v/.voices",
-            "outputs": "/home/v/.local/share/voices/outputs", "queue": queue}  # fmt: skip
+    return {
+        "home": "spark", "version": voices.__version__, "source_sha256": source_sha256(Path(voices.__file__).parent),
+        "library": "/home/v/.voices", "outputs": "/home/v/.local/share/voices/outputs", "queue": queue,
+    }  # fmt: skip
 
 
 def test_release_asks_the_running_service_to_let_the_gpu_go(spark: FakeSystemd, monkeypatch):
@@ -181,7 +185,10 @@ def test_release_asks_the_running_service_to_let_the_gpu_go(spark: FakeSystemd, 
     human = runner.invoke(app, ["release"])
 
     assert status == 0 and doc["asked"] is True and doc["service"]["home"] == "spark"
-    assert asked[0] == "POST http://127.0.0.1:8765/api/service/release"
+    assert asked[:2] == [
+        "GET http://127.0.0.1:8765/api/service",
+        "POST http://127.0.0.1:8765/api/service/release",
+    ]
     assert "let the GPU go" in human.stdout
 
 
@@ -199,12 +206,18 @@ def test_release_with_no_service_running_names_the_command_that_starts_it(spark:
 
 def test_a_mac_studio_answering_there_is_not_taken_for_the_service(spark: FakeSystemd, monkeypatch):
     mac = {**view(), "home": "mac"}
-    transport = httpx.MockTransport(lambda _request: httpx.Response(200, json=mac))
-    monkeypatch.setattr(cli_service, "ServiceClient", lambda: ServiceClient(transport=transport))
+    asked: list[str] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        asked.append(f"{request.method} {request.url}")
+        return httpx.Response(200, json=mac)
+
+    monkeypatch.setattr(cli_service, "ServiceClient", lambda: ServiceClient(transport=httpx.MockTransport(answer)))
 
     status, doc = run("release")
 
     assert status == 5 and "not this home" in doc["error"]["message"]
+    assert asked == ["GET http://127.0.0.1:8765/api/service"]
 
 
 @pytest.mark.parametrize(

@@ -79,7 +79,8 @@ def register_service_commands(root: typer.Typer) -> None:
 
         def run() -> None:
             _on_spark("release")
-            view = ServiceClient().release()
+            with ServiceClient() as client:
+                view = client.release()
             if context.json_output:
                 emit_json({"asked": True, "service": view.model_dump(mode="json")})
                 return

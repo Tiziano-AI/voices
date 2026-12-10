@@ -135,9 +135,15 @@ class ServiceLock:
         a link, not a regular file or not this user's is refused (:class:`SparkStateError`)."""
         path = state.spark / LOCK
         with state.directory() as spark_fd:
+            existing = durable.entry(spark_fd, LOCK)
+            if existing is not None and (not stat.S_ISREG(existing.st_mode) or existing.st_uid != os.getuid()):
+                raise SparkStateError(f"The service lock {path} must be a regular file of this user's.")
             try:
                 fd = durable.open_lock(spark_fd, LOCK)
             except OSError as exc:
+                after = durable.entry(spark_fd, LOCK)
+                if after is not None and (not stat.S_ISREG(after.st_mode) or after.st_uid != os.getuid()):
+                    raise SparkStateError(f"The service lock {path} must be a regular file of this user's.") from exc
                 raise _state_error(f"Cannot open the service lock {path}", exc) from exc
         try:
             info = os.fstat(fd)
@@ -272,11 +278,23 @@ class Grants:
             raise RuntimeError("The grant record is used and settled only while the service lock is held.")
 
 
+def spark_missing(state: SparkState) -> bool:
+    """True only when ``state.root`` or ``state.spark`` is verified absent by ENOENT; other errors raise."""
+    for path in (state.root, state.spark):
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            return True
+        except OSError as exc:
+            raise _state_error(f"Cannot inspect {path}", exc) from exc
+    return False
+
+
 def peek(state: SparkState) -> GrantRecord | None:
     """The recorded grant as it stands, read without the lock and without creating anything: what a status shows.
     None when nothing is recorded, or ``spark/`` does not exist; :class:`SparkStateError` or
     :class:`GrantRecordError` when it cannot be read safely."""
-    if not os.path.lexists(state.spark):
+    if spark_missing(state):
         return None
     with state.directory() as spark_fd:
         return _read(spark_fd, state.spark / RECORD)
@@ -296,8 +314,8 @@ def settle_after_stop(
     """Settle what a stopped service left: nothing while its lock is taken (the service, or a worker it left, still
     runs); otherwise release the recorded grant every ``SETTLE_INTERVAL`` seconds until the host confirms, within
     ``within`` seconds, and keep the record unless it does. Returns what happened and the host's last answer."""
-    if not os.path.lexists(state.spark):
-        return "nothing_recorded", None  # No service ever ran here; nothing is created.
+    if spark_missing(state):
+        return "nothing_recorded", None  # Verified ENOENT: no service ever ran here; nothing is created.
     lock = ServiceLock.try_take(state)
     if lock is None:
         return "lock_held", None
@@ -369,6 +387,8 @@ def _read(spark_fd: int, path: Path) -> GrantRecord | None:
         if stat.S_ISREG(os.fstat(fd).st_mode):
             while len(data) <= MAX_RECORD_BYTES and (chunk := os.read(fd, MAX_RECORD_BYTES + 1 - len(data))):
                 data += chunk
+    except OSError as exc:
+        raise GrantRecordError(f"The grant record {path} cannot be read: {exc.strerror or exc}.") from exc
     finally:
         os.close(fd)
     record = _decode(data)

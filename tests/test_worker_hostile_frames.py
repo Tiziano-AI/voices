@@ -163,3 +163,19 @@ def test_a_hostile_hello_ends_the_worker_before_spawn_returns(rogue):
     with pytest.raises(WorkerGoneError) as gone:
         rogue({"hello": {"raw": DEEP_LIST.hex()}})
     assert gone.value.ending == "broke_protocol" and gone.value.status is not None
+
+
+def test_malformed_reply_request_and_oversized_int_encode_raise_frame_error():
+    with pytest.raises(protocol.FrameError):
+        protocol.check_reply({}, {})
+    clone_reply = {
+        "id": 1, "ok": True, "audio": "out.wav", "sha256": "a" * 64, "sample_rate": 24000,
+        "samples": 1, "ref_sha256": "a" * 64, "ref_text_sha256": "b" * 64, "seconds": 0.1, "facts": {},
+    }  # fmt: skip
+    with pytest.raises(protocol.FrameError):
+        protocol.check_reply({"op": "clone", "id": 1}, clone_reply)
+    with pytest.raises(protocol.FrameError):
+        protocol.encode({"id": 10**20})
+    with pytest.raises(protocol.FrameError) as err:
+        protocol.check_request({"op": {"secret": "x" * 100}})
+    assert "secret" not in str(err.value)

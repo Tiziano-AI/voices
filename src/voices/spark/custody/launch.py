@@ -211,6 +211,9 @@ class Launch:
         try:
             seen = _waitid(os.P_PID, state.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
         except ChildProcessError:
+            with self._lock:
+                if isinstance(self._state, Exited):
+                    return True
             self._exit(f"the speech engine (process {state.pid}) was collected by something other than its custodian")
         if seen is None:
             return False

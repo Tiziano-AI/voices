@@ -24,7 +24,7 @@ from typing import Final
 
 from voices.domain.errors import GrantRecordError, GrantUnsettledError
 from voices.spark.custody.seam import BOOT_ID
-from voices.spark.grant import RECORD, RECORD_NEW, SCHEMA, GrantRecord, ServiceLock, SparkState, peek
+from voices.spark.grant import RECORD, RECORD_NEW, SCHEMA, GrantRecord, ServiceLock, SparkState, peek, spark_missing
 from voices.spark.slot_cli import GRANT, MAX_PID, json_line
 from voices.store import durable
 
@@ -70,6 +70,10 @@ class GrantStore:
     def __init__(self, state: SparkState, lock: ServiceLock) -> None:
         self._state = state
         self._lock = lock
+
+    @property
+    def state(self) -> SparkState:
+        return self._state
 
     def recorded(self) -> GrantRecord | None:
         """The recorded grant, or None; :class:`GrantRecordError` for a record that does not read whole."""
@@ -130,7 +134,7 @@ class GrantStore:
 def last_settle(state: SparkState) -> LastSettle | None:
     """The settle note as it stands, read without the lock (what a status and the hold-off read): None when there is
     none; :class:`GrantRecordError` when it does not read whole."""
-    if not os.path.lexists(state.spark):
+    if spark_missing(state):
         return None
     path = state.spark / SETTLE
     with state.directory() as spark_fd:
@@ -145,6 +149,8 @@ def last_settle(state: SparkState) -> LastSettle | None:
             if stat.S_ISREG(os.fstat(fd).st_mode):
                 while len(data) <= MAX_NOTE_BYTES and (chunk := os.read(fd, MAX_NOTE_BYTES + 1 - len(data))):
                     data += chunk
+        except OSError as exc:
+            raise GrantRecordError(f"The settle note {path} cannot be read: {exc.strerror or exc}.") from exc
         finally:
             os.close(fd)
     note = _decode_note(data)
@@ -173,20 +179,34 @@ def _encode_note(note: LastSettle) -> bytes:
     if not GRANT.fullmatch(note.grant) or not BOOT_ID.fullmatch(note.boot_id) or not math.isfinite(note.at):
         raise ValueError(f"not a notable settle: {note}")
     reason = None if note.reason is None else note.reason[:MAX_REASON]
-    doc: dict[str, object] = {
-        "schema": SCHEMA,
-        "grant": note.grant,
-        "released": note.released,
-        "reason": reason,
-        "boot_id": note.boot_id,
-        "at": note.at,
-    }
-    return (json.dumps(doc) + "\n").encode()
+
+    def _dump(text: str | None) -> bytes:
+        doc: dict[str, object] = {
+            "schema": SCHEMA,
+            "grant": note.grant,
+            "released": note.released,
+            "reason": text,
+            "boot_id": note.boot_id,
+            "at": note.at,
+        }
+        return (json.dumps(doc) + "\n").encode()
+
+    encoded = _dump(reason)
+    if reason is not None and len(encoded) > MAX_NOTE_BYTES:
+        low, high = 0, len(reason)
+        while low < high:
+            mid = (low + high + 1) // 2
+            if len(_dump(reason[:mid] + "...")) <= MAX_NOTE_BYTES:
+                low = mid
+            else:
+                high = mid - 1
+        encoded = _dump(reason[:low] + ("..." if low < len(reason) else ""))
+    return encoded
 
 
 def _decode_note(data: bytes) -> LastSettle | None:
     doc = json_line(data) if 0 < len(data) <= MAX_NOTE_BYTES else None
-    if not isinstance(doc, dict) or set(doc) != _NOTE_KEYS or doc["schema"] != SCHEMA:
+    if not isinstance(doc, dict) or set(doc) != _NOTE_KEYS or type(doc["schema"]) is not int or doc["schema"] != SCHEMA:
         return None
     grant, released, reason, boot, at = (doc[key] for key in ("grant", "released", "reason", "boot_id", "at"))
     if not isinstance(grant, str) or not GRANT.fullmatch(grant) or not isinstance(released, bool):

@@ -172,3 +172,44 @@ def test_serve_on_a_machine_that_is_no_spark_is_refused_with_78(monkeypatch, hom
     monkeypatch.setattr(cli_service, "current_home", (lambda: "mac") if home == "mac" else unsupported)
     status, lines = said("serve")
     assert status == EXIT_REFUSED, lines
+
+
+def test_unix_socket_at_service_lock_is_refused_with_78(rig: Rig, monkeypatch):
+    import socket
+
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        with monkeypatch.context() as mp:
+            mp.chdir(rig.state.spark)
+            sock.bind(grant.LOCK)
+        assert "regular file" in refused(Service(rig, studio(lambda _client: None)))
+    finally:
+        sock.close()
+
+
+def test_grant_record_read_io_error_exits_75(rig: Rig, monkeypatch):
+    record_grant(rig)
+    record_ino = (rig.state.spark / grant.RECORD).stat().st_ino
+    real_read = os.read
+
+    def failing_read(fd: int, n: int) -> bytes:
+        if os.fstat(fd).st_ino == record_ino:
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_read(fd, n)
+
+    monkeypatch.setattr(grant.os, "read", failing_read)
+    assert "cannot be read: Input/output error" in again(Service(rig, studio(lambda _client: None)))
+
+
+def test_checkpoint_stat_io_error_exits_75(rig: Rig, monkeypatch):
+    from voices import checkpoints
+
+    real_stat = os.stat
+
+    def failing_stat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+        if str(path).endswith("config.json"):
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_stat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(checkpoints.os, "stat", failing_stat)
+    assert "Input/output error" in again(Service(rig, studio(lambda _client: None)))

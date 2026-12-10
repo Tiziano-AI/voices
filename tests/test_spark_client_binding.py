@@ -221,3 +221,21 @@ def test_listener_closing_connection_after_identify_is_refused_with_no_mutation_
         assert all(route == "GET /api/service" for route, _ in server.received)
     finally:
         server.close()
+
+
+def test_first_mutation_via_release_identifies_on_the_same_connection_and_refuses_wrong_source():
+    good = _LoopbackServer()
+    bad = _LoopbackServer(source="f" * 64)
+    try:
+        with ServiceClient(bad.port) as client:
+            with pytest.raises(ServiceVersionMismatchError):
+                client.release()
+        assert [route for route, _ in bad.received] == ["GET /api/service"]
+        # A matching listener answers GET /api/service then POST /api/service/release on one TCP connection.
+        with ServiceClient(good.port) as client:
+            client.connect()
+            client.request("POST", "/api/jobs/render", json={"client_key": "k1", "request": {}})
+        assert len({addr for _, addr in good.received}) == 1
+    finally:
+        good.close()
+        bad.close()

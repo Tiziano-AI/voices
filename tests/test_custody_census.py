@@ -1,6 +1,7 @@
 """The census proves a dead instance gone from `C`, reading the old launcher's branch before any worker branch, and
 proves nothing from a record it cannot read whole (`voices.spark.custody.census`)."""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -139,3 +140,51 @@ def test_from_outside_a_permission_error_or_a_missing_parent_is_not_absence(tmp_
         parent.chmod(0o755)
     parent.rmdir()
     assert isinstance(census(tree.kernel), Unreadable)
+
+
+def test_a_populated_worker_cannot_turn_into_proved_empty_if_follow_up_read_fails(tmp_path: Path) -> None:
+    tree = Tree(tmp_path)
+    tree.cgroup("service", 4000)
+    tree.cgroup(WORKER, 4200)
+    real_populated = tree.kernel.populated
+    calls = 0
+
+    def flaky_populated(branch: str = "") -> bool | Unreadable:
+        nonlocal calls
+        if branch == WORKER:
+            calls += 1
+            return True if calls == 1 else Unreadable("transient read failure")
+        answer = real_populated(branch)
+        assert not isinstance(answer, type(None))
+        return answer if isinstance(answer, (bool, Unreadable)) else Unreadable("absent")
+
+    tree.kernel.populated = flaky_populated  # type: ignore[method-assign]
+    result = census(tree.kernel, ("service", 4000))
+    assert isinstance(result, Survivors) and result.found == ((WORKER, (4200,)),)
+    assert calls == 1  # Never re-polled population after seeing True.
+
+
+def test_a_same_device_mount_crossing_is_refused_for_directories_and_interface_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from voices.spark.custody import seam as seam_mod
+
+    tree = Tree(tmp_path)
+    tree.cgroup("service", 4000)
+    tree.cgroup(WORKER)
+    root_real = os.path.realpath(tree.root)
+    worker_real = os.path.realpath(tree.path(WORKER))
+    events_real = os.path.realpath(tree.path(WORKER) / "cgroup.events")
+
+    def fake_mnt_id(_proc: Path, fd: int) -> str:
+        # Simulate Linux fdinfo mnt_id: root mount is "31", bind-mounted WORKER is "99".
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) == (os.stat(worker_real).st_dev, os.stat(worker_real).st_ino):
+            return "99"
+        if (info.st_dev, info.st_ino) == (os.stat(events_real).st_dev, os.stat(events_real).st_ino):
+            return "99"
+        assert os.stat(root_real).st_dev == info.st_dev
+        return "31"
+
+    monkeypatch.setattr(seam_mod, "_mnt_id", fake_mnt_id)
+    assert isinstance(census(tree.kernel, ("service", 4000)), Unreadable)

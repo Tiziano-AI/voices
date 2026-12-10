@@ -188,3 +188,23 @@ def test_a_same_device_mount_crossing_is_refused_for_directories_and_interface_f
 
     monkeypatch.setattr(seam_mod, "_mnt_id", fake_mnt_id)
     assert isinstance(census(tree.kernel, ("service", 4000)), Unreadable)
+
+
+def test_unknown_interface_mnt_id_is_refused_never_matched_to_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from voices.spark.custody import seam as seam_mod
+
+    tree = Tree(tmp_path)
+    tree.cgroup("service", 4000)
+    tree.cgroup(WORKER)
+    events_real = os.path.realpath(tree.path(WORKER) / "cgroup.events")
+
+    def flaky_mnt_id(_proc: Path, fd: int) -> str:
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) == (os.stat(events_real).st_dev, os.stat(events_real).st_ino):
+            return "?"
+        return "31"
+
+    monkeypatch.setattr(seam_mod, "_mnt_id", flaky_mnt_id)
+    assert isinstance(census(tree.kernel, ("service", 4000)), Unreadable)

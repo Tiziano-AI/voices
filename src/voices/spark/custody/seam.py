@@ -143,9 +143,10 @@ class Kernel:
 
     def branches(self, branch: str = "") -> tuple[str, ...] | Absent | Unreadable:
         """The names of the cgroups directly under ``C/branch``, expected or not, sorted."""
-        with self._directory(branch) as directory:
-            if not isinstance(directory, int):
-                return directory
+        with self._directory(branch) as opened:
+            if not isinstance(opened, tuple):
+                return opened
+            directory, _ = opened
             found: list[str] = []
             try:
                 with os.scandir(directory) as entries:
@@ -161,14 +162,15 @@ class Kernel:
     def kill(self, branch: str) -> Absent | Unreadable | None:
         """Write ``1`` into ``C/branch/cgroup.kill``: the kernel kills every process in it and below. None once
         written, which is no evidence that anything has exited; only reading the branch empty is."""
-        with self._directory(branch) as directory:
-            if not isinstance(directory, int):
-                return directory
+        with self._directory(branch) as opened:
+            if not isinstance(opened, tuple):
+                return opened
+            directory, root_mnt = opened
             where = f"{self.path(branch)}/cgroup.kill"
             try:
                 fd = os.open("cgroup.kill", _WRITE, dir_fd=directory)
                 try:
-                    if not _on_mount(fd, directory, self.proc):
+                    if not _on_mount(fd, directory, self.proc, root_mnt):
                         return Unreadable(f"{where} is not a cgroup file")
                     os.write(fd, b"1")
                 finally:
@@ -180,18 +182,19 @@ class Kernel:
     def make(self, branch: str) -> None:
         """Create the cgroup ``C/branch``, private to this user; raise OSError when it cannot be made or exists."""
         parent, _, name = branch.rpartition("/")
-        with self._directory(parent) as directory:
-            if not isinstance(directory, int):
-                raise OSError(f"{self.path(parent)} cannot be opened: {_text(directory)}")
-            os.mkdir(name, 0o700, dir_fd=directory)
+        with self._directory(parent) as opened:
+            if not isinstance(opened, tuple):
+                raise OSError(f"{self.path(parent)} cannot be opened: {_text(opened)}")
+            os.mkdir(name, 0o700, dir_fd=opened[0])
 
     def open_procs(self, branch: str) -> int:
         """A close-on-exec descriptor for writing ``C/branch/cgroup.procs``: what a worker places itself through."""
-        with self._directory(branch) as directory:
-            if not isinstance(directory, int):
-                raise OSError(f"{self.path(branch)} cannot be opened: {_text(directory)}")
+        with self._directory(branch) as opened:
+            if not isinstance(opened, tuple):
+                raise OSError(f"{self.path(branch)} cannot be opened: {_text(opened)}")
+            directory, root_mnt = opened
             fd = os.open("cgroup.procs", _WRITE, dir_fd=directory)
-            if not _on_mount(fd, directory, self.proc):
+            if not _on_mount(fd, directory, self.proc, root_mnt):
                 os.close(fd)
                 raise OSError(f"{self.path(branch)}/cgroup.procs is not a cgroup file")
             return fd
@@ -199,10 +202,10 @@ class Kernel:
     def remove(self, branch: str) -> None:
         """Remove the cgroup ``C/branch``; the kernel refuses one that still holds a process (OSError)."""
         parent, _, name = branch.rpartition("/")
-        with self._directory(parent) as directory:
-            if not isinstance(directory, int):
-                raise OSError(f"{self.path(parent)} cannot be opened: {_text(directory)}")
-            os.rmdir(name, dir_fd=directory)
+        with self._directory(parent) as opened:
+            if not isinstance(opened, tuple):
+                raise OSError(f"{self.path(parent)} cannot be opened: {_text(opened)}")
+            os.rmdir(name, dir_fd=opened[0])
 
     def cgroup_of(self, pid: int | None = None) -> str | Unreadable:
         """The cgroup the kernel has process ``pid`` (this process when None) in, from ``/proc/<pid>/cgroup``, which on
@@ -238,13 +241,13 @@ class Kernel:
         return names
 
     @contextmanager
-    def _directory(self, branch: str) -> Iterator[int | Absent | Unreadable]:
+    def _directory(self, branch: str) -> Iterator[tuple[int, str | None] | Absent | Unreadable]:
         opened = self._open(branch)
         try:
             yield opened
         finally:
-            if isinstance(opened, int):
-                os.close(opened)
+            if isinstance(opened, tuple):
+                os.close(opened[0])
 
     def _open_root(self) -> tuple[int, int, str | None] | Unreadable:
         """Open ``self.root`` without following symlinks and verify its device and mount id against ``mountinfo``."""
@@ -264,7 +267,12 @@ class Kernel:
             if mount is None:
                 return Unreadable(f"nothing is mounted at {self.root}")
             parts, kinds = mount
-            if kinds[0] != "cgroup2" or parts[3] != "/" or parts[2] != f"{os.major(device)}:{os.minor(device)}":
+            if (
+                not parts[0].isdigit()
+                or kinds[0] != "cgroup2"
+                or parts[3] != "/"
+                or parts[2] != f"{os.major(device)}:{os.minor(device)}"
+            ):
                 return Unreadable(f"{self.root} is not the whole cgroup2 hierarchy ({kinds[0]} of {parts[3]})")
             mnt_id = _mnt_id(self.proc, fd)
             if mnt_id is not None and mnt_id != parts[0]:
@@ -277,7 +285,7 @@ class Kernel:
             if fd >= 0:
                 os.close(fd)
 
-    def _open(self, branch: str) -> int | Absent | Unreadable:
+    def _open(self, branch: str) -> tuple[int, str | None] | Absent | Unreadable:
         """Open ``C/branch`` from the verified root descriptor, never through a link or across any mount."""
         names = self._names(branch)
         root = self._open_root()
@@ -300,7 +308,7 @@ class Kernel:
                 if root_mnt is not None and _mnt_id(self.proc, fd) != root_mnt:
                     return Unreadable(f"{where} crosses onto another mount")
             opened, fd = fd, None
-            return opened
+            return opened, root_mnt
         except OSError as error:
             return Unreadable(f"{where} cannot be opened as a directory: {_said(error)}")
         finally:
@@ -308,16 +316,17 @@ class Kernel:
                 os.close(fd)
 
     def _read(self, branch: str, name: str) -> bytes | Absent | Unreadable:
-        with self._directory(branch) as directory:
-            if not isinstance(directory, int):
-                return directory
+        with self._directory(branch) as opened:
+            if not isinstance(opened, tuple):
+                return opened
+            directory, root_mnt = opened
             where = f"{self.path(branch)}/{name}"
             try:
                 fd = os.open(name, _READ, dir_fd=directory)
             except OSError as error:
                 return Unreadable(f"{where} cannot be opened: {_said(error)}")
             try:
-                if not _on_mount(fd, directory, self.proc):
+                if not _on_mount(fd, directory, self.proc, root_mnt):
                     return Unreadable(f"{where} is not a cgroup file")
                 return _whole(fd, where)
             except OSError as error:
@@ -366,13 +375,15 @@ def _mnt_id(proc: Path, fd: int) -> str | None:
     return "?"
 
 
-def _on_mount(fd: int, directory: int, proc: Path) -> bool:
-    """Whether ``fd`` is a regular file on the exact same device and mount as ``directory``."""
+def _on_mount(fd: int, directory: int, proc: Path, root_mnt: str | None) -> bool:
+    """Whether ``fd`` is a regular file on the exact same device and verified mount as ``directory``."""
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_dev != os.fstat(directory).st_dev:
         return False
-    dir_mnt = _mnt_id(proc, directory)
-    return dir_mnt is None or _mnt_id(proc, fd) == dir_mnt
+    if root_mnt is None:
+        return True
+    fd_mnt = _mnt_id(proc, fd)
+    return fd_mnt is not None and fd_mnt != "?" and fd_mnt == root_mnt
 
 
 def _lines(data: bytes) -> list[bytes] | None:

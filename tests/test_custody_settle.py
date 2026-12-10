@@ -379,10 +379,9 @@ def test_the_host_is_asked_only_while_its_answer_can_arrive_within_the_budget(
 def test_the_next_start_runs_census_even_without_a_grant_record(
     tree: Tree, state: SparkState, host: FakeSlotHost, started: dict[str, object]
 ) -> None:
-    tree.cgroup(WORKER, 4200)  # Stray worker branch with no grant.json.
+    tree.cgroup(WORKER, 4200)
     answer = at_start(tree, state, host, started)
-    assert isinstance(answer, Kept) and answer.grant is None and WORKER in answer.reason
-    assert kinds(tree, "host") == []
+    assert isinstance(answer, Kept) and answer.grant is None and WORKER in answer.reason and kinds(tree, "host") == []
 
 
 def test_release_note_persists_before_removal_and_retry_skips_second_host_release(
@@ -393,33 +392,56 @@ def test_release_note_persists_before_removal_and_retry_skips_second_host_releas
     tree.cgroup("service")
     tree.cgroup(WORKER)
     who = control(tree)
+    eio = lambda *_a, **_k: (_ for _ in ()).throw(OSError(5, "Input/output error"))  # noqa: E731
 
-    # 1. If persisting settle.json fails after host ack, grant.json stays (release time is not lost).
-    real_note = GrantStore.note
-    monkeypatch.setattr(GrantStore, "note", lambda self, _s: (_ for _ in ()).throw(OSError(5, "Input/output error")))
+    real_note, real_remove = GrantStore.note, GrantStore.remove
+    monkeypatch.setattr(GrantStore, "note", eio)
     first = after_stop(tree, state, host, **who)
     assert isinstance(first, Settled) and first.cleanup is not None and peek(state) == mine
 
-    # 2. If settle.json succeeds and remove() fails, a second settle does ONLY remove() with no second host release.
     monkeypatch.setattr(GrantStore, "note", real_note)
-    real_remove = GrantStore.remove
-    monkeypatch.setattr(GrantStore, "remove", lambda self, _r: (_ for _ in ()).throw(OSError(5, "Input/output error")))
+    monkeypatch.setattr(GrantStore, "remove", eio)
     second = after_stop(tree, state, host, **who)
     assert isinstance(second, Settled) and second.cleanup is not None and peek(state) == mine
     note = last_settle(state)
     assert note is not None and note.released and note.grant == mine.grant
-    releases_before_retry = len(host.released)
+    releases = len(host.released)
 
-    # Next start refuses to serve while remove() still fails (after stop-time .control exited).
     tree.cgroup(".control")
     tree.cgroup("service", ME)
     tree.process("self", "service")
-    blocked = at_start(tree, state, host, started)
-    assert isinstance(blocked, Kept) and len(host.released) == releases_before_retry
+    assert isinstance(at_start(tree, state, host, started), Kept) and len(host.released) == releases
 
-    # Once remove() works again, startup finishes local cleanup with ZERO extra host release calls.
     monkeypatch.setattr(GrantStore, "remove", real_remove)
     done = at_start(tree, state, host, started)
     assert isinstance(done, Started) and done.settled == Settled(mine.grant)
     done.lock.close()
-    assert len(host.released) == releases_before_retry and peek(state) is None
+    assert len(host.released) == releases and peek(state) is None
+
+
+def test_unreadable_settle_note_does_not_replay_host_release(
+    tree: Tree, state: SparkState, host: FakeSlotHost, started: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mine = record(state)
+    host.claim("voices", mine.grant)
+    tree.cgroup("service")
+    tree.cgroup(WORKER)
+    eio = lambda *_a, **_k: (_ for _ in ()).throw(OSError(5, "Input/output error"))  # noqa: E731
+
+    monkeypatch.setattr(GrantStore, "remove", eio)
+    assert isinstance(after_stop(tree, state, host, **control(tree)), Settled)
+    releases = len(host.released)
+
+    tree.cgroup(".control")
+    tree.cgroup("service", ME)
+    tree.process("self", "service")
+    monkeypatch.setattr(settle_module, "last_settle", eio)
+    retry = at_start(tree, state, host, started)
+    assert isinstance(retry, Kept) and retry.grant == mine.grant and len(host.released) == releases
+
+
+def test_operator_settle_refuses_dangling_state_root_symlink(tree: Tree, tmp_path: Path, host: FakeSlotHost) -> None:
+    dangling = tmp_path / "dangling-state"
+    dangling.symlink_to(tmp_path / "missing-target")
+    answer = by_operator(tree, SparkState(dangling), host)
+    assert isinstance(answer, Kept) and answer.grant is None and "Cannot inspect" in answer.reason

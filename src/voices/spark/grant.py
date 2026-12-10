@@ -1,14 +1,8 @@
-"""The DGX Spark service's GPU-slot grant: recorded before the host is asked, kept until the host confirms it back.
+"""The DGX Spark service's GPU-slot grant: recorded before the host is asked, kept until confirmed released.
 
-One grant is one worker's whole life; ids are ``voices-<uuid4>`` and never reused. Holding the service lock, the
-service records a new grant in ``spark/grant.json`` under ``~/.local/state/voices`` (the file, then its folder,
-flushed) before its first ``reserve``, and removes it only when ``release`` answers ``released`` for that grant. A
-record found at start belongs to an earlier service: it is settled, never adopted, and no worker starts while it
-stays. A record that cannot be read is refused and left for an operator, never overwritten.
-
-Everything stays outside ``~/.local/state/voices/compute``: until DGX retires its legacy check, anything there but
-``admission.lock`` makes every reserve, of both studios, answer ``dgx_custody_unresolved``. The host also needs
-``~/.local/state/voices`` to be this user's with mode exactly 0700, so a folder that is not is refused, not repaired.
+One grant is one worker's whole life (``voices-<uuid4>``). Holding the service lock, the service writes
+``spark/grant.json`` under ``~/.local/state/voices`` (0700, outside ``compute/``) before its first ``reserve`` and
+removes it only after ``released`` for that grant. Unreadable records are refused and left untouched.
 """
 
 import errno
@@ -135,13 +129,19 @@ class ServiceLock:
         a link, not a regular file or not this user's is refused (:class:`SparkStateError`)."""
         path = state.spark / LOCK
         with state.directory() as spark_fd:
-            existing = durable.entry(spark_fd, LOCK)
+            try:
+                existing = durable.entry(spark_fd, LOCK)
+            except OSError as exc:
+                raise _state_error(f"Cannot inspect the service lock {path}", exc) from exc
             if existing is not None and (not stat.S_ISREG(existing.st_mode) or existing.st_uid != os.getuid()):
                 raise SparkStateError(f"The service lock {path} must be a regular file of this user's.")
             try:
                 fd = durable.open_lock(spark_fd, LOCK)
             except OSError as exc:
-                after = durable.entry(spark_fd, LOCK)
+                try:
+                    after = durable.entry(spark_fd, LOCK)
+                except OSError:
+                    after = None
                 if after is not None and (not stat.S_ISREG(after.st_mode) or after.st_uid != os.getuid()):
                     raise SparkStateError(f"The service lock {path} must be a regular file of this user's.") from exc
                 raise _state_error(f"Cannot open the service lock {path}", exc) from exc
@@ -279,15 +279,26 @@ class Grants:
 
 
 def spark_missing(state: SparkState) -> bool:
-    """True only when ``state.root`` or ``state.spark`` is verified absent by ENOENT; other errors raise."""
-    for path in (state.root, state.spark):
+    """True only when ``state.root`` or ``state.spark`` inside a verified private root is absent by ENOENT."""
+    try:
+        root_fd = durable.open_directory(state.root)
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        raise _state_error(f"Cannot inspect {state.root}", exc) from exc
+    try:
+        info = os.fstat(root_fd)
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            mode = stat.S_IMODE(info.st_mode)
+            raise SparkStateError(
+                f"{state.root} must be this user's private directory (mode 0700), not mode {mode:04o}."
+            )
         try:
-            os.lstat(path)
-        except FileNotFoundError:
-            return True
+            return durable.entry(root_fd, SPARK) is None
         except OSError as exc:
-            raise _state_error(f"Cannot inspect {path}", exc) from exc
-    return False
+            raise _state_error(f"Cannot inspect {state.spark}", exc) from exc
+    finally:
+        os.close(root_fd)
 
 
 def peek(state: SparkState) -> GrantRecord | None:

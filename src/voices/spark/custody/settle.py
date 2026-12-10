@@ -248,10 +248,7 @@ def _settle(
 
 
 def _already_released(store: GrantStore, record: GrantRecord) -> bool:
-    try:
-        note = last_settle(store.state)
-    except VoicesError, OSError:
-        return False
+    note = last_settle(store.state)
     return note is not None and note.released and note.grant == record.grant
 
 

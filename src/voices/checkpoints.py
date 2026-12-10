@@ -186,6 +186,15 @@ def _recorded(hub: Path, pin: ModelPin) -> dict[str, int] | None:
     from huggingface_hub import get_cached_repo_tree  # The client's file layer, imported only when reading.
     from huggingface_hub.errors import CachedRepoTreeNotFoundError
 
+    tree_path = snapshot_folder(hub, pin).parents[1] / "trees" / f"{pin.revision}.json"
+    try:
+        tree_path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        if error.errno in (errno.ENOTDIR, errno.ELOOP):
+            return None
+        raise
     try:
         files = get_cached_repo_tree(pin.model_id, revision=pin.revision, cache_dir=hub)
         recorded: dict[str, int] = {}

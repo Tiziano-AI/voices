@@ -213,3 +213,29 @@ def test_checkpoint_stat_io_error_exits_75(rig: Rig, monkeypatch):
 
     monkeypatch.setattr(checkpoints.os, "stat", failing_stat)
     assert "Input/output error" in again(Service(rig, studio(lambda _client: None)))
+
+
+def test_tree_cache_read_io_error_exits_75(rig: Rig, monkeypatch):
+    from pathlib import Path
+
+    real_read_bytes = Path.read_bytes
+
+    def failing_read_bytes(self: Path) -> bytes:
+        if self.parent.name == "trees" and self.suffix == ".json":
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", failing_read_bytes)
+    assert "Input/output error" in again(Service(rig, studio(lambda _client: None)))
+
+
+def test_lock_entry_inspection_io_error_exits_75(rig: Rig, monkeypatch):
+    real_entry = grant.durable.entry
+
+    def failing_entry(folder: int, name: str):
+        if name == grant.LOCK:
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_entry(folder, name)
+
+    monkeypatch.setattr(grant.durable, "entry", failing_entry)
+    assert "Input/output error" in again(Service(rig, studio(lambda _client: None)))

@@ -46,7 +46,6 @@ def register_speech_commands(root: typer.Typer) -> None:
                     language=language,
                     library=lib,
                     engine=context.engine(),
-                    compute=context.compute,
                 )
                 wav_path = Path(temp_dir_name) / "say.wav"
                 write_wav(wav_path, audio_data, sample_rate)
@@ -99,7 +98,6 @@ def register_speech_commands(root: typer.Typer) -> None:
                 out_dir=out_dir,
                 model_revision=model_revision,
                 engine=context.engine(),
-                compute=context.compute,
             )
             if context.json_output:
                 artifact = output_artifact_for_name(out_dir, voice_id, wav_path.name)

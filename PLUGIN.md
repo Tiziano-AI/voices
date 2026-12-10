@@ -24,12 +24,12 @@ Mac or DGX Spark.
 
 Install the CLI independently using its source/build instructions, then resolve
 `command -v voices` and run `voices --json doctor`. Doctor inspects setup without
-loading a model; it does not prove inference or audible quality.
-
-The CLI also supports explicitly selected internal DGX compute over existing
-SSH; Mac MLX remains default. This plugin does not provision its cached CUDA
-foundation, admit a DGX lane or change access/defaults. Capture, review, library,
-playback and saving stay on Mac; see the CLI's optional-compute contract.
+loading a model; it does not prove inference or audible quality. On Apple Silicon
+Mac, `voices ui` serves the loopback Studio; on DGX Spark, `voices.service`
+(`voices service install` and `voices service start`) serves both the Studio and
+CLI jobs over loopback using the locked CUDA engine and cooperative `gpu-slot`
+custody. Capture, review, library, playback and saving stay local to the chosen
+home.
 
 ## Try it
 

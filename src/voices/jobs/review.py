@@ -103,7 +103,6 @@ def _run_review(stage_input: JsonObject, read: BlobReader, context: StageContext
             library=context.library,
             request=review.request,
             engine=context.engine,
-            compute=context.compute,
         )
     output = ReviewStageOutput(draft=draft, suggested_voice_id=suggested_voice_id)
     return StageOutput(output.model_dump(mode="json"), take)

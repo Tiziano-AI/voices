@@ -5,7 +5,7 @@ Current operating authority:
 - installed CLI: resolve `command -v voices`; do not assume an installation directory
 - runtime evidence: `voices --json doctor`, including executable, source identity, selected dependency versions, cache and default model revisions
 - explanatory source contracts: `README.md` and `ARCH.md` in the [Voices repository](https://github.com/Tiziano-AI/voices); the bundled references cover operating the installed product without a checkout
-- external consumers use this one installed CLI and, for MLX, the standard shared Hugging Face cache, never their own Voices source/Python/venv, duplicate cache or provisioner; explicit DGX uses its retained offline foundation
+- external consumers use this one installed CLI and, on Mac, the standard shared Hugging Face cache (on DGX Spark, DGX's offline hub and locked Spark engine), never their own Voices source/Python/venv, duplicate cache or provisioner
 
 Repository development commands are not an operating fallback. Report missing or mismatched installation; do not create a private replacement.
 
@@ -13,8 +13,7 @@ Repository development commands are not an operating fallback. Report missing or
 
 `voices` is a local-first voice studio with two native homes: Apple Silicon Mac
 (Qwen3-TTS through MLX, loopback `voices ui`) and DGX Spark (loopback
-`voices.service` with an isolated CUDA worker over `gpu-slot`). On Mac,
-explicitly selected optional DGX compute remains available until Spark replaces it.
+`voices.service` with an isolated CUDA worker over `gpu-slot`).
 
 - Canonical public surface: CLI
 - Supporting edge: bundled FastAPI browser UI (`voices ui` on Mac; `voices.service` on DGX Spark)
@@ -46,24 +45,12 @@ Saved voices are reference assets, not trained models.
 - `service install|start|stop|status|settle|uninstall`, `release`: manage `voices.service` and release an idle GPU on DGX Spark (refuse on Mac)
 - `jobs show|wait|cancel <job_id>`: inspect, follow, or cancel a job on the Spark service or Mac Studio (`--port`)
 - `model fetch [--download]`, `engine install`: inspect/complete pinned checkpoints on either home; build the locked Spark speech engine offline
-- `compute inspect`, `compute collect`: inspect or collect one retained legacy remote DGX invocation without resubmitting, saving a voice or publishing output
 - `delete`: remove a saved voice; use `--dry-run` before destructive deletion
 
-Global `--compute dgx --dgx-host <existing-alias>` and optional
-`--dgx-ssh-config <existing-config>` precede the subcommand and select one CLI
-invocation or studio session. VoiceDesign, Base TTS, audio-only ASR and alignment
-share that selection, with no automatic fallback. Reference review, library,
-capture, normalization, playback and exact-preview export stay on Mac. Existing
-SSH authorization/strict known hosts, retained offline CUDA image, two audio
-overlays, pinned checkpoints and an operator-admitted vacant lane are required;
-Voices provisions none of them or stops other workloads. Never install the Mac
-MLX wheel on DGX. See [Operator Recipes](operator-recipes.md#optional-dgx-compute)
-and [State and recovery](state-and-recovery.md#interrupted-dgx-work).
-
-Doctor's `compute.models` identifies the selected backend's model/revision
-catalogue. Its local `runtime` is not remote readiness or CUDA identity. Remote
-results carry actual checkpoint, worker-source, controls and CUDA/image
-provenance; a completed result does not establish audible quality.
+`doctor` identifies the active home (`mac` or `spark`) and its pinned model
+revisions (`model_revisions` on Mac; `models.checkpoints` on DGX Spark). Spark
+results carry actual worker-source and CUDA provenance; a completed result does
+not establish audible quality.
 
 ## Direct delivery contract
 
@@ -108,9 +95,9 @@ The local adapter currently exposes two relevant generation paths:
 
 The local product does not expose the full upstream `qwen_tts` helper surface directly.
 
-The selected backend's ASR assists record/clone review and public audio-only
-`transcribe`; no private runtime is needed. MLX uses its shared serialized
-runtime; explicit DGX uses its retained audio overlay.
+This home's ASR assists record/clone review and public audio-only `transcribe`;
+no private runtime is needed. Mac uses its serialized MLX runtime; DGX Spark
+uses its isolated CUDA worker inside `voices.service`.
 
 ## Persisted voice layout
 
@@ -163,9 +150,6 @@ The UI is a supporting local edge. The CLI remains canonical.
 
 The UI lifecycle contract is:
 
-- `voices ui` launches one local FastAPI/browser process for the selected library and port
-- the studio displays its effective compute backend; selecting DGX does not expose a remote speech listener
-- it listens only on `127.0.0.1` (also addressed as `localhost`, not `[::1]`); there is no `--host`
-- `--port` selects the listening port for that process
-- `--public-origin https://<host>` admits one HTTPS hostname whose proxy forwards to that listener; use it only when the operator names that hostname
-- cleanup uses the terminal process that launched `voices ui`; there are no `voices ui status` or `voices ui stop` subcommands
+- on Mac, `voices ui` launches one local FastAPI/browser process for the selected library and port (`--port`, `--public-origin https://<host>`); cleanup uses its owning terminal (there is no `voices ui status` or `voices ui stop`)
+- on DGX Spark, `voices.service` (`voices service install|start|stop|status|settle|uninstall`) serves the Studio on `127.0.0.1:8765`, admitting one optional `--public-origin https://<host>` configured at `service install`
+- both homes listen only on `127.0.0.1` (also addressed as `localhost`, not `[::1]`); there is no `--host`

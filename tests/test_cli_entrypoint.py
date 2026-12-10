@@ -25,7 +25,7 @@ def _run(*arguments: str) -> subprocess.CompletedProcess[str]:
         (["--not-an-option"], "No such option"),
         (["ui", "--port", "not-a-number"], "valid integer"),
         (["show", "--not-an-option"], "No such option"),
-        (["--compute", "dgx", "languages"], "explicit SSH host alias"),
+        (["--compute", "dgx", "languages"], "No such option"),
     ],
 )
 def test_json_usage_failures_have_one_envelope_and_no_traceback(arguments: list[str], message: str):

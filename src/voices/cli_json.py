@@ -8,7 +8,6 @@ import typer
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from voices.cli_support import cli_error_message, exit_for_error
-from voices.compute import LOCAL_COMPUTE, ComputeSelection
 from voices.domain.engine_contracts import Engine
 from voices.domain.errors import InvalidInputError, VoicesError
 from voices.engines import home_engine
@@ -22,7 +21,6 @@ class CliContext:
     """Global CLI execution context derived from Typer callback options."""
 
     json_output: bool
-    compute: ComputeSelection = LOCAL_COMPUTE
 
     def engine(self) -> Engine:
         """Return this home's engine, made only when a command needs a model."""

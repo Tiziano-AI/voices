@@ -5,8 +5,6 @@ from pathlib import Path
 
 import numpy as np
 
-from voices.adapter.dgx_compute import execute
-from voices.compute import LOCAL_COMPUTE, ComputeSelection
 from voices.domain.contracts import (
     OutputDraft,
     VoiceRecord,
@@ -55,7 +53,7 @@ def capture_speech(
     expected_reference: SpeechReferenceIdentity | None = None,
     expected_model: SpeechModelIdentity | None = None,
     expected_language: str | None = None,
-    checkpoints: Engine | ComputeSelection,
+    checkpoints: Engine,
 ) -> SpeechCapture:
     """Validate a speech request, take one coherent reference snapshot and check the caller's preconditions."""
     voice_id = require_voice_id(voice_id)
@@ -79,27 +77,8 @@ def capture_speech(
     return SpeechCapture(assets, text, resolved_language, model_id, revision)
 
 
-def speech_checkpoints(engine: Engine, compute: ComputeSelection) -> Engine | ComputeSelection:
-    """Where speech takes its Base pins: the legacy SSH lane keeps its own; everything else is this home's engine."""
-    return compute if compute.backend == "dgx" else engine
-
-
-def speak_captured(capture: SpeechCapture, engine: Engine, compute: ComputeSelection = LOCAL_COMPUTE) -> PreparedSpeech:
+def speak_captured(capture: SpeechCapture, engine: Engine) -> PreparedSpeech:
     """Generate one performance from captured inputs; the library is not read again."""
-    if compute.backend == "dgx":
-        result = execute(
-            compute,
-            "base",
-            text=capture.text,
-            language=capture.language,
-            audio=capture.snapshot.reference_audio,
-            audio_format="wav",
-            reference_text=capture.snapshot.reference_text,
-            revision=capture.revision,
-        )
-        if result.audio is None or result.sample_rate is None:
-            raise InputConflictError("DGX synthesis did not return complete audio.")
-        return _prepared(capture, result.audio, result.sample_rate, result.runtime)
     generated = engine.speak(
         text=capture.text,
         language=capture.language,
@@ -139,7 +118,6 @@ def prepare_speech(
     expected_model: SpeechModelIdentity | None = None,
     expected_language: str | None = None,
     engine: Engine,
-    compute: ComputeSelection = LOCAL_COMPUTE,
 ) -> PreparedSpeech:
     """Capture the immutable generation inputs before calling the runtime."""
     capture = capture_speech(
@@ -151,9 +129,9 @@ def prepare_speech(
         expected_reference=expected_reference,
         expected_model=expected_model,
         expected_language=expected_language,
-        checkpoints=speech_checkpoints(engine, compute),
+        checkpoints=engine,
     )
-    return speak_captured(capture, engine, compute)
+    return speak_captured(capture, engine)
 
 
 def synthesize_to_memory(
@@ -163,12 +141,9 @@ def synthesize_to_memory(
     language: str | None,
     library: Path,
     engine: Engine,
-    compute: ComputeSelection = LOCAL_COMPUTE,
 ) -> tuple[np.ndarray, int, VoiceRecord]:
     """Return the immediate-playback projection over the same generation owner."""
-    generated = prepare_speech(
-        voice_id=voice_id, text=text, language=language, library=library, engine=engine, compute=compute
-    )
+    generated = prepare_speech(voice_id=voice_id, text=text, language=language, library=library, engine=engine)
     return generated.audio, generated.sample_rate, generated.voice
 
 
@@ -183,7 +158,6 @@ def render_speech(
     expected_reference: SpeechReferenceIdentity | None = None,
     expected_model: SpeechModelIdentity | None = None,
     engine: Engine,
-    compute: ComputeSelection = LOCAL_COMPUTE,
 ) -> Path:
     """Generate speech and persist the WAV plus schema v2 sidecar."""
     voice_id = require_voice_id(voice_id)
@@ -197,7 +171,6 @@ def render_speech(
         expected_reference=expected_reference,
         expected_model=expected_model,
         engine=engine,
-        compute=compute,
     )
     return publication.publish_render(
         out_dir,

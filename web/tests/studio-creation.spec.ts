@@ -126,7 +126,7 @@ for (const [width, height] of [
     const overflow = await rail.evaluate((element) => element.scrollHeight - element.clientHeight);
     expect(overflow, 'the tabs are taller than the rail, so the rail must scroll').toBeGreaterThan(0);
     for (const [tab, heading] of [
-      ['Record live', 'Record a voice live on this Mac'],
+      ['Record live', 'Record a voice live'],
       ['Clone file', 'Clone from an existing recording'],
       ['Design', 'Design a fresh reference voice'],
     ] as const) {
@@ -158,7 +158,7 @@ test('stacked on a short screen, the rail leaves most of the height to the form'
   const record = dialog.getByRole('button', { name: 'Record live', exact: true });
   await record.scrollIntoViewIfNeeded();
   await record.click();
-  await expect(dialog.getByRole('heading', { name: 'Record a voice live on this Mac' })).toBeAttached();
+  await expect(dialog.getByRole('heading', { name: 'Record a voice live' })).toBeAttached();
 });
 
 test('closing design flow abandons a late create response', async ({ page }) => {

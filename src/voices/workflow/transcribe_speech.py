@@ -7,13 +7,11 @@ import numpy as np
 from pydantic import ValidationError
 
 from voices import config
-from voices.adapter.dgx_compute import execute
 from voices.adapter.ffmpeg_audio import (
     convert_to_reference_audio,
     normalize_upload_audio,
     normalized_upload_max_bytes,
 )
-from voices.compute import LOCAL_COMPUTE, ComputeSelection
 from voices.domain.audio_contracts import AudioIdentity, normalized_audio_identity
 from voices.domain.contracts import require_supported_language
 from voices.domain.engine_contracts import Engine
@@ -44,13 +42,9 @@ def resolve_audio_source(audio: Path) -> Path:
         raise InvalidInputError(f"Cannot resolve audio '{audio}': {exc}") from exc
 
 
-def transcribe_speech(
-    *, audio: Path, language: str, model_revision: str, engine: Engine, compute: ComputeSelection = LOCAL_COMPUTE
-) -> TranscriptionResult:
+def transcribe_speech(*, audio: Path, language: str, model_revision: str, engine: Engine) -> TranscriptionResult:
     """Recognize audio only; return provenance and leave source files untouched."""
-    # The legacy SSH lane keeps its own pins; everything else is this home's engine.
-    checkpoints = compute if compute.backend == "dgx" else engine
-    model_id, selected_revision = checkpoints.model("asr", model_revision)
+    model_id, selected_revision = engine.model("asr", model_revision)
     revision = require_model_revision(selected_revision)
     language = require_supported_language(language)
     source = resolve_audio_source(audio)
@@ -63,15 +57,10 @@ def transcribe_speech(
     if hashlib.sha256(read_wav_source(source)).hexdigest() != source_hash:
         raise InvalidInputError("Audio source changed during normalization; retry with a stable file.")
     audio_identity = normalized_audio_identity(str(source), source_hash, normalized, config.STT_SAMPLE_RATE)
-    if compute.backend == "dgx":
-        result = execute(
-            compute, "asr", language=language, audio=normalized.tobytes(), audio_format="f32le-16000", revision=revision
-        )
-        runtime, transcript = result.runtime, result.payload["transcript"]
-    else:
-        recognized = engine.recognize(audio16k=normalized, language=language, revision=revision)
-        runtime, transcript = recognized.runtime, recognized.draft.transcript
-    return transcription_result(transcript, language, model_id, revision, runtime, audio_identity)
+    recognized = engine.recognize(audio16k=normalized, language=language, revision=revision)
+    return transcription_result(
+        recognized.draft.transcript, language, model_id, revision, recognized.runtime, audio_identity
+    )
 
 
 def transcription_result(

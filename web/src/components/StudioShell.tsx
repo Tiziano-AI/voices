@@ -61,9 +61,6 @@ export function StudioShell({ controller }: StudioShellProps) {
           </ul>
         </div>
       ) : null}
-      {state.uiConfig.compute_backend === 'dgx' ? (
-        <div role="status">DGX compute · reference library, review and exports stay on this Mac</div>
-      ) : null}
       <CreationStudio
         open={state.creationOpen}
         mode={state.creationMode}

@@ -204,7 +204,6 @@ def test_another_library_or_outputs_folder_is_refused_and_the_services_own_is_ac
 
     library = invoke("list", "--library", other)
     outputs = invoke("outputs", "list", "--voice", "test_voice", "--out-dir", other)
-    compute = invoke("--compute", "dgx", "--dgx-host", "spark", "list")
     named = invoke(
         "render", "test_voice", "Hello.", "--out-dir", str(service.outputs), "--library", str(service.library)
     )
@@ -213,7 +212,6 @@ def test_another_library_or_outputs_folder_is_refused_and_the_services_own_is_ac
     assert str(service.library) in library[1]["error"]["message"] and "--library" in library[1]["error"]["message"]
     assert (outputs[0], outputs[1]["error"]["code"]) == (2, "invalid_input")
     assert str(service.outputs) in outputs[1]["error"]["message"]
-    assert compute[0] == 2 and "--compute dgx" in compute[1]["error"]["message"]
     assert named[0] == 0 and named[1]["paths"]["wav"].startswith(str(service.outputs))
 
 

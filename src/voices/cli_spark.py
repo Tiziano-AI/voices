@@ -12,7 +12,7 @@ import typer
 
 from voices.cli_json import CliContext
 from voices.cli_support import err_console
-from voices.domain.errors import DeviceUnavailableError, InvalidInputError, UnsupportedHomeError
+from voices.domain.errors import DeviceUnavailableError, UnsupportedHomeError
 from voices.home import current_home
 from voices.spark.remote import Remote, connect
 
@@ -46,11 +46,6 @@ def spark_service(
 ) -> Remote:
     """Reach this DGX Spark's service for one command: ``uses_library`` when it reads or changes voices, and
     ``out_dir`` only when the person gave ``--out-dir``."""
-    if context.compute.backend == "dgx":
-        raise InvalidInputError(
-            "--compute dgx reaches a DGX from a Mac. On this DGX Spark every command already runs on its GPU "
-            "through the Voices service: leave it out."
-        )
     say = None if context.json_output else progress
     return connect(say=say, library=library, uses_library=uses_library, out_dir=out_dir)
 

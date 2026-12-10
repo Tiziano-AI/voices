@@ -2,80 +2,10 @@
 
 Audio-only transcription and supplied-text alignment leave source files untouched
 and start neither capture nor playback. They save no voice, clone candidate,
-review handoff, audio output or transcript file. The default MLX path uses the
-standard shared Hugging Face cache and serialized MLX runtime; a missing pinned
-snapshot needs download authority. Explicit DGX uses retained checkpoints with
-no download or fallback, as described below.
-
-## Optional DGX compute
-
-Select it explicitly for one CLI invocation or studio session; omission stays
-MLX. The DGX needs the retained cached CUDA image, two audio overlays and pinned
-checkpoints, plus a vacant lane admitted by its operator. Voices neither
-downloads/provisions that foundation nor stops an existing workload. Existing
-SSH authorization and strict known-host verification are required; no speech
-listener, pairing or new credentials are created.
-
-```bash
-voices --compute dgx --dgx-host <existing-alias> --dgx-ssh-config <existing-config> \
-  --json doctor --library <local-library>
-voices --compute dgx --dgx-host <existing-alias> --dgx-ssh-config <existing-config> \
-  ui --library <local-library> --no-open
-```
-
-The studio displays its effective backend. VoiceDesign, Base, audio-only STT
-and supplied-text alignment share this selection; reference review, library,
-capture, normalization, playback and exact-preview export stay on Mac. Doctor's
-`compute.models` owns the selected DGX model/revision catalogue; its local
-`runtime` is not remote readiness or CUDA provenance. Generated sidecars carry
-the actual remote checkpoint, worker source, controls and CUDA identity.
-
-An interrupted SSH call names its retained invocation and private custody root
-(`--compute-state` can select an isolated root). Use the same SSH selection with
-`--json compute inspect <invocation>` or `--json compute collect <invocation>`.
-Collection can naturally settle the exact invocation-owned child after a dead
-owner's cleanup failure and finish a lost terminal-pointer publication, including
-failed jobs. It uses the installed recovery helper without rewriting the original
-staged worker or generation provenance. Collecting an older terminal result never
-replaces a later invocation's custody. It refuses live or ambiguous ownership; existing local
-collection bytes must match the fetched receipt. These commands never resubmit,
-fall back to MLX, save a voice or publish an
-output. Cancellation can suppress publication without interrupting accepted
-GPU work. Inspect/settle the original invocation before further work; an
-unknown outcome is not permission to generate again. No streaming guarantee
-or audible quality acceptance follows from a complete result.
-
-The worker maintains bounded `current.json` custody under the existing remote
-`admission.lock`. A new admitted invocation replaces that pointer before any
-GPU effect; only a completed/failed terminal with exact request/terminal hashes
-and settled owned child clears it. Unknown/nonterminal state survives process
-loss or reboot. `settle` can finish a lost terminal-pointer publication without
-regenerating. A rejected contender never replaces another invocation's pointer.
-Terminal JSON is published atomically without overwrite; current-pointer
-replacement uses scratch inside that exact invocation. Interrupted unpublished
-writes remain local to it, so same-invocation settlement or exact legacy
-reconciliation can finish without replay or ignoring unknown root entries.
-The serving owner may consume this schema-1 clearance while holding the same
-lock; it does not inspect audio or judge its quality.
-
-Legacy compute roots without a pointer need one explicit operator reconciliation
-after pending old workers and each exact invocation are settled. The current
-worker's host-local `reconcile-custody <compute-root> <exact-invocation> ...`
-compares the supplied immediate invocation inventory, validates only their
-request/terminal custody, and publishes one current pointer. Missing or unknown
-terminals refuse; it neither recursively scans results nor settles unknown
-audio automatically. Deploy the updated submitting CLI before admitting new
-work; old staged worker bytes and original evidence remain immutable. This is
-source support, not evidence that an existing DGX has been reconciled/updated.
-
-### Remote execution and input contract
-
-Base receives captured reference WAV bytes and the approved transcript with
-independent hashes. ASR receives normalized audio and language, not expected
-text. Alignment receives separately supplied text and keeps non-verification.
-DGX uses retained offline overlays/checkpoints, never the MLX-dependent wheel.
-`voices_version` is the submitting product version, not an installed DGX wheel;
-worker-source scope and actual Torch/CUDA/image identity remain explicit.
+review handoff, audio output or transcript file. On Apple Silicon Macs they run
+through MLX using the standard shared Hugging Face cache and serialized MLX
+runtime; on a DGX Spark they run through `voices.service`'s isolated CUDA worker
+using pinned offline checkpoints ([Spark engine](spark-engine.md)).
 
 ## Capture and review
 
@@ -114,13 +44,12 @@ voices --json transcribe --audio ./speech.wav --language English \
 ```
 
 All three options are required. Use public language names such as `English` or
-`Italian` (case-insensitive), not ISO codes. The model is
-`mlx-community/Qwen3-ASR-1.7B-bf16` for MLX; the revision must be a full immutable
-40-hex commit SHA. `doctor` exposes its configured identity as `models.stt` and
-`model_revisions.stt`. Human mode prints the transcript.
-For DGX use the selected `compute.models.asr` revision from doctor, not the
-MLX revision. Remote generation records worker-source/CUDA identity, not the
-client's MLX runtime; no supplied transcript is sent to ASR.
+`Italian` (case-insensitive), not ISO codes. The revision must be a full
+immutable 40-hex commit SHA from this home's catalogue: on Mac MLX, `doctor`
+exposes `models.stt` and `model_revisions.stt`; on DGX Spark, `doctor` exposes
+`models.checkpoints.asr`. Human mode prints the transcript. Spark generation
+records worker-source/CUDA identity, not a Mac MLX runtime; no supplied
+transcript is sent to ASR.
 
 JSON returns `transcript`, normalized `language`, `model_id`, `model_revision`,
 `runtime` and `audio`. The audio object contains the absolute original `path`

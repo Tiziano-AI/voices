@@ -172,18 +172,15 @@ missing raw correction diagnostics explicit.
 
 ## Opt-in real models
 
-Optional DGX source qualification uses the same CLI/loopback studio with an
-isolated library, outputs and `--compute-state`, existing SSH, retained pinned
-checkpoints and the two CUDA overlays. Do not install the MLX-dependent wheel
-on DGX or run the downloading MLX qualification below as a substitute. Exercise
-design/review/save, Base with different text, exact-preview repeated export,
-independent ASR and separate alignment; keep cancellation/publication and
-disconnect/recovery separate from GPU interruption. Preserve invocation identity
-and settle naturally before operator-owned retained-lane restoration. Generated
-audio/transcripts and private receipts are not public source or quality votes.
+DGX Spark qualification installs the non-editable wheel with its exported
+runtime constraints on CPython 3.15, builds the locked speech engine offline
+with `voices engine install`, verifies pinned checkpoints under
+`HF_HUB_OFFLINE=1`, and exercises `voices.service`, cooperative `gpu-slot`
+custody, all four model roles and the loopback browser studio on the Spark host.
 Source development does not update the globally installed command.
 
-Only with explicit intent for model downloads, inference, and new test assets:
+On Apple Silicon Mac, only with explicit intent for model downloads, inference,
+and new test assets:
 
 ```bash
 uv run devtools/qualify_runtime.py --out .tmp/qualification-NEW --parallel

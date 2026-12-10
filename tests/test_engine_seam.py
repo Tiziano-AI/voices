@@ -19,7 +19,6 @@ from voices.adapter import mlx_align, mlx_engine, mlx_qwen, mlx_runtime, mlx_stt
 from voices.adapter.mlx_engine import MlxEngine
 from voices.catalog import MAC, SPARK, Catalogue, catalogue
 from voices.cli import app
-from voices.compute import DGX_MODELS
 from voices.domain.create_contracts import TranscriptionDraft
 from voices.domain.engine_contracts import ROLES, Engine, ModelPin
 from voices.domain.errors import InvalidInputError, MissingDependencyError
@@ -130,7 +129,7 @@ def test_catalogues_hold_full_lowercase_commits_and_the_spark_serves_the_retaine
         for pin in pins.values():
             assert len(pin.revision) == 40 and pin.revision == pin.revision.lower()
             int(pin.revision, 16)
-    assert {role: tuple(pin) for role, pin in SPARK.pins.items()} == DGX_MODELS
+    assert all(pin.model_id.startswith("Qwen/") for pin in SPARK.pins.values())
     assert all(pin.model_id.startswith("mlx-community/") for pin in MAC.pins.values())
     assert (MAC.other_revisions, SPARK.other_revisions) == (True, False)
 

@@ -51,7 +51,7 @@ from voices.store import publication
 from voices.store.library_store import VoiceSnapshot, encode_wav, finalize_voice_record, require_voice_save
 from voices.workflow.clone_voice import suggest_voice_id
 from voices.workflow.design_voice import prepare_designed_voice
-from voices.workflow.synthesize_voice import SpeechCapture, capture_speech, speak_captured, speech_checkpoints
+from voices.workflow.synthesize_voice import SpeechCapture, capture_speech, speak_captured
 
 
 class PreviewJob(Contract):
@@ -215,7 +215,7 @@ def _capture_speech(
             expected_reference=expected_reference,
             expected_model=expected_model,
             expected_language=expected_language,
-            checkpoints=speech_checkpoints(context.engine, context.compute),
+            checkpoints=context.engine,
         )
     except VoicesError as exc:
         return CapturedStage(None, exc)
@@ -256,7 +256,7 @@ def _run_speech(stage_input: JsonObject, read: BlobReader, context: StageContext
     spoken = parse_stage(SpeechStageInput, stage_input)
     snapshot = VoiceSnapshot(spoken.voice, read(spoken.reference, spoken.voice.reference_sha256))
     capture = SpeechCapture(snapshot, spoken.text, spoken.language, spoken.model_id, spoken.revision)
-    prepared = speak_captured(capture, context.engine, context.compute)
+    prepared = speak_captured(capture, context.engine)
     output = SpeechStageOutput(draft=prepared.output_draft)
     return StageOutput(output.model_dump(mode="json"), encode_wav(prepared.audio, prepared.sample_rate))
 
@@ -281,7 +281,6 @@ def _run_design(stage_input: JsonObject, _read: BlobReader, context: StageContex
         library=context.library,
         overwrite=row.overwrite,
         engine=context.engine,
-        compute=context.compute,
     )
     wav = encode_wav(prepared.audio_data, prepared.sample_rate)
     output = VoiceToSave(voice=finalize_voice_record(prepared.voice_draft, wav), overwrite=row.overwrite)

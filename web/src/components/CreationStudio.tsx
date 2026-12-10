@@ -27,7 +27,7 @@ function modeHeading(mode: CreationMode): string {
   if (mode === 'clone') {
     return 'Clone from an existing recording';
   }
-  return 'Record a voice live on this Mac';
+  return 'Record a voice live';
 }
 
 function modeCopy(mode: CreationMode): string {
@@ -37,7 +37,7 @@ function modeCopy(mode: CreationMode): string {
   if (mode === 'clone') {
     return 'Upload a recording, review the transcript, then save the approved reference voice.';
   }
-  return 'Capture a take, review the local transcript, and save it as a clone voice.';
+  return 'Capture a take, review the transcript, and save it as a clone voice.';
 }
 
 export function CreationStudio({

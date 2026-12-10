@@ -28,7 +28,7 @@ model runs. Nothing changes on the Mac, whose commands run its engine in their o
 | `say`, `render --play`, `record`, `record plan` | `device_unavailable` (exit 2) before anything is asked: the words name `voices render`, the Studio in the browser, or `voices clone review --audio` for a recording made elsewhere. |
 | `jobs show`, `wait`, `cancel` | [Below](#voices-jobs); they work on a Mac against `voices ui`'s Studio too. |
 
-Every other command (`doctor`, `languages`, `service ...`, `release`, `compute ...`, `edge get`) is unchanged;
+Every other command (`doctor`, `languages`, `service ...`, `release`, `edge get`) is unchanged;
 `engine install` and `model fetch` run in their own process ([engine](spark-engine.md)).
 Audio and text the person names go to the service as request bodies under the listener's
 [upload rules](audio-inference.md#browser-uploads), never as paths it would open: 100 MiB per file, decoded within
@@ -41,7 +41,7 @@ alignment's text is one part of at most 256 KiB.
 - A service running other Voices source (its version or its source digest differs): `service_version_mismatch`
   (exit 3), naming `voices service stop`, then `voices service start`.
 - A library other than the service's, by `--library` or `VOICES_LIBRARY`, for a command that reads or changes
-  voices; an `--out-dir` given that is not the service's outputs; `--compute dgx`: `invalid_input` (exit 2).
+  voices; or an `--out-dir` given that is not the service's outputs: `invalid_input` (exit 2).
 - The service's own refusal is the product error it names, with the code, words and exit status the Mac's command
   gives it (`voice_already_exists` keeps the command line's `Use --overwrite to replace.`, not the Studio's way
   out); a refusal that is no product error (the request parser's, the listener's) is `invalid_input`. A failed stage

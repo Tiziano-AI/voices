@@ -64,9 +64,6 @@ skills/voices-local-studio/tests/test_audit_entrypoint.py
 skills/voices-local-studio/tests/test_voice_workbench.py
 src/voices/__init__.py
 src/voices/adapter/__init__.py
-src/voices/adapter/dgx_compute.py
-src/voices/adapter/dgx_engine.py
-src/voices/adapter/dgx_worker.py
 src/voices/adapter/ffmpeg_audio.py
 src/voices/adapter/mlx_align.py
 src/voices/adapter/mlx_engine.py
@@ -79,7 +76,6 @@ src/voices/checkpoints.py
 src/voices/cli.py
 src/voices/cli_align.py
 src/voices/cli_clone.py
-src/voices/cli_compute.py
 src/voices/cli_create.py
 src/voices/cli_diagnostics.py
 src/voices/cli_edge.py
@@ -96,7 +92,6 @@ src/voices/cli_spark.py
 src/voices/cli_speech.py
 src/voices/cli_support.py
 src/voices/cli_transcribe.py
-src/voices/compute.py
 src/voices/config.py
 src/voices/domain/__init__.py
 src/voices/domain/alignment_contracts.py
@@ -262,9 +257,6 @@ tests/test_custody_sentinel.py
 tests/test_custody_settle.py
 tests/test_custody_settle_pending.py
 tests/test_custody_systemd.py
-tests/test_dgx_compute.py
-tests/test_dgx_engine.py
-tests/test_dgx_worker.py
 tests/test_edge_api.py
 tests/test_edge_batch_design.py
 tests/test_edge_compare.py

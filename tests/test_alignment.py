@@ -16,7 +16,6 @@ from voices.adapter import mlx_align, mlx_engine
 from voices.adapter.ffmpeg_audio import convert_to_reference_audio
 from voices.catalog import MAC, Catalogue
 from voices.cli import app
-from voices.compute import ComputeSelection
 from voices.domain.alignment_contracts import AlignmentWord
 from voices.domain.contracts import SUPPORTED_LANGUAGE_LABELS
 from voices.domain.engine_contracts import EngineAlignment, ModelPin
@@ -159,27 +158,6 @@ def test_mac_engine_refuses_a_missing_optional_tokenizer_before_alignment(inputs
     assert result.exit_code == 5
     assert package in json.loads(result.stdout)["error"]["message"]
     aligner.assert_not_called()
-
-
-@pytest.mark.parametrize("language", ["Japanese", "Korean"])
-def test_dgx_alignment_does_not_require_unused_mac_tokenizer(inputs, monkeypatch, language):
-    audio, text, normalized, aligner, _engine = inputs
-    remote = MagicMock(
-        return_value=MagicMock(
-            payload={"words": [{"text": "Hello world.", "start": 0, "end": 1}]}, runtime=FAKE_RUNTIME
-        )
-    )
-    monkeypatch.setattr(workflow, "execute", remote)
-    selection = ComputeSelection("dgx", "dgx-b")
-    result = workflow.align_speech(
-        audio=audio, text_file=text, language=language, engine=FakeEngine.refusing("Mac engine"), compute=selection
-    )
-    aligner.assert_not_called()
-    assert remote.call_args.args == (selection, "align")
-    assert remote.call_args.kwargs["audio"] == normalized.astype("<f4").tobytes()
-    assert remote.call_args.kwargs["language"] == language
-    assert result.model_revision == selection.model("align")[1]
-    assert result.spoken_content_verified is False
 
 
 @pytest.mark.parametrize(

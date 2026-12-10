@@ -13,9 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from voices import config
-from voices.adapter.dgx_compute import execute
 from voices.adapter.ffmpeg_audio import convert_to_reference_audio, normalize_upload_audio, normalized_upload_max_bytes
-from voices.compute import LOCAL_COMPUTE, ComputeSelection
 from voices.domain.contracts import (
     ClonedVoiceSource,
     VoiceDraft,
@@ -225,21 +223,10 @@ def transcribe_clone_audio(
     audio_path: Path,
     language: str,
     engine: Engine,
-    compute: ComputeSelection = LOCAL_COMPUTE,
 ) -> TranscriptionDraft:
     """Transcribe one clone reference candidate with the pinned ASR checkpoint."""
     resolved_language = require_supported_language(language)
     normalized_audio = _require_decoded_audio(convert_to_reference_audio(audio_path, config.STT_SAMPLE_RATE))
-    if compute.backend == "dgx":
-        result = execute(
-            compute,
-            "asr",
-            language=resolved_language,
-            audio=normalized_audio.astype("<f4").tobytes(),
-            audio_format="f32le-16000",
-        )
-        duration = float(normalized_audio.size) / config.STT_SAMPLE_RATE
-        return _review_draft_from_transcript(result.payload["transcript"], resolved_language, duration)
     asr = engine.model("asr")
     return engine.recognize(audio16k=normalized_audio, language=resolved_language, revision=asr.revision).draft
 
@@ -268,11 +255,10 @@ def review_take(
     library: Path,
     request: CloneReviewRequest,
     engine: Engine,
-    compute: ComputeSelection = LOCAL_COMPUTE,
 ) -> tuple[TranscriptionDraft, str]:
     """Transcribe a decoded take, or keep the transcript supplied, and suggest a free voice id for it."""
     if request.transcript is None:
-        draft = transcribe_clone_audio(audio_path=audio_path, language=request.language, engine=engine, compute=compute)
+        draft = transcribe_clone_audio(audio_path=audio_path, language=request.language, engine=engine)
     else:
         draft = _review_draft_from_transcript(request.transcript, request.language, duration_seconds)
     requested_name = request.requested_name or request.fallback_name
@@ -285,7 +271,6 @@ def prepare_clone_review(
     library: Path,
     request: CloneReviewRequest,
     engine: Engine,
-    compute: ComputeSelection = LOCAL_COMPUTE,
 ) -> PreparedCloneReview:
     """Normalize one imported or recorded clip and project the canonical review payload."""
     normalized_audio = _require_decoded_audio(convert_to_reference_audio(audio_path, config.FALLBACK_SAMPLE_RATE))
@@ -297,7 +282,6 @@ def prepare_clone_review(
         library=library,
         request=request,
         engine=engine,
-        compute=compute,
     )
     return PreparedCloneReview(draft=draft, normalized_audio=normalized_audio, suggested_voice_id=suggested_voice_id)
 

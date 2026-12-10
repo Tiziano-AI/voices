@@ -39,7 +39,6 @@ class UiConfigResponse(BaseModel):
     home: Home
     base_model_id: str
     base_model_revision: str
-    compute_backend: Literal["mlx", "dgx"] = "mlx"
     guided_record_target_seconds: float = config.GUIDED_RECORD_TARGET_SECONDS
     free_record_minimum_seconds: float = config.FREE_RECORD_MINIMUM_SECONDS
     guided_scripts: dict[str, str] = GUIDED_RECORDING_SCRIPTS

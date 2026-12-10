@@ -11,7 +11,7 @@
 
 The loop creates/imports a reference through `design`, `clone` or `record`, reviews it, auditions lines and exports WAV/JSON provenance.
 
-`voices.edge` owns the loopback HTTP listener on `127.0.0.1`, `web/` browser rendering, and `voices ui` launch. No hosted API or alternate persistence exists; a public hostname reaches the listener only through a local proxy that `--public-origin` names. Legacy optional `--compute dgx` over SSH remains until Spark replaces it.
+`voices.edge` owns the loopback HTTP listener on `127.0.0.1`, `web/` browser rendering, and `voices ui` launch. No hosted API or alternate persistence exists; a public hostname reaches the listener only through a local proxy that `--public-origin` names.
 
 ## Runtime compatibility and source contracts
 
@@ -38,7 +38,6 @@ Python manifests/lock and `web/package.json`/`web/pnpm-lock.yaml` own dependency
 | Browser studio | `web/src` | Owns launchpad, voice rail, audition workbench, Audition Board, transport/inspector, creation sheet, and palettes; [hook owners](#cli-projection-contracts) split its state. |
 | Studio bundle | `voices.studio_bundle`, `pyproject.toml` build targets | Select installed `voices/web_dist` or editable `web/dist`; package generated assets in wheel and sdist. Missing assets fail before launch; runtime never builds them. |
 | Engine and MLX adapters | `voices.domain.engine_contracts`, `voices.{catalog,checkpoints}`, `voices.engines`, `voices.adapter.{mlx_engine,mlx_runtime,mlx_qwen,mlx_stt,mlx_align,model_snapshot}` | Workflows reach models only through `Engine` and the home's catalogue. `home_engine()` is the Mac's `MlxEngine`, refused on a Spark; it alone calls the adapters, which own snapshot resolution, serialized inference and typed outputs. |
-| Optional compute | `voices.compute`, `voices.cli_compute`, `voices.adapter.dgx_{compute,worker,engine}` | Four complete-result operations over SSH, explicit selection, actual CUDA provenance, exact owned custody/settlement; no fallback/replay or provisioning. [Audio/compute](docs/audio-inference.md#optional-dgx-compute) owns inputs, custody and settlement. |
 | Home | `voices.home`, `pyproject.toml` markers | Only `current_home()` maps the machine to `mac` (darwin arm64) or `spark` (Linux aarch64), else refuses; no switch. MLX, mlx-audio and Transformers are Mac-only; MLX adapters import them in calls, so all modules import on Spark. |
 | Runtime identity | `voices.runtime_identity` | Own each home's selected dependency and source-byte identity, shared by doctor and generation-time provenance. |
 | Alignment contract | `voices.domain.alignment_contracts` | Own audio/text/model identity, word timings, and explicit non-verification semantics. |
@@ -109,7 +108,7 @@ Sidecar names and `output_audio` must be matching canonical basenames. The outpu
 
 All non-design ingress uses `voices.workflow.clone_voice` for review/save;
 [the audio contract](docs/audio-inference.md#capture-and-review) owns policies,
-minimums and the single save of a reviewed take. Optional compute does not change this path.
+minimums and the single save of a reviewed take.
 
 ## Local HTTP contracts
 

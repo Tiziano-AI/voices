@@ -6,10 +6,10 @@ at every moment. Before asking for the GPU slot the lane compares a job's need w
 services the ask makes yield still hold their memory then; once admitted, and before each later load, it compares
 the next step's need with ``MemAvailable``; while the worker loads or runs a call it watches for ``pressure``.
 
-The figures are f-5151's on Spark B (one run, ``shootout-02/manifest.json``): a role's load peak is the drop in
+The figures are f-5151's on Spark B (``design`` calibrated from Spark B loopback qualification of the ``.clone()``
+loader, 9.09 GiB; other roles retain their conservative ``shootout-02`` load peaks): a role's load peak is the drop in
 ``MemAvailable`` while it loads, which is above what it keeps after loading plus what a call adds, so a role needs
-its load peak. Importing Torch costs ``TORCH_IMPORT`` once per worker. The clone loader of the real engine changes
-these peaks; loopback qualification measures them again.
+its load peak. Importing Torch costs ``TORCH_IMPORT`` once per worker.
 """
 
 from collections.abc import Mapping
@@ -26,7 +26,7 @@ HOST_FLOOR: Final = 16 * GIB
 TORCH_IMPORT: Final = round(0.33 * GIB)
 LOAD_PEAK: Final[Mapping[Role, int]] = MappingProxyType(
     {
-        "design": round(7.83 * GIB),
+        "design": round(9.09 * GIB),
         "base": round(7.68 * GIB),
         "asr": round(8.60 * GIB),
         "align": round(4.15 * GIB),

@@ -176,7 +176,19 @@ def test_uninstall_refuses_while_a_grant_stays_recorded_then_removes_the_unit(sp
     status, doc = run("service", "uninstall")
     assert status == 0, doc
     assert doc["removed"] is True and not spark.unit_file.exists()
-    assert spark.actions()[-4:] == ["stop", "disable", "reset-failed", "daemon-reload"]
+    assert spark.actions()[-3:] == ["stop", "disable", "daemon-reload"]
+    assert doc["status"]["state"] == "not_installed"
+
+
+def test_uninstall_clears_a_failed_unit_before_disable_on_systemd_255(spark: FakeSystemd) -> None:
+    from spark_cli_rig import Shown
+
+    assert run("service", "install")[0] == 0
+    spark.now = Shown("failed", "failed", "", exit_status=78, result="exit-code")
+    status, doc = run("service", "uninstall")
+    assert status == 0, doc
+    assert doc["removed"] is True and not spark.unit_file.exists()
+    assert spark.actions()[-4:] == ["stop", "reset-failed", "disable", "daemon-reload"]
     assert doc["status"]["state"] == "not_installed"
 
 

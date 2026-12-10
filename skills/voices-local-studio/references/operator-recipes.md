@@ -22,33 +22,6 @@ Library, outputs and speech commands act as loopback clients of `voices.service`
 `render`, the browser Studio or `clone review --audio`. Use `voices service settle`
 only when the service is stopped and `service status` reports a kept GPU grant.
 
-## Optional DGX compute
-
-Omission selects MLX. Use DGX only when explicitly selected for this invocation
-or studio session and its operator has admitted a vacant lane. Existing SSH
-authorization with strict known hosts and the retained offline CUDA image, two
-audio overlays and pinned checkpoints are prerequisites, not work this skill
-provisions. Never stop another workload, download a replacement foundation,
-install the Mac MLX wheel remotely or fall back automatically.
-
-```bash
-voices --compute dgx --dgx-host <existing-alias> --dgx-ssh-config <existing-config> \
-  --json doctor
-voices --compute dgx --dgx-host <existing-alias> --dgx-ssh-config <existing-config> \
-  ui --no-open
-```
-
-`--dgx-ssh-config` is optional when the existing SSH configuration suffices.
-Keep these global compute options before any operation's subcommand. The same
-selection covers VoiceDesign, Base TTS, audio-only ASR and supplied-text
-alignment. Library, capture, normalization, review, playback and exact-preview
-export remain on Mac; audio/text inputs for inference go to the selected DGX.
-Use selected `compute.models` revisions from doctor, never the MLX SHAs in the
-examples below. Doctor's local `runtime` proves neither remote readiness nor
-CUDA identity. A real inference still needs the requested operation's intent.
-Unknown transport/cancellation outcomes require
-[same-invocation recovery](state-and-recovery.md#interrupted-dgx-work), not retry.
-
 ## Direct local playback
 
 When the user wants to hear something now:
@@ -116,8 +89,8 @@ voices --json transcribe --audio <wav-path> --language Italian \
 ```
 
 Use a public language name (`English`, `Italian`, or another `languages` label),
-not a language code. On MLX, doctor's `models.stt` and `model_revisions.stt`
-identify the configured ASR; DGX uses `compute.models.asr`, not that MLX revision.
+not a language code. Check `doctor` for this home's configured ASR revision
+(`model_revisions.stt` on Mac; `models.checkpoints.asr` on DGX Spark).
 This command takes no supplied text and makes no clone candidate,
 voice, review file, capture or playback. Retain `transcript` with its original
 and normalized `audio` hashes, `model_id`, `model_revision` and `runtime` when

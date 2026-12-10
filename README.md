@@ -5,8 +5,7 @@
 Create reusable voices, try real lines, and keep the performance you like.
 Voices runs natively on two local-first homes: Apple Silicon Mac (MLX + `voices ui`)
 and DGX Spark (isolated CUDA engine + `voices.service` over `gpu-slot`), with one
-CLI and browser studio. On Mac, [optional DGX compute](#optional-dgx-compute)
-remains available until Spark replaces it.
+CLI and browser studio.
 
 Design a synthetic voice or import a recording you have permission to use.
 Saved voices are reference audio and transcripts, not trained models. Speech
@@ -58,29 +57,30 @@ command does not change when you edit source or run `uv sync`; see
 [global installation](devtools/README.md#repository-and-global-command).
 Models use pinned, immutable revisions in the standard shared Hugging Face cache.
 
-## Optional DGX compute
-
-MLX stays default. Explicit `--compute dgx --dgx-host ALIAS
-[--dgx-ssh-config PATH]` selects four operations for one CLI/studio session.
-See [selection, prerequisites and recovery](docs/audio-inference.md#optional-dgx-compute).
-
 ## First saved result
 
-Start by checking setup, then open the studio:
+Check setup, then start the studio for your home:
 
 ```bash
+# Apple Silicon Mac
 uv run voices --json doctor
 uv run voices ui
+
+# DGX Spark (then open http://127.0.0.1:8765, or tunnel port 8765)
+voices --json doctor
+voices service install
+voices service start
 ```
 
-Doctor checks readiness without loading a model. In the studio:
+Doctor checks setup without loading a model. In the studio:
 
 1. Choose **Design**, say who speaks and to whom, and give a typical line.
-2. Save the voice, enter a line you actually want to use, and preview it.
-3. Listen, then choose **Save preview** to keep that exact WAV and its JSON sidecar.
+2. Save the voice, enter a line you want to use, and preview it.
+3. Listen, then choose **Save preview** to keep that exact WAV and JSON sidecar.
 
-Stop the studio with Ctrl-C; it keeps queued work and unsaved takes for a day.
-Voices live under `~/.voices` and exports under `./outputs` by default.
+Stop Mac Studio with Ctrl-C, or Spark with `voices service stop`; both keep
+queued work and unsaved takes for a day. Voices live under `~/.voices`; exports
+go to `./outputs` (Mac) or `~/.local/share/voices/outputs` (Spark).
 
 For the same path in the terminal, preview with `--dry-run`, then create the
 voice and render a line. Generation may download models:

@@ -9,7 +9,6 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from voices.compute import LOCAL_COMPUTE, ComputeSelection
 from voices.domain.engine_contracts import Engine, Role
 from voices.domain.errors import JobRecordError, VoicesError
 from voices.jobs.model import JsonObject
@@ -27,16 +26,11 @@ class Contract(BaseModel):
 
 @dataclass(frozen=True, slots=True)
 class StageContext:
-    """What stages work against: the home's engine, its library and its outputs.
-
-    ``compute`` is the legacy SSH lane a Studio started with ``--compute dgx`` speaks, designs and transcribes on;
-    every other Studio and service uses ``engine``.
-    """
+    """What stages work against: this home's engine, its library and its outputs."""
 
     engine: Engine
     library: Path
     out_dir: Path
-    compute: ComputeSelection = LOCAL_COMPUTE
 
 
 @dataclass(frozen=True, slots=True)

@@ -5,8 +5,6 @@ from pathlib import Path
 
 import numpy as np
 
-from voices.adapter.dgx_compute import execute
-from voices.compute import LOCAL_COMPUTE, ComputeSelection
 from voices.domain.contracts import (
     DesignPromptInput,
     DesignVoiceSource,
@@ -43,7 +41,6 @@ def prepare_designed_voice(
     library: Path,
     overwrite: bool,
     engine: Engine,
-    compute: ComputeSelection = LOCAL_COMPUTE,
 ) -> PreparedDesignedVoice:
     """Generate one VoiceDesign reference without writing it to the durable library."""
     voice_id = require_voice_id(voice_id)
@@ -51,9 +48,7 @@ def prepare_designed_voice(
     instruct = require_non_empty_text("voice design prompt", instruct)
     text = require_non_empty_text("reference text", text)
     require_voice_save(library, voice_id, overwrite=overwrite)
-    # The legacy SSH lane keeps its own pins; everything else is this home's engine.
-    checkpoints = compute if compute.backend == "dgx" else engine
-    model_id, revision = checkpoints.model("design")
+    model_id, revision = engine.model("design")
     source = DesignVoiceSource(
         kind="design",
         model_id=model_id,
@@ -64,21 +59,15 @@ def prepare_designed_voice(
         name=name or display_name_from_voice_id(voice_id),
         created_at=utc_now(),
         language=language,
-        base_model_id=checkpoints.model("base")[0],
+        base_model_id=engine.model("base")[0],
         reference_text=text,
         source=source,
     )
-    if compute.backend == "dgx":
-        result = execute(compute, "design", text=text, instruct=instruct, language=language)
-        if result.audio is None or result.sample_rate is None:
-            raise VoicesError("DGX design did not return complete audio.")
-        audio_data, sample_rate = result.audio, result.sample_rate
-        voice_draft.source = source.model_copy(update={"model_revision": revision, "runtime": result.runtime})
-    else:
-        generated = engine.design(text=voice_draft.reference_text, instruct=source.instruct, language=language)
-        audio_data, sample_rate = generated.samples, generated.sample_rate
-        voice_draft.source = source.model_copy(update={"model_revision": revision, "runtime": generated.runtime})
-    return PreparedDesignedVoice(voice_draft=voice_draft, audio_data=audio_data, sample_rate=sample_rate)
+    generated = engine.design(text=voice_draft.reference_text, instruct=source.instruct, language=language)
+    voice_draft.source = source.model_copy(update={"model_revision": revision, "runtime": generated.runtime})
+    return PreparedDesignedVoice(
+        voice_draft=voice_draft, audio_data=generated.samples, sample_rate=generated.sample_rate
+    )
 
 
 def save_prepared_designed_voice(
@@ -108,7 +97,6 @@ def create_designed_voice(
     library: Path,
     overwrite: bool,
     engine: Engine,
-    compute: ComputeSelection = LOCAL_COMPUTE,
 ) -> VoiceRecord:
     """Create and persist one VoiceDesign-generated reference voice."""
     prepared = prepare_designed_voice(
@@ -120,7 +108,6 @@ def create_designed_voice(
         library=library,
         overwrite=overwrite,
         engine=engine,
-        compute=compute,
     )
     return save_prepared_designed_voice(library=library, prepared=prepared, overwrite=overwrite)
 
@@ -133,7 +120,6 @@ def create_voice_batch(
     library: Path,
     overwrite: bool,
     engine: Engine,
-    compute: ComputeSelection = LOCAL_COMPUTE,
 ) -> tuple[list[VoiceRecord], list[tuple[str, VoicesError]]]:
     """Create a batch of designed voices while continuing past recoverable failures, kept for the caller to word."""
     successes: list[VoiceRecord] = []
@@ -154,7 +140,6 @@ def create_voice_batch(
                     library=library,
                     overwrite=overwrite,
                     engine=engine,
-                    compute=compute,
                 )
             )
         except VoicesError as exc:

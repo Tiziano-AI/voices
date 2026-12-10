@@ -156,7 +156,6 @@ def design(
                 library=lib,
                 overwrite=overwrite,
                 engine=context.engine(),
-                compute=context.compute,
             )
         if context.json_output:
             emit_json(
@@ -243,7 +242,6 @@ def design_batch(
                     library=lib,
                     overwrite=overwrite,
                     engine=context.engine(),
-                    compute=context.compute,
                 )
         if context.json_output:
             success_items: list[dict[str, object]] = [

@@ -83,7 +83,7 @@ class FakeSystemd:
         self.tree = tree
         self.control: tuple[int, str] | None = None  # The control process running now, and its invocation.
         self.calls: list[list[str]] = []
-        self.now, self.enabled = STOPPED, "disabled"
+        self.now, self.enabled, self._unloaded = STOPPED, "disabled", False
         self.after_start: list[Shown] = [SERVING]
         self.clock = WatchClock()
         self._script: list[Shown] = []
@@ -107,11 +107,26 @@ class FakeSystemd:
             shown = {key: shown[key] for key in asked.split(",")}
             return systemctl.Ran(0, "".join(f"{key}={value}\n" for key, value in shown.items()), "")
         if words[0] == "start":
+            self._unloaded = False
             self._script = list(self.after_start)
         elif words[0] == "stop":
-            self._script, self.now = [], STOPPED
-        elif words[0] in ("enable", "disable"):
-            self.enabled = f"{words[0]}d"
+            if self.now.active != "failed":
+                self._script, self.now = [], STOPPED
+        elif words[0] == "enable":
+            self.enabled, self._unloaded = "enabled", False
+        elif words[0] == "disable":
+            self.enabled = "disabled"
+            if self.now.active == "inactive":
+                self._unloaded = True  # systemd 255 unloads a cleanly stopped unit on disable.
+        elif words[0] == "daemon-reload":
+            self._unloaded = False
+        elif words[0] == "reset-failed":
+            if self._unloaded:
+                return systemctl.Ran(
+                    5, "", "Failed to reset failed state of unit voices.service: Unit voices.service not loaded."
+                )
+            if self.now.active == "failed":
+                self.now = STOPPED
         return systemctl.Ran(0, "", "")
 
     def listener(self, port: int) -> Listener:

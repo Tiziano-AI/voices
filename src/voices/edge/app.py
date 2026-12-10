@@ -23,7 +23,6 @@ from starlette.types import ASGIApp
 
 import voices
 from voices import config
-from voices.compute import LOCAL_COMPUTE, ComputeSelection
 from voices.domain.engine_contracts import Engine
 from voices.domain.errors import VoicesError
 from voices.edge.contracts import (
@@ -68,7 +67,6 @@ from voices.runtime_identity import source_sha256
 from voices.store.output_store import open_output_file
 from voices.studio_bundle import resolve_web_dist
 from voices.workflow.clone_voice import upload_decoded_max_bytes
-from voices.workflow.synthesize_voice import speech_checkpoints
 from voices.workflow.transcribe_speech import upload_16k_max_bytes
 
 
@@ -166,7 +164,6 @@ def create_edge_app(
     engine: Engine,
     job_root: Path,
     web_dist: Path | None = None,
-    compute: ComputeSelection = LOCAL_COMPUTE,
     public_origin: PublicOrigin | None = None,
     spool_parent: Path | None = None,
     limits: JobLimits = JobLimits(),
@@ -178,10 +175,9 @@ def create_edge_app(
     ``lane`` on the DGX Spark (the Mac's engine runs in this process).
     """
     app = StudioApp(_gate_policy(public_origin))
-    runner = JobRunner(JobStore(job_root), StageContext(engine, library, out_dir, compute), lane, limits=limits)
+    runner = JobRunner(JobStore(job_root), StageContext(engine, library, out_dir), lane, limits=limits)
     context = StudioContext(runner=runner, spool=StudioSpool.open(spool_parent))
     app.state.context = context
-    checkpoints = speech_checkpoints(engine, compute)
 
     @app.exception_handler(VoicesError)
     async def handle_voices_error(_request: object, error: VoicesError) -> JSONResponse:
@@ -211,10 +207,8 @@ def create_edge_app(
 
     @app.get("/api/ui-config", response_model=UiConfigResponse)
     async def ui_config() -> UiConfigResponse:
-        model, revision = checkpoints.model("base")
-        return UiConfigResponse(
-            home=current_home(), base_model_id=model, base_model_revision=revision, compute_backend=compute.backend
-        )
+        model, revision = engine.model("base")
+        return UiConfigResponse(home=current_home(), base_model_id=model, base_model_revision=revision)
 
     @app.get("/api/voices")
     async def voices_list() -> list[dict[str, object]]:
@@ -289,9 +283,7 @@ def _open_browser(url: str) -> None:
     webbrowser.open(url)
 
 
-def launch_edge_server(
-    *, library: Path, out_dir: Path, launch: LaunchOptions, engine: Engine, compute: ComputeSelection = LOCAL_COMPUTE
-) -> None:
+def launch_edge_server(*, library: Path, out_dir: Path, launch: LaunchOptions, engine: Engine) -> None:
     """Launch the bundled browser studio on 127.0.0.1, never trusting forwarding headers.
 
     The Studio holds its library and outputs folder's job store for as long as it runs; a second Studio on the
@@ -305,7 +297,6 @@ def launch_edge_server(
             engine=engine,
             job_root=job_root,
             web_dist=web_dist,
-            compute=compute,
             public_origin=launch.public_origin,
         )
         if launch.open_browser:

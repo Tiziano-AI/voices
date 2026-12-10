@@ -45,7 +45,7 @@ def test_a_missing_kernel_file_is_refused(tmp_path: Path):
 
 def test_needs_add_torch_once_to_the_load_peaks():
     assert start_need("align") == round(0.33 * GIB) + round(4.15 * GIB)
-    assert ask_need(frozenset(("design", "base"))) == round(0.33 * GIB) + round(7.83 * GIB) + round(7.68 * GIB)
+    assert ask_need(frozenset(("design", "base"))) == round(0.33 * GIB) + round(9.09 * GIB) + round(7.68 * GIB)
 
 
 def test_pressure_is_an_oom_kill_a_swap_out_or_less_than_the_hosts_floor_free():

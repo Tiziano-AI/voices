@@ -35,7 +35,7 @@ from voices.spark.grant import ServiceLock, SparkState, peek
 from voices.spark.places import PORT, SparkPlaces
 from voices.spark.service_status import ServiceStatus, read_status
 from voices.spark.slot_cli import SlotCli
-from voices.spark.systemctl import UserUnit
+from voices.spark.systemctl import UnitState, UserUnit
 from voices.spark.unit import (
     SETTLE_WITHIN,
     UNIT,
@@ -257,9 +257,10 @@ def uninstall(ctx: typer.Context) -> None:
         removed = path.is_file()
         if removed:
             unit.act("stop")  # Outside the service lock so ExecStopPost can take it and settle any recorded grant.
-            with _unit_lock(unit, action="uninstalling"):
+            with _unit_lock(unit, action="uninstalling") as shown:
+                if shown.active == "failed":
+                    unit.act("reset-failed")  # Clear failed state before disable unloads a stopped unit (systemd 255).
                 unit.act("disable")
-                unit.act("reset-failed")  # While systemd still has the unit: a failed one would linger after.
                 path.unlink()
                 unit.act("daemon-reload")
         said = [f"Removed {UNIT} ({path})." if removed else f"{UNIT} was not installed."]
@@ -269,7 +270,7 @@ def uninstall(ctx: typer.Context) -> None:
 
 
 @contextmanager
-def _unit_lock(unit: UserUnit, *, action: str) -> Iterator[None]:
+def _unit_lock(unit: UserUnit, *, action: str) -> Iterator[UnitState]:
     """Hold the service lock across grant verification and unit mutation, refusing while running or unsettled."""
     state = SparkState(SparkPlaces.default().state)
     state.prepare()
@@ -297,7 +298,7 @@ def _unit_lock(unit: UserUnit, *, action: str) -> Iterator[None]:
                 f"A GPU grant ({recorded.grant}) is still recorded, so {UNIT} stays as it is: `voices service "
                 "settle` gives it back first; then install again."
             )
-        yield
+        yield shown
     finally:
         lock.close()
 

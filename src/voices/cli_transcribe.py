@@ -44,7 +44,6 @@ def register_transcription_commands(root: typer.Typer) -> None:
                     language=language,
                     model_revision=model_revision,
                     engine=context.engine(),
-                    compute=context.compute,
                 )
             if context.json_output:
                 emit_json(model_object(result))

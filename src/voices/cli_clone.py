@@ -148,7 +148,6 @@ def review_clone(
         fallback_name = resolved_name or default_display_name(audio.stem)
         prepared = prepare_clone_review(
             engine=context.engine(),
-            compute=context.compute,
             audio_path=audio,
             library=lib,
             request=CloneReviewRequest(

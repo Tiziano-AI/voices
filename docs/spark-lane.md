@@ -70,7 +70,10 @@ The steps of one `ensure_worker(attempt)`, each one only after the one before:
 
 `call(attempt, fn)` runs `fn` on the runner's thread with the worker ready; `fn` reaches the worker only through
 `WorkerEngine`. When the job is cancelled at any point, the lane stops waiting or ends the worker and raises
-`EngineStoppedError`; a grant still `asking` is settled.
+`EngineStoppedError`; a grant still `asking` is settled. Each exchange with the worker (an open, a load, a request)
+first asks the attempt's [latch](jobs.md#the-lane) and is not sent once the job is cancelled. `stop()` latches the
+attempt in hand the same way: nothing more is sent, and the stage goes back to the queue (`service_restarted`)
+without its job being cancelled.
 
 ## Invariants
 
@@ -92,7 +95,7 @@ The steps of one `ensure_worker(attempt)`, each one only after the one before:
 - `status` is read only on the lane's turn, never beside a reserve: after a `gpu_in_use` wait, after each load and
   request, while the worker idles and while an ask is held off. No two `gpu-slot` calls overlap.
 - Each exchange with the worker passes the dispatch gate (`DispatchGate`): it registers before a drain begins and
-  the drain ends it, or it sees the drain and is never sent.
+  the drain ends it, or it sees the drain and is never sent. None is sent after its job's cancel returned.
 - Nothing goes under `~/.local/state/voices/compute`.
 
 ## Who acts

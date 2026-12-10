@@ -59,7 +59,7 @@ def main() -> None:
     lane = SlotLane(cli, grants, setup, FakeMemory(), settings=SETTINGS, jitter=lambda low, _high: low,
                     notices=NoticeFile(notice))  # fmt: skip
     job = attempt("design")
-    threading.Timer(60, job.cancelled.set).start()  # Never wait forever, whatever the host says.
+    threading.Timer(60, lambda: job.cancel()()).start()  # Never wait forever, whatever the host says.
     lane.ensure_worker(job)
     os._exit(1)  # The plan's crash never came.
 

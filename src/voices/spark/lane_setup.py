@@ -9,7 +9,6 @@ Studio reads while a job waits.
 
 import os
 import platform
-import threading
 import time
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
@@ -63,12 +62,20 @@ class LaneSettings:
     memory_every: float = 1.0  # How often it reads the kernel's memory figures for pressure.
 
 
+class Signal(Protocol):
+    """What the lane waits on: a :class:`threading.Event`, or an attempt's cancel, which only its latch sets."""
+
+    def is_set(self) -> bool: ...
+
+    def wait(self, timeout: float | None = None) -> bool: ...
+
+
 class LaneClock(Protocol):
-    """The lane's monotonic time, and its one way to wait: until an event is set or the seconds have passed."""
+    """The lane's monotonic time, and its one way to wait: until a signal is set or the seconds have passed."""
 
     def now(self) -> float: ...
 
-    def wait(self, event: threading.Event, seconds: float) -> bool:
+    def wait(self, event: Signal, seconds: float) -> bool:
         """Wait up to ``seconds``; True when ``event`` is set."""
         ...
 
@@ -79,7 +86,7 @@ class MonotonicClock:
     def now(self) -> float:
         return time.monotonic()
 
-    def wait(self, event: threading.Event, seconds: float) -> bool:
+    def wait(self, event: Signal, seconds: float) -> bool:
         return event.wait(max(0.0, seconds))
 
 

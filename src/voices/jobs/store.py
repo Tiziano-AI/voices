@@ -8,7 +8,10 @@ step left hidden and reports each record it cannot read, leaving that folder as 
 name, begins with a mark of its client key, so a folder whose record cannot be read still says which key it holds.
 
 Both homes keep their jobs across restarts, so each step is flushed before the next, and both change the disk only
-through ``voices.store.durable``'s effects: one code path.
+through ``voices.store.durable``'s effects: one code path. Two steps are not flushed on their own: a stage's take or
+an intent's WAV is named durably by the flush of the record that names it, saved next in the same folder (until then
+the stage reads as running, and recovery discards what it wrote); and an input a job no longer reads is removed
+unflushed, so a crash may bring it back for recovery to remove again.
 """
 
 import hashlib
@@ -122,7 +125,7 @@ class JobStore:
                 with _directory(root_fd, hidden, self.root / job.id) as job_fd:
                     for name, data in blobs.items():
                         self._write(job_fd, _blob_name(name), data)
-                    self._write(job_fd, RECORD, _encode(job))
+                    self._write(job_fd, RECORD, encode(job))
                     self._flush_directory(job_fd)
                 durable.rename(root_fd, hidden, job.id)
             except Exception:
@@ -131,18 +134,32 @@ class JobStore:
                 raise
             self._flush_directory(root_fd)
 
+    def settle_new(self, job_id: str) -> Job | None:
+        """Finish a :meth:`create` that raised: return its job once its folder is there and flushed into the root,
+        or None when it never appeared (what it left hidden is cleared). Refuse a record that cannot be read."""
+        with self._root() as root_fd:
+            if durable.entry(root_fd, job_id) is None:
+                hidden = f".new-{job_id}"
+                if durable.is_directory(durable.entry(root_fd, hidden)):
+                    durable.remove_tree(root_fd, hidden)
+                return None
+            job = self._load(root_fd, job_id)
+            self._flush_directory(root_fd)
+            return job
+
     def save(self, job: Job) -> None:
         """Replace a job's record in one rename."""
         with self._job(job.id) as job_fd:
             if durable.entry(job_fd, RECORD_TEMPORARY) is not None:
                 durable.unlink(job_fd, RECORD_TEMPORARY)
-            self._write(job_fd, RECORD_TEMPORARY, _encode(job))
+            self._write(job_fd, RECORD_TEMPORARY, encode(job))
             durable.rename(job_fd, RECORD_TEMPORARY, RECORD)
             self._flush_directory(job_fd)
 
     def write_blob(self, job_id: str, name: str, data: bytes) -> str:
-        """Write one file of a job, replacing an earlier attempt's; return its digest for the record. A write the
-        disk refuses leaves no part of the file to hold its space."""
+        """Write one file of a job, replacing an earlier attempt's, and flush its bytes; return its digest for the
+        record, whose save in this folder next makes its name durable. A write the disk refuses leaves no part of the
+        file to hold its space."""
         name = _blob_name(name)
         with self._job(job_id) as job_fd:
             if durable.entry(job_fd, name) is not None:
@@ -153,7 +170,6 @@ class JobStore:
                 with suppress(OSError):
                     durable.unlink(job_fd, name)
                 raise
-            self._flush_directory(job_fd)
         return sha256(data)
 
     def read_blob(self, job_id: str, name: str, digest: str) -> bytes:
@@ -173,19 +189,29 @@ class JobStore:
             raise JobRecordError(f"Job file {path} no longer holds the bytes its job recorded.")
         return data
 
-    def remove_blob(self, job_id: str, name: str) -> None:
-        """Remove one file of a job when it exists, such as the output of an attempt that was discarded."""
+    def remove_blob(self, job_id: str, name: str, *, flush: bool = True) -> None:
+        """Remove one file of a job when it exists, such as the output of an attempt that was discarded; without
+        ``flush``, a crash may bring it back."""
         name = _blob_name(name)
         with self._job(job_id) as job_fd:
             if durable.entry(job_fd, name) is not None:
                 durable.unlink(job_fd, name)
-                self._flush_directory(job_fd)
+                if flush:
+                    self._flush_directory(job_fd)
+
+    def sizes(self, job_id: str) -> dict[str, int]:
+        """The bytes of each of a job's regular files, by name."""
+        with self._job(job_id) as job_fd:
+            entries = {name: durable.entry(job_fd, name) for name in os.listdir(job_fd)}
+            return {
+                name: entry.st_size
+                for name, entry in entries.items()
+                if entry is not None and durable.is_regular_file(entry)
+            }
 
     def size(self, job_id: str) -> int:
         """Count the bytes of a job's regular files."""
-        with self._job(job_id) as job_fd:
-            entries = (durable.entry(job_fd, name) for name in os.listdir(job_fd))
-            return sum(entry.st_size for entry in entries if entry is not None and durable.is_regular_file(entry))
+        return sum(self.sizes(job_id).values())
 
     def remove(self, job_id: str) -> None:
         """Remove a job and its files: its name goes in one rename, then everything under it."""
@@ -260,5 +286,6 @@ def _blob_name(name: str) -> str:
     return name
 
 
-def _encode(job: Job) -> bytes:
+def encode(job: Job) -> bytes:
+    """A job's record, exactly as the store writes it."""
     return job.model_dump_json(indent=2).encode("utf-8") + b"\n"

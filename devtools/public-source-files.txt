@@ -27,6 +27,7 @@ docs/spark-lane.md
 docs/spark-service.md
 docs/spark-slot.md
 docs/spark-worker.md
+docs/studio-jobs.md
 docs/studio-page.md
 examples/prompts/basic.jsonl
 plugin.json
@@ -123,6 +124,7 @@ src/voices/jobs/__init__.py
 src/voices/jobs/book.py
 src/voices/jobs/kind.py
 src/voices/jobs/lane.py
+src/voices/jobs/latch.py
 src/voices/jobs/loop.py
 src/voices/jobs/model.py
 src/voices/jobs/recognition.py
@@ -249,13 +251,18 @@ tests/test_free_recording.py
 tests/test_grant.py
 tests/test_home.py
 tests/test_jobs_cancel.py
+tests/test_jobs_cancel_dispatch.py
 tests/test_jobs_idempotency.py
+tests/test_jobs_latch.py
 tests/test_jobs_publication_pause.py
+tests/test_jobs_reads_during_commit.py
 tests/test_jobs_recovery.py
 tests/test_jobs_revisions.py
 tests/test_jobs_runner.py
+tests/test_jobs_single_run.py
 tests/test_jobs_stall.py
 tests/test_jobs_store_faults.py
+tests/test_jobs_take_budget.py
 tests/test_jobs_takes.py
 tests/test_lane_real_cli.py
 tests/test_library_store.py

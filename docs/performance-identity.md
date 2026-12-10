@@ -40,7 +40,7 @@ UI config includes `base_model_id/base_model_revision`. Voice summaries include
 - `base_model_id`, `base_model_revision`
 - `reference_sha256`, `reference_text_sha256`
 
-A [preview job](jobs.md#the-studio-on-jobs), one voice or a compare of several,
+A [preview job](studio-jobs.md), one voice or a compare of several,
 accepts `expected_references`, a map from voice id to both reference digests,
 `expected_languages`, a map to each observed effective language, and
 `expected_model` (model id/revision). A render job accepts `expected_reference`

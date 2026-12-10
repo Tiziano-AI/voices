@@ -1,7 +1,7 @@
 # The Studio page and its jobs
 
 The browser Studio (`web/src`) submits [jobs](jobs.md) and follows each to its end through the routes in
-[The Studio on jobs](jobs.md#the-studio-on-jobs). This page owns how it follows them, how it tells the Studio's
+[The Studio on jobs](studio-jobs.md). This page owns how it follows them, how it tells the Studio's
 own answers from what a proxy in front of it answers, and what it shows meanwhile.
 
 ## Following
@@ -38,8 +38,8 @@ finishes and is kept; nothing after it runs. While the queue is paused, one bann
 job says it is paused, still with **Cancel**. Closing a panel, choosing another voice, removing a board card or
 clearing the board cancels the jobs it started. Until the Studio records a cancel, a banner (also inside the creation
 dialog) says what it owes: held cancels, which the watch follows and sends again to a Studio that restarted and
-forgot them while the page is open; a cancel that could not reach the Studio, sent again until it does; or one
-refused, until dismissed. A refused submit shows its detail where it was asked for, and in full above the board when
+forgot them while the page is open (meanwhile such a job may run again); a cancel that could not reach the Studio,
+sent again until it does; or one refused, until dismissed. A refused submit shows its detail where it was asked for, and in full above the board when
 the Studio takes no new work (429, 503). The kept job folders the queue does not act on are named in a banner, read
 once as the page loads.
 

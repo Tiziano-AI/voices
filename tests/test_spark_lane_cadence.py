@@ -102,9 +102,9 @@ def test_too_little_free_memory_before_a_later_load_ends_the_worker_before_the_r
 
     def cancel_on_memory(job: Attempt, code: WaitCode, _text: str, _holder: str | None) -> None:
         if code == "memory_short":
-            job.cancelled.set()
+            job.cancel()()
 
-    job = Attempt("job-1", 0, "a1", frozenset(("design", "asr")), threading.Event(), cancel_on_memory)
+    job = Attempt("job-1", 0, "a1", frozenset(("design", "asr")), cancel_on_memory)
     lane = rig.lane()
 
     with pytest.raises(EngineStoppedError):

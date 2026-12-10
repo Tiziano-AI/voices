@@ -29,7 +29,7 @@ from voices.jobs.model import WaitCode
 from voices.spark.grant import Grants, ServiceLock, SparkState
 from voices.spark.handover import NoticeFile
 from voices.spark.lane import SlotLane
-from voices.spark.lane_setup import LaneSettings, WorkerSetup
+from voices.spark.lane_setup import LaneSettings, Signal, WorkerSetup
 from voices.spark.memory import GIB, MemoryReading
 from voices.spark.slot_cli import SlotCli
 from voices.spark.worker_process import MAIN
@@ -70,7 +70,7 @@ class LaneClock:
         with self._lock:
             return self.time
 
-    def wait(self, event: threading.Event, seconds: float) -> bool:
+    def wait(self, event: Signal, seconds: float) -> bool:
         name = threading.current_thread().name
         with self._lock:
             self.waits.append((name, seconds))
@@ -113,7 +113,7 @@ class Reports:
 def attempt(*roles: Role, reports: Reports | None = None) -> Attempt:
     """One dispatch of a stage needing ``roles`` (design by default)."""
     chosen = frozenset(roles or ("design",))
-    return Attempt("job-1", 0, os.urandom(8).hex(), chosen, threading.Event(), reports or Reports())
+    return Attempt("job-1", 0, os.urandom(8).hex(), chosen, reports or Reports())
 
 
 class Rig:

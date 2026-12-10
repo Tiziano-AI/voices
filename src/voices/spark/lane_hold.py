@@ -33,7 +33,7 @@ from voices.spark.handover import (
     notice_left,
     waiting_studio,
 )
-from voices.spark.lane_setup import LaneClock, LaneSettings, MonotonicClock, WorkerSetup
+from voices.spark.lane_setup import LaneClock, LaneSettings, MonotonicClock, Signal, WorkerSetup
 from voices.spark.memory import Memory
 from voices.spark.slot_cli import Released, SlotCli
 from voices.spark.worker_process import WorkerProcess
@@ -139,12 +139,13 @@ class LaneHold:
             return True
 
     def stop(self) -> None:
-        """The service stops: end the attempt in hand through its cancel event, as a restart, and take no new one;
-        either goes back to the queue (``service_restarted``). :meth:`close` follows once the runner has stopped."""
+        """The service stops: end the attempt in hand through its latch, as a restart, and take no new one; either
+        goes back to the queue (``service_restarted``), its job not cancelled. :meth:`close` follows once the runner
+        has stopped."""
         self._leaving.set()
         attempt = self._in_hand
         if attempt is not None:
-            attempt.cancelled.set()
+            attempt.cancel()()
 
     def close(self) -> None:
         """Stop the keeper and the watchdog, end the worker and try once to give the grant back; a record the host
@@ -291,7 +292,7 @@ class LaneHold:
             if self._phase == "settling" or self._gate.drain is not None:
                 self._kick()  # After the turn is free, so the keeper can take it.
 
-    def _rest(self, event: threading.Event, until: float) -> bool:
+    def _rest(self, event: Signal, until: float) -> bool:
         """Wait on the turn until ``until`` (the lane's clock), reading the handover notice at least every
         ``notice_every`` seconds; a read that opens or closes dispatch (a handover begins) ends the wait early, for
         the caller to look again. True once ``event`` is set."""

@@ -1,0 +1,59 @@
+# The Studio on jobs
+
+`voices ui` runs one `JobRunner` on the Mac's engine; `voices.edge.job_routes` is its HTTP face and
+`voices.edge.job_views` shapes what it shows. Nothing else in the Studio reaches a model.
+
+| Route | Contract |
+| --- | --- |
+| `POST /api/jobs/{preview,render,design}` | `{client_key, request}`; 202 with the job's view once its record is durable, never waiting for another job's flush. A compare is one preview job, a stage per voice; a prompt-pack run is one design job over the rows `POST /api/design/pack` parsed. |
+| `POST /api/jobs/review` | Multipart take with `client_key`, language, review policy and optional transcript, name and voice id; 202. |
+| `POST /api/jobs/{transcribe,align}` | Multipart clip with `client_key`, language and model revision (required to transcribe), and the text to align; a pin or text the job would refuse is refused before decoding; 202. |
+| `GET /api/jobs/{id}` | The view; with `wait` (at most 25 s) and `revision`, it answers at the next change or end. |
+| `GET /api/jobs` | Kept jobs (`active=true`: unended); with `watch=<id>:<revision>,...` and `wait`, it answers once any watched job changed or is gone. Either wait also answers once the queue's pause differs from `stalled=true` or `false`, what the caller last saw: a pause records nothing, so no revision shows it. |
+| `POST /api/jobs/{id}/cancel` | Cancels per [Cancelling](jobs.md#cancelling); returns the view, `cancel_held` while the cancel is held. |
+| `GET /api/jobs/{id}/stages/{i}/audio` | A kept take, whole or for one byte `Range` (206, or 416 past its end). |
+| `POST /api/jobs/{id}/stages/{i}/export` | Publishes a preview take to the outputs once. |
+| `POST /api/clone/save` | `{review_job_id, voice_id, name, transcript, overwrite}`: publishes a finished review's take as a voice once. |
+| `POST /api/clone/save-file` | Multipart reviewed take with voice id, name, transcript, language and `overwrite`: saves it as a clone voice, as `voices clone save` does; no job. |
+| `GET /api/service`, `POST /api/service/release` | Home, version, loaded source digest, library, outputs, queue counts, the pause (`queue.stalled`: `since`, `text`, or null), held cancels (`queue.cancels_held`), the kept job folders the queue does not act on (`queue.problems`: `folder`, `text`) and the one public origin the listener admits besides loopback (`public_origin`, or null); release gives the accelerator back once idle (the Mac has none to give). |
+
+A view carries `state`, `revision`, `cancel_requested`, `reason` (a queued job's, or `queue_stalled` with the
+pause's text on every job not ended while the queue is paused), `ahead` (unended jobs submitted before it) and
+`observed_at`, the Studio's clock, so the page shows how long a job has waited without trusting its own clock. A
+stage carries what its kind produced (`clip`, `artifact`, `voice_id`, `review`, `transcription` or `alignment`) or
+`error {code, message}` with the product error's code, such as `input_conflict`, `voice_already_exists` or
+`generation`. More than 64 unended jobs is 429 `JobQueueFullError`, an unknown job 404, a client key reused for
+another request 409, a change the store cannot record 503 `JobStoreUnwritableError`.
+
+[The Studio page](studio-page.md) owns how a page follows its jobs, tells the Studio's own answers from a proxy's
+(a lost connection, an expired sign-in) and shows waits, pauses and cancels.
+
+## Kept takes
+
+Preview takes and review recordings stay in the store after their job ends, playable and publishable once on a
+person's word: an export (`<job>.<stage>.export`) or a clone save (`<job>.<stage>.save`). The stage records what was
+published with the request's digest, so a repeat returns that pair or voice, after a restart too, and another
+request against a spent take is refused. Before publishing, the stage records the intent under that purpose: the
+exact record (a voice with its creation time) and its WAV, kept as `<purpose>-<index>.wav` when it is not the take
+itself. A repeat after a crash publishes exactly that again and the receipt answers it, so the take ends published
+once; another request replaces a waiting intent only while `publication.published` shows nothing went out. A
+cancelled job's takes are never published.
+
+At most 128 such jobs and 512 MiB are kept (`JobLimits`), together with the recognition and alignment jobs, counting
+everything such a job comes to hold: its captured files, its record, its takes and an intent's WAV. A captured file
+no stage reads again is removed once its stage has ended. Before a new job, a take or an intent is kept, the oldest
+ended jobs past the bounds go; past them a new job is refused with `job_queue_full`, a take ends its job `failed`
+with `job_queue_full` before anything of it is kept, and an intent is refused, each in plain words. A job admitted
+but still being written counts too. Ended jobs still go after 24 hours.
+
+A review, recognition or alignment upload is decoded within its request, in a
+[spool attempt](audio-inference.md#browser-uploads) that ends with the request; only the decoded WAV joins the job,
+under the bounds above.
+
+## Store and restart
+
+Each library and outputs pair has one store, `~/.local/state/voices/studio/<pair>/jobs`, where `<pair>` is the first
+16 hex digits of the SHA-256 of both resolved paths. The folder must be private to the user. The Studio holds
+`studio.lock` there with `flock` while it runs, so a second Studio on the same pair is refused with `studio_in_use`;
+the lock goes with the process. A restart recovers per [Recovery](jobs.md#recovery): queued work runs again, published
+stages never do, and kept takes stay exportable. An open page keeps following its jobs by id across the restart.

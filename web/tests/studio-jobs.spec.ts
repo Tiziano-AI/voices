@@ -198,8 +198,9 @@ for (const lost of ['fails', "gets a proxy's 502"] as const) {
     await deck.getByRole('button', { name: 'Cancel preview', exact: true }).click();
     const notice = page.locator('.cancel-banner');
     await expect(notice).toHaveText(
-      'Voices stopped a job you cancelled, but cannot save that cancel until it can save its work again. Keep ' +
-        'this page open: if the Studio restarts before then, this page cancels that job again.',
+      'Voices stopped a job you cancelled, but cannot save that cancel until it can save its work again. If the ' +
+        'Studio restarts before then, it forgets the cancel and the job may run again; keep this page open and it ' +
+        'cancels that job again once the Studio answers.',
     );
 
     await expect(notice).toHaveCount(0);

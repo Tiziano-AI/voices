@@ -70,8 +70,8 @@ def test_a_worker_that_cannot_be_reaped_as_it_starts_is_held_until_a_stop_reaps_
         shown.append((code, text))
         reapable.set()
 
-    job = Attempt("job-2", 0, "a2", frozenset(("design",)), threading.Event(), reap_once_shown)
-    rig.on_call(lambda call: job.cancelled.set() if call["operation"] == "release" else None)
+    job = Attempt("job-2", 0, "a2", frozenset(("design",)), reap_once_shown)
+    rig.on_call(lambda call: job.cancel()() if call["operation"] == "release" else None)
     with pytest.raises(EngineStoppedError):
         lane.ensure_worker(job)  # It waits, and stops waiting once the grant is back.
 
@@ -115,7 +115,7 @@ def stopper(rig: Rig, job: Attempt, halt: str) -> Callable[[], None]:
     def reclaimed() -> None:
         rig.host.publish_notice(rig.grant())
 
-    return {"cancelled": job.cancelled.set, "memory": swapped, "handover": reclaimed}[halt]
+    return {"cancelled": lambda: job.cancel()(), "memory": swapped, "handover": reclaimed}[halt]
 
 
 def design(engine: WorkerEngine) -> EngineAudio:

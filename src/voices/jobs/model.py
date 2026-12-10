@@ -15,7 +15,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, JsonValue
 
-from voices.domain.errors import EXIT_INTERNAL, VoicesError
+from voices.domain.errors import EXIT_INTERNAL, JobInterruptedError, VoicesError
 
 JobState = Literal["queued", "running", "publishing", "done", "failed", "cancelled"]
 StageState = Literal["pending", "running", "publishing", "done", "failed", "cancelled"]
@@ -67,6 +67,14 @@ class StageError(BaseModel):
         return cls(code="internal", message=f"{type(error).__name__}: {message}", exit_code=EXIT_INTERNAL)
 
 
+INTERRUPTED_TWICE = StageError.of(
+    JobInterruptedError(
+        "Voices stopped twice while this job was running, so it did not run it a third time. "
+        "Submit it again to try once more."
+    )
+)
+
+
 class Stage(BaseModel):
     """One engine call of a job: its captured input, the output it produced and what publishing it made.
 
@@ -93,7 +101,11 @@ class Stage(BaseModel):
 
 
 class Job(BaseModel):
-    """One submitted request and everything its stages have done, as the job store keeps it."""
+    """One submitted request and everything its stages have done, as the job store keeps it.
+
+    ``interruptions`` counts the starts that found one of its stages running, its engine call cut short by the
+    process ending; the second ends the job ``failed`` (``INTERRUPTED_TWICE``) rather than run that call a third time.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -109,6 +121,7 @@ class Job(BaseModel):
     reason: WaitReason | None = None
     cancel_requested: bool = False
     revision: int = 0
+    interruptions: int = 0
     stages: tuple[Stage, ...]
 
     @property

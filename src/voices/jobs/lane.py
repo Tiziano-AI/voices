@@ -3,29 +3,49 @@
 The Mac has no lane: its engine runs in the Studio's process, which calls it directly. On the DGX Spark the
 service's lane holds the host's GPU slot for one worker at a time: it asks for a grant, starts and binds that worker,
 loads the roles a stage needs, and gives the GPU back when the queue is quiet, another studio waits or the host
-reclaims it. The runner hands the lane one :class:`Attempt` per dispatch of a stage and never sees grants, workers
+reclaims it. The runner hands the lane one :class:`Attempt` per attempt at a stage and never sees grants, workers
 or slot replies; the lane never sees jobs beyond that attempt.
 """
 
-import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 from voices.domain.engine_contracts import Role
+from voices.jobs.latch import CancelSignal, Dispatch, DispatchLatch, Halt
 from voices.jobs.model import WaitCode
 
 
 @dataclass(frozen=True, slots=True)
 class Attempt:
-    """One dispatch of one stage. ``cancelled`` is set when its job is cancelled; the lane then ends the attempt."""
+    """One attempt at one stage, and the latch that orders its job's cancel with each of its dispatches.
+
+    Each dispatch asks :meth:`admit` first and is refused once :meth:`cancel` has returned; ``cancelled`` is that one
+    cancellation truth, for whoever reads or waits on it. ``voices.jobs.latch`` owns the contract.
+    """
 
     job_id: str
     stage: int
     attempt_id: str
     roles: frozenset[Role]
-    cancelled: threading.Event
     report: Callable[["Attempt", WaitCode, str, str | None], None]
+    _latch: DispatchLatch = field(init=False, default_factory=DispatchLatch, repr=False, compare=False)
+
+    @property
+    def cancelled(self) -> CancelSignal:
+        return self._latch.cancelled
+
+    def admit(self, halt: Halt | None = None) -> Dispatch | None:
+        """Ask permission for one dispatch (None once cancelled); ``halt`` ends it from outside."""
+        return self._latch.admit(halt)
+
+    def withdraw(self, dispatch: Dispatch) -> None:
+        """End a dispatch :meth:`admit` permitted; its halt never fires from now on."""
+        self._latch.withdraw(dispatch)
+
+    def cancel(self) -> Halt:
+        """Permit no dispatch from now on, and return what ends the one under way: run it once outside your locks."""
+        return self._latch.cancel()
 
     def wait(self, code: WaitCode, text: str, holder: str | None = None) -> None:
         """Show the job queued for this reason (``holder`` names who holds the GPU slot, when known).
@@ -57,6 +77,12 @@ class Lane(Protocol):
     The runner calls ``ensure_worker``, ``call`` and ``idle`` from its one thread; ``release_now`` comes from
     whoever asks for the GPU back (the ``release`` command or the Studio), and ``stop`` from the runner's ``close``.
     Only ``ensure_worker`` and ``call`` block.
+
+    A person's cancel reaches the lane through the attempt's latch alone. What it orders is permission to dispatch:
+    after ``attempt.cancel()`` has returned, no new dispatch is permitted for that attempt, so a lane asks
+    ``attempt.admit()`` before each thing it sends towards the engine and sends nothing once refused. A dispatch
+    permitted just before the cancel may still enter the engine just after it: that is a call under way, which the
+    lane ends (on the Mac, with no lane, it finishes and its take is discarded).
     """
 
     def ensure_worker(self, attempt: Attempt) -> None:
@@ -81,5 +107,6 @@ class Lane(Protocol):
 
     def stop(self) -> None:
         """The runner is closing because its service stops: end the attempt in hand with :class:`LaneInterruption`
-        (``service_restarted``), so its stage goes back to the queue for the next start, and take no new one."""
+        (``service_restarted``), so its stage goes back to the queue for the next start, and take no new one. The
+        attempt's job is not cancelled: a stop is not a person's cancel."""
         ...

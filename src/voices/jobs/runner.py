@@ -7,21 +7,27 @@ keeps its take and publishes it. While the lane gets a worker ready the job show
 not recorded: a restart replaces it with ``service_restarted`` anyway, and a disk that cannot record must not end
 the lane's attempt halfway to the GPU.
 
-Cancelling a job that waits for its turn ends it at once. Cancelling the running job asks the lane to end its
-attempt (the Mac cannot stop an MLX call, so its result is discarded when the call returns); nothing it produced is
+Cancelling a job that waits for its turn ends it at once. Cancelling the running job cancels its attempt's latch
+(``voices.jobs.latch``): no engine call is permitted from then on, and a call already under way is ended by the lane
+(the Mac cannot stop an MLX call, so its result is discarded when the call returns); nothing it produced is
 published. A cancel that arrives while a stage publishes lets that publication finish and cancels what follows. A
-cancel the store cannot record is held in memory (``held``) and honoured all the same while this runner lives.
+cancel the store cannot record is held in memory (``held``) and honoured all the same while this runner lives; a
+restart before it is recorded forgets it.
+
+Submissions of one client key take turns, and the first settles a submission of that key whose write raised before
+it makes any other job (``voices.jobs.book``), so one key makes one job whatever the disk did.
 
 Constructing a runner recovers its store: a publication a crash interrupted is finished, or, when its folder cannot
-be written yet, left ``publishing`` for the queue to finish once it can; a stage that was running
-never reached ``publishing``, so it is proven unpublished and goes back to the queue unless its job was cancelled;
-a record that cannot be read is reported in ``problems`` and left as it is, and its client key submits nothing
-until that folder is gone. ``voices.jobs.loop`` runs the queue in the background and pauses it (``stall``) while
-the store cannot record progress. A take a cancelled stage left in its job's folder goes once the cancel is recorded.
+be written yet, left ``publishing`` for the queue to finish once it can; a stage that was running never reached
+``publishing``, so it is proven unpublished and goes back to the queue unless its job was cancelled, and the job
+counts that interruption: the second fails it rather than run it a third time. A record that cannot be read, or a
+second copy of a client key's job, is reported in ``problems`` and left as it is; an unreadable one's client key
+submits nothing until that folder is gone. ``voices.jobs.loop`` runs the queue in the background and pauses it
+(``stall``) while the store cannot record progress. A take a cancelled stage left in its job's folder goes once the
+cancel is recorded.
 """
 
 import re
-import threading
 from contextlib import suppress
 from datetime import datetime, timedelta
 from uuid import uuid4
@@ -36,13 +42,16 @@ from voices.domain.errors import (
 from voices.jobs.book import Clock, JobBook, JobProblem, utc_clock
 from voices.jobs.kind import StageContext
 from voices.jobs.lane import Attempt, Lane
+from voices.jobs.latch import Halt
 from voices.jobs.loop import STALL_RETRY_SECONDS, QueueLoop, Stall
 from voices.jobs.model import (
+    INTERRUPTED_TWICE,
     RESTARTED_TEXT,
     Job,
     StageError,
     WaitCode,
     cancelled_from,
+    failed_from,
     new_job,
     settled,
     waiting,
@@ -76,12 +85,12 @@ class JobRunner:
     ) -> None:
         self._book = JobBook(store, clock)
         self._lane = lane
-        self._stages = StageRunner(self._book, context, lane)
         self.context = context
         self.takes = TakeShelf(self._book, limits, (context.library, context.out_dir))
+        self._stages = StageRunner(self._book, context, lane, self.takes.room)
         self._keep = keep
-        self._submitting = threading.Lock()
         self._active: Attempt | None = None
+        self._current: str | None = None  # The job whose stages the queue runs until it ends.
         self._idle = True
         self._queue = QueueLoop(self._book, self.step, lane, retry)
         self._book.load()
@@ -110,7 +119,7 @@ class JobRunner:
         if _CLIENT_KEY.fullmatch(client_key) is None:
             raise InvalidInputError("A client key is 1 to 128 letters, digits, '_', '.', ':' or '-'.")
         digest = request_digest(request)
-        with self._submitting:
+        with self._book.submitting(client_key):
             known = self._book.keyed(client_key)
             if known is not None:
                 if known.request_sha256 != digest:
@@ -123,7 +132,6 @@ class JobRunner:
                     "Voices cannot tell whether this request already ran. Look at that folder, then remove it."
                 )
             captured = capture(request, self.context, attachment)
-            self.takes.admit(request.kind, sum(len(blob) for blob in captured.blobs.values()))
             stages = [StageError.of(stage.error) if stage.error else stage.input or {} for stage in captured.stages]
             job = new_job(
                 job_id=new_job_id(client_key),
@@ -134,14 +142,16 @@ class JobRunner:
                 stages=stages,
                 now=self._book.clock(),
             )
-            return self._book.add(job, captured.blobs)
+            with self.takes.admitting(job, captured.blobs):
+                return self._book.add(job, captured.blobs)
 
     def cancel(self, job_id: str) -> Job:
-        """End a waiting job at once; ask the running one to stop; let a publishing stage finish.
+        """End a waiting job at once; cancel the running one's attempt; let a publishing stage finish.
 
         A cancel the store cannot record is held: shown and acted on at once, recorded before the queue runs again.
         """
-        with self._book.lock:
+        halt: Halt | None = None
+        with self._book.writing(job_id):
             job = self._book.get(job_id)
             if job.ended or job.cancel_requested:
                 return job
@@ -149,13 +159,15 @@ class JobRunner:
             attempt = self._active if self._active is not None and self._active.job_id == job_id else None
             if attempt is None:
                 job = self._book.commit(cancelled_from(job, 0, self._book.clock()), hold=True)
-                if job.id not in self._book.held():
-                    self._stages.leftovers(job)
-                return job
-            job = self._book.commit(job, hold=True)
-            if job.stages[attempt.stage].state != "publishing":
-                attempt.cancelled.set()
-            return job
+            else:
+                job = self._book.commit(job, hold=True)
+                if job.stages[attempt.stage].state != "publishing":
+                    halt = attempt.cancel()
+        if halt is not None:
+            halt()  # Only once the job's writer is left: a halt may take as long as ending a worker does.
+        if attempt is None and job.id not in self._book.held():
+            self._stages.leftovers(job)
+        return job
 
     def get(self, job_id: str) -> Job:
         return self._book.get(job_id)
@@ -196,18 +208,18 @@ class JobRunner:
         """
         for recorded in self._book.record_held():
             self._stages.leftovers(recorded)
-        with self._book.lock:
-            job = self._book.head()
-            stage = None if job is None else job.next_stage()
-            if job is not None and stage is None:
-                self._book.commit(settled(job, self._book.clock()))  # Only a damaged record has nothing left to run.
-                return True
-            newly_idle, self._idle = job is None and not self._idle, job is None
-            attempt = None
-            if job is not None and stage is not None:
-                roles = KINDS[job.kind].roles(stage.input or {})
-                attempt = Attempt(job.id, stage.index, uuid4().hex, roles, threading.Event(), self._report)
-            self._active = attempt
+        job = self._book.head(prefer=self._current)
+        stage = None if job is None else job.next_stage()
+        if job is not None and stage is None:  # Only a damaged record has nothing left to run.
+            self._book.change(job.id, settled)
+            return True
+        newly_idle, self._idle = job is None and not self._idle, job is None
+        attempt = None
+        if job is not None and stage is not None:
+            roles = KINDS[job.kind].roles(stage.input or {})
+            attempt = Attempt(job.id, stage.index, uuid4().hex, roles, self._report)
+            self._current = job.id
+        self._active = attempt
         if attempt is None:
             if newly_idle:
                 self.takes.purge(self._keep)
@@ -217,8 +229,8 @@ class JobRunner:
         try:
             self._stages.run(attempt)
         finally:
+            self._active = None
             with self._book.lock:
-                self._active = None
                 self._book.changed.notify_all()
         return True
 
@@ -228,7 +240,7 @@ class JobRunner:
         Shown, never recorded: a restart queues every job anew with ``service_restarted``, so a recorded wait would
         never be read back, and a disk that cannot record cannot unwind the lane in the middle of getting the GPU.
         """
-        with self._book.lock:
+        with suppress(JobNotFoundError), self._book.writing(attempt.job_id):
             if self._active is not attempt:
                 return
             job = self._book.get(attempt.job_id)
@@ -243,13 +255,16 @@ class JobRunner:
         for job in self._book.jobs():
             if not job.ended:
                 self._resume(job)
-            for stage in self._book.get(job.id).stages:
+            job = self._book.get(job.id)
+            for stage in job.stages:
                 if stage.state == "done":
                     self._stages.forget(KINDS[job.kind], job.publication_id(stage.index))
+            self._stages.tidy(job)  # A crash may have brought back an input removed without a flush.
         self.takes.purge(self._keep)
 
     def _resume(self, job: Job) -> None:
-        """Finish an interrupted publication; requeue a stage proven unpublished unless the job was cancelled."""
+        """Finish an interrupted publication; requeue a stage proven unpublished unless the job was cancelled, or
+        fail it when this is the second start to find it running."""
         interrupted = next((stage for stage in job.stages if stage.state in ("running", "publishing")), None)
         if interrupted is not None and interrupted.state == "publishing":
             with suppress(JobStoreUnwritableError):  # Its folder cannot be written yet: the queue publishes it later.
@@ -260,6 +275,10 @@ class JobRunner:
         def resumed(job: Job, now: datetime) -> Job:
             if interrupted is not None and interrupted.state == "running":
                 job = with_stage(job, interrupted.index, now, state="pending", attempt=None)
+                if not job.cancel_requested:
+                    job = job.model_copy(update={"interruptions": job.interruptions + 1})
+                    if job.interruptions >= 2:
+                        return failed_from(job, interrupted.index, INTERRUPTED_TWICE, now)
             if job.ended or job.cancel_requested:
                 return cancelled_from(job, 0, now)
             return settled(waiting(job, "service_restarted", RESTARTED_TEXT, None, now), now)

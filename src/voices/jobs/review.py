@@ -15,7 +15,17 @@ from voices.domain.contracts import require_supported_language
 from voices.domain.create_contracts import CloneReviewRequest, TranscriptionDraft
 from voices.domain.engine_contracts import Role
 from voices.domain.errors import InvalidInputError
-from voices.jobs.kind import BlobReader, Capture, CapturedStage, Contract, Kind, StageContext, StageOutput, parse_stage
+from voices.jobs.kind import (
+    BlobReader,
+    Capture,
+    CapturedStage,
+    Contract,
+    Kind,
+    StageContext,
+    StageOutput,
+    parse_stage,
+    reads,
+)
 from voices.jobs.model import JsonObject
 from voices.jobs.store import sha256
 from voices.workflow.clone_voice import review_take
@@ -99,4 +109,4 @@ def _run_review(stage_input: JsonObject, read: BlobReader, context: StageContext
     return StageOutput(output.model_dump(mode="json"), take)
 
 
-REVIEW = Kind("review", _roles, _run_review)
+REVIEW = Kind("review", _roles, _run_review, reads=reads("take"))

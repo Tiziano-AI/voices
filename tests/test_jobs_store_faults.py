@@ -118,14 +118,14 @@ def test_cancelling_the_running_job_on_a_full_disk_asks_for_no_worker_again_and_
     jobs, store = filling(tmp_path, engine, lane)
     job = jobs.submit(RENDER, client_key="render")
     with pytest.raises(JobStoreUnwritableError):
-        jobs.step()  # The call returns into a cancelled job whose end the disk refuses.
+        jobs.step()  # The cancelled job's engine call is refused, and the disk refuses to record its end.
     assert jobs.held == {job.id}
 
     store.free()
     drain(jobs)
     assert recorded(tmp_path, job.id) == ("cancelled", True)
     assert [event[0] for event in lane.events] == ["ensure", "call", "idle"], "No second worker or call."
-    assert len(engine.arguments("speak")) == 1
+    assert engine.arguments("speak") == [], "Cancelled before its engine call was permitted: none ran."
     assert list_output_artifacts(tmp_path / "outputs", "test_voice") == []
     assert sorted(path.name for path in (tmp_path / "jobs" / job.id).glob("stage-*")) == []
 

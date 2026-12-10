@@ -1,8 +1,10 @@
-"""The exact on-disk sequence of each publication, flushes included, and the flush and lock it relies on.
+"""The exact on-disk sequence of each publication and of a job's life, flushes included, and the flush and lock
+they rely on.
 
 A crash test cannot see whether bytes were flushed before the step that depends on them, so the order is pinned
 here: every staged file is flushed before the committing entry; every entry is flushed before it counts; every
-link or rename is flushed before the entry that records it is closed.
+link or rename is flushed before the entry that records it is closed. A job's record is flushed before it is shown,
+and a file it names is flushed before that record.
 """
 
 import fcntl
@@ -12,8 +14,12 @@ from threading import Barrier, Thread
 
 import pytest
 from fakes.crashing_disk import CrashingDisk
+from fakes.engine import FakeEngine
+from helpers import seed_voice
+from job_scenarios import drain, runner
 from publication_scenarios import PUBLICATION_ID, RENDER_TIMESTAMP, SCENARIOS
 
+from voices.jobs.stages import PreviewJob
 from voices.store import durable, publication_render
 from voices.store.publication_journal import locked_journal
 
@@ -101,6 +107,71 @@ EXPECTED = {
         *CLOSE,
     ],
 }
+
+
+REF = "ref.wav"  # The captured reference, named by its digest.
+RECORD = [  # A record replaced in one rename, flushed before the book shows it.
+    ("sync_file", "<job>", ".job.json.tmp"),
+    ("rename", "<job>", ".job.json.tmp", "job.json"),
+    ("sync_directory", "<job>"),
+]
+PREVIEW_LIFE = [
+    ("make_directory", "jobs", ".new-<job>"),
+    ("write_file", ".new-<job>", REF),
+    ("sync_file", ".new-<job>", REF),  # The record names its bytes by digest.
+    ("write_file", ".new-<job>", "job.json"),
+    ("sync_file", ".new-<job>", "job.json"),
+    ("sync_directory", ".new-<job>"),  # The folder is whole before its name appears.
+    ("rename", "jobs", ".new-<job>", "<job>"),
+    ("sync_directory", "jobs"),  # The submission is answered only once its job is durable.
+    ("write_file", "<job>", ".job.json.tmp", "running"),
+    *RECORD,  # A restart that finds it running counts the interruption.
+    ("write_file", "<job>", "stage-0.wav"),
+    ("sync_file", "<job>", "stage-0.wav"),  # Its name is made durable by the record saved next in this folder.
+    ("write_file", "<job>", ".job.json.tmp", "done"),
+    *RECORD,
+    ("unlink", "<job>", REF),  # Read by no stage left; unflushed: a start removes it again.
+]
+
+
+def preview_life(base) -> list[tuple[str, ...]]:
+    """Submit and run a one-voice preview; return its effects, its job named ``<job>``."""
+    seed_voice(base / "library")
+    jobs = runner(base, FakeEngine())
+    with pytest.MonkeyPatch.context() as patch:
+        disk = CrashingDisk(patch)
+        job = jobs.submit(PreviewJob(voice_ids=("test_voice",), text="One."), client_key="one")
+        drain(jobs)
+    reference = str((job.stages[0].input or {})["reference"])
+    named = [tuple(part.replace(job.id, "<job>").replace(reference, REF) for part in effect) for effect in disk.trace]
+    assert jobs.get(job.id).state == "done"
+    return named
+
+
+def test_a_preview_job_makes_exactly_these_effects_in_this_order(tmp_path):
+    trace = preview_life(tmp_path)
+    assert trace == PREVIEW_LIFE
+    assert sum(effect[0].startswith("sync_") for effect in trace) == 9
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS needs a full flush to reach stable storage")
+def test_a_job_store_flush_is_a_full_flush_of_the_drive_on_this_file_system(tmp_path, monkeypatch):
+    flushed: list[int] = []
+    real = durable.fcntl.fcntl
+
+    def full_flush(fd: int, command: int, *args: object) -> object:
+        if command == fcntl.F_FULLFSYNC:
+            flushed.append(fd)
+        return real(fd, command, *args)
+
+    seed_voice(tmp_path / "library")
+    jobs = runner(tmp_path, FakeEngine())
+    monkeypatch.setattr(durable, "_sync", REAL_FLUSH)
+    monkeypatch.setattr(durable.fcntl, "fcntl", full_flush)
+    job = jobs.submit(PreviewJob(voice_ids=("test_voice",), text="One."), client_key="one")
+    drain(jobs)
+    assert jobs.get(job.id).state == "done"
+    assert len(flushed) == sum(effect[0].startswith("sync_") for effect in PREVIEW_LIFE)
 
 
 @pytest.mark.parametrize("scenario", SCENARIOS, ids=lambda scenario: scenario.name)

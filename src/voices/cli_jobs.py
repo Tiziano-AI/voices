@@ -66,7 +66,12 @@ def cancel_job(ctx: typer.Context, job_id: JobIdArgument, port: PortOption = Non
         elif view.state in ("done", "failed"):
             console.print(f"Job {view.id} had already ended ({view.state}); there was nothing to cancel.")
         else:
-            held = " The service records it once it can save its work again." if view.cancel_held else ""
+            held = (
+                " The service cannot save the cancel yet and records it once it can save its work again; if it "
+                "restarts before then, it forgets the cancel and the job may run again, so cancel it again then."
+                if view.cancel_held
+                else ""
+            )
             console.print(f"Asked job {view.id} to stop; it ends once its current step stops.{held}")
 
     run_cli_action(context, run)

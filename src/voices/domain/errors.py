@@ -250,6 +250,13 @@ class JobCancelledError(VoicesError):
     exit_code = EXIT_GENERATION
 
 
+class JobInterruptedError(VoicesError):
+    """A job was ended unfinished because Voices stopped twice while it ran; it can be submitted again."""
+
+    code = "job_interrupted"
+    exit_code = EXIT_GENERATION
+
+
 class CommandInterruptedError(VoicesError):
     """A person pressed Ctrl-C and the command stopped before it knew how its job ended; the job is the service's."""
 

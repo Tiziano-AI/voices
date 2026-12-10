@@ -41,6 +41,7 @@ from voices.jobs.kind import (
     StageContext,
     StageOutput,
     parse_stage,
+    reads,
     uses,
 )
 from voices.jobs.model import JsonObject, StageError
@@ -323,8 +324,8 @@ def _library(context: StageContext) -> Path:
 
 KINDS: Mapping[str, Kind] = MappingProxyType(
     {
-        "preview": Kind("preview", uses("base"), _run_speech),
-        "render": Kind("render", uses("base"), _run_speech, publish_speech, _outputs),
+        "preview": Kind("preview", uses("base"), _run_speech, reads=reads("reference")),
+        "render": Kind("render", uses("base"), _run_speech, publish_speech, _outputs, reads=reads("reference")),
         "design": Kind("design", uses("design"), _run_design, save_voice, _library),
         "review": REVIEW,
         "transcribe": TRANSCRIBE,

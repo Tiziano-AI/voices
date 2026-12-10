@@ -14,7 +14,8 @@ if (!baseUrl || !screenshotDir || !fixtureRoot) throw new Error('The browser fix
 // creates `disk-freed` in the fixture's folder; the paused queue then tries again within about 5 s.
 const held = (count: number) =>
   `Voices stopped ${count} jobs you cancelled, but cannot save those cancels until it can save its work again. ` +
-  'Keep this page open: if the Studio restarts before then, this page cancels them again.';
+  'If the Studio restarts before then, it forgets those cancels and the jobs may run again; keep this page ' +
+  'open and it cancels them again once the Studio answers.';
 
 test.beforeEach(async ({ page }) => {
   await installStudioBrowserMocks(page);

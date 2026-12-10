@@ -29,6 +29,7 @@ from voices.jobs.kind import (
     StageContext,
     StageOutput,
     parse_stage,
+    reads,
     uses,
 )
 from voices.jobs.model import JsonObject
@@ -133,5 +134,5 @@ def _run_heard(stage_input: JsonObject, read: BlobReader, context: StageContext)
     return StageOutput(result.model_dump(mode="json"), None)
 
 
-TRANSCRIBE = Kind("transcribe", uses("asr"), _run_heard)
-ALIGN = Kind("align", uses("align"), _run_heard)
+TRANSCRIBE = Kind("transcribe", uses("asr"), _run_heard, reads=reads("audio"))
+ALIGN = Kind("align", uses("align"), _run_heard, reads=reads("audio"))

@@ -128,7 +128,7 @@ def test_case_10_a_call_cancelled_as_the_notice_lands_ends_cancelled(rig: Rig):
     lane.ensure_worker(job)
 
     def cancel_then_reclaim() -> None:
-        job.cancelled.set()
+        job.cancel()()
         rig.host.publish_notice(rig.grant())
 
     when(lambda: reached(rig, "design"), cancel_then_reclaim)

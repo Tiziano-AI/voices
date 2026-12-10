@@ -199,13 +199,15 @@ function describeOwedCancels(): string | null {
   const sentences: string[] = [];
   if (held === 1) {
     sentences.push(
-      'Voices stopped a job you cancelled, but cannot save that cancel until it can save its work again. Keep ' +
-        'this page open: if the Studio restarts before then, this page cancels that job again.',
+      'Voices stopped a job you cancelled, but cannot save that cancel until it can save its work again. If the ' +
+        'Studio restarts before then, it forgets the cancel and the job may run again; keep this page open and it ' +
+        'cancels that job again once the Studio answers.',
     );
   } else if (held > 1) {
     sentences.push(
       `Voices stopped ${held} jobs you cancelled, but cannot save those cancels until it can save its work again. ` +
-        'Keep this page open: if the Studio restarts before then, this page cancels them again.',
+        'If the Studio restarts before then, it forgets those cancels and the jobs may run again; keep this page ' +
+        'open and it cancels them again once the Studio answers.',
     );
   }
   if (unsent > 0) {

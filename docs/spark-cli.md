@@ -69,7 +69,7 @@ cancelled elsewhere ends the command with `job_cancelled`, exit 4.
 
 ## `voices jobs`
 
-`show` prints a job's view (`--json`: the view document of [the job routes](jobs.md#the-studio-on-jobs)); `wait`
+`show` prints a job's view (`--json`: the view document of [the job routes](studio-jobs.md)); `wait`
 follows it to its end and exits 0 however it ended, which its view says; `cancel` asks it to stop (a waiting job
 ends at once, a running one once its current step stops, a held cancel is said). A job id is 32 lowercase hex
 digits. Ctrl-C during `wait` stops waiting (`interrupted`, exit 130) and leaves the job running. On a Mac they

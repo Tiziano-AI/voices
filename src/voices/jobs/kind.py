@@ -66,10 +66,11 @@ class StageOutput:
 
 @dataclass(frozen=True, slots=True)
 class Kind:
-    """One kind of job: the model roles a stage needs, how a stage runs and, for kinds that publish, where.
+    """One kind of job: the model roles a stage needs, how a stage runs, the captured files it reads and, for kinds
+    that publish, where.
 
     A stage that needs no role does no engine work (a review whose transcript was supplied): the runner runs it
-    in place and never asks a lane for a worker.
+    in place and never asks a lane for a worker. Once no stage left to run reads a captured file, it is removed.
     """
 
     name: KindName
@@ -77,12 +78,23 @@ class Kind:
     run: Callable[[JsonObject, BlobReader, StageContext], StageOutput]
     publish: Callable[[JsonObject, bytes, str, StageContext], JsonObject] | None = None
     publication_root: Callable[[StageContext], Path] | None = None
+    reads: Callable[[JsonObject], frozenset[str]] = lambda _stage_input: frozenset()
 
 
 def uses(role: Role) -> Callable[[JsonObject], frozenset[Role]]:
     """A kind whose every stage needs the one model role given."""
     roles = frozenset((role,))
     return lambda _stage_input: roles
+
+
+def reads(field: str) -> Callable[[JsonObject], frozenset[str]]:
+    """A kind whose stage reads the one captured file its input names under ``field``."""
+
+    def named(stage_input: JsonObject) -> frozenset[str]:
+        name = stage_input.get(field)
+        return frozenset((name,)) if isinstance(name, str) else frozenset()
+
+    return named
 
 
 def parse_stage[M: BaseModel](model: type[M], data: JsonObject) -> M:

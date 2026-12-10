@@ -2,16 +2,44 @@
 
 ``before_worker`` runs inside ``ensure_worker`` and ``during_call`` inside ``call`` before the engine call; either
 can report waits through the attempt, block, or raise, as the DGX Spark's lane would while it waits for the GPU slot,
-loads a model, or ends its worker. Without them the worker is always ready and calls go straight through.
+loads a model, or ends its worker. Without them the worker is always ready and calls go straight through, once the
+attempt's latch permits them, as the DGX Spark's lane asks before it sends anything to its worker.
+
+:func:`at_permission` is the hook on either side of that permission, wherever it is asked (the lane, or the engine
+every stage is handed): to pause there, or cancel just before or just after it.
 """
 
 from collections.abc import Callable
 
+import pytest
+
 from voices.domain.errors import EngineStoppedError
 from voices.jobs.lane import Attempt, LaneInterruption
+from voices.jobs.latch import CANCELLED_BEFORE_CALL, Dispatch, DispatchLatch, Halt
 from voices.jobs.model import WaitCode
 
 Behaviour = Callable[[Attempt], None]
+
+
+def at_permission(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    before: Callable[[], None] | None = None,
+    after: Callable[[Dispatch | None], None] | None = None,
+) -> None:
+    """Run ``before`` as each dispatch asks its attempt's permission, and ``after`` once it is answered (with the
+    dispatch permitted, or None when refused), for the rest of the test."""
+    admit = DispatchLatch.admit
+
+    def asked(latch: DispatchLatch, halt: Halt | None = None) -> Dispatch | None:
+        if before is not None:
+            before()
+        dispatch = admit(latch, halt)
+        if after is not None:
+            after(dispatch)
+        return dispatch
+
+    monkeypatch.setattr(DispatchLatch, "admit", asked)
 
 
 def stopped_when_cancelled(attempt: Attempt) -> None:
@@ -53,6 +81,10 @@ class FakeLane:
         self.events.append(("call", attempt.job_id, attempt.stage))
         if self.during_call is not None:
             self.during_call(attempt)
+        dispatch = attempt.admit()  # Nothing goes to the worker once the job is cancelled.
+        if dispatch is None:
+            raise EngineStoppedError(CANCELLED_BEFORE_CALL)
+        attempt.withdraw(dispatch)
         return fn()
 
     def idle(self) -> None:

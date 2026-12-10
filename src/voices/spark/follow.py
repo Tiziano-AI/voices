@@ -211,7 +211,7 @@ def cancelled_words(view: JobView) -> str:
     """Say that the job was cancelled, whether the service could record it yet, and what of it was kept."""
     held = (
         " The service cannot record the cancel yet, because it cannot save its work now; it keeps the cancel and "
-        "records it once it can."
+        "records it once it can. If the service restarts before then, it forgets the cancel and the job may run again."
         if view.cancel_held
         else ""
     )

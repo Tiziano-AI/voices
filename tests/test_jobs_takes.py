@@ -106,7 +106,8 @@ def test_takes_still_open_fill_the_room_and_a_new_take_is_refused(tmp_path, libr
     with pytest.raises(JobQueueFullError, match="fill the room kept for takes"):
         by_count.submit(PREVIEW.model_copy(update={"text": "Another."}), client_key="refused")
 
-    by_bytes = runner(tmp_path, FakeEngine(), limits=JobLimits(take_bytes=len(TAKE) + 1024))
+    # Room for one review's take with its record (a record counts too), not for two.
+    by_bytes = runner(tmp_path, FakeEngine(), limits=JobLimits(take_bytes=2 * len(TAKE)))
     by_bytes.submit(reviewing("Kept."), client_key="open", attachment=TAKE)
     with pytest.raises(JobQueueFullError):
         by_bytes.submit(reviewing("Refused."), client_key="refused", attachment=TAKE)

@@ -1,10 +1,11 @@
 """The DGX Spark's lane: one GPU-slot grant at a time, one worker under it, and the grant given back.
 
 :class:`SlotLane` records a grant, asks the host with it, starts a worker only once admitted, opens the worker's
-barrier only once its bind is admitted, loads the job's roles and runs its calls. Each exchange with the worker passes
-the dispatch gate, so a handover notice that lands as it starts still stops it; after each one the host's status says
-whether another studio waits. Keeping and giving back the grant is :class:`~voices.spark.lane_hold.LaneHold`'s: the
-quiet period, ``release_now``, the handover watchdog, stepping aside and settling. ``docs/spark-lane.md`` owns this.
+barrier only once its bind is admitted, loads the job's roles and runs its calls. Each exchange with the worker asks
+the attempt's latch first and sends nothing once the job is cancelled, then passes the dispatch gate, so a handover
+notice that lands as it starts still stops it; after each one the host's status says whether another studio waits.
+Keeping and giving back the grant is :class:`~voices.spark.lane_hold.LaneHold`'s: the quiet period, ``release_now``,
+the handover watchdog, stepping aside and settling. ``docs/spark-lane.md`` owns this.
 """
 
 import signal
@@ -21,6 +22,7 @@ from voices.domain.errors import (
     WorkerGoneError,
 )
 from voices.jobs.lane import Attempt, LaneInterruption
+from voices.jobs.latch import CANCELLED_BEFORE_CALL
 from voices.jobs.model import WaitCode
 from voices.spark import lane_setup as said
 from voices.spark.handover import DispatchClosed, Drain, HaltKind, HoldOff, NoticeFault, holds
@@ -288,6 +290,9 @@ class SlotLane(LaneHold):
         assert worker is not None
         self._look()
         watch = Watch(attempt, worker, self._memory, self._settings)
+        permitted = attempt.admit()  # After a cancel, nothing more is sent.
+        if permitted is None:
+            raise EngineStoppedError(CANCELLED_BEFORE_CALL if stands else said.CANCELLED_WAITING)
         try:
             with self._gate.dispatch(watch):
                 result = watch.run(send)
@@ -301,6 +306,8 @@ class SlotLane(LaneHold):
             if ending is None:
                 raise
             raise ending from error
+        finally:
+            attempt.withdraw(permitted)
         if watch.halted is not None:
             self._drop_worker()
             ending = self._halted(attempt, *watch.halted)

@@ -85,7 +85,7 @@ After any non-design ingress produces an audio file, both the CLI and the browse
 - `review_policy="record_guided"` covers guided recording and reuses the same transcript-review and save path without an extra minimum
 - `review_policy="record_free"` covers free recording and enforces the product minimum before transcript review is allowed
 - the only legal persistence step after review is `clone_reference_voice`, so `record` and `clone` save the same persisted voice kind
-- a browser review is a [job](jobs.md#kept-takes) whose take saves as a voice at most once. The save runs under the take lock and is recorded in the review's stage with its request's digest, so concurrent or repeated saves return the same voice, a different save is refused, and a failed save can be retried, after a Studio restart too
+- a browser review is a [job](studio-jobs.md#kept-takes) whose take saves as a voice at most once. The save runs under the take lock and is recorded in the review's stage with its request's digest, so concurrent or repeated saves return the same voice, a different save is refused, and a failed save can be retried, after a Studio restart too
 
 ### Browser uploads
 

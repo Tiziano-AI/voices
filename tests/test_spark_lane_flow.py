@@ -138,7 +138,7 @@ def test_cancelling_a_running_call_ends_the_worker_and_gives_the_grant_back(rig:
     job = attempt("design")
     lane.ensure_worker(job)
     pid = int(rig.calls("bind")[0]["args"][-2])
-    threading.Timer(0.3, job.cancelled.set).start()
+    threading.Timer(0.3, lambda: job.cancel()()).start()
 
     with pytest.raises(EngineStoppedError, match="cancelled"):
         lane.call(job, lambda: engine.design(text="Hello.", instruct="Warm.", language="English"))
@@ -175,7 +175,7 @@ def test_a_cancel_while_waiting_for_the_gpu_ends_the_wait_and_settles_the_grant(
 
     def cancel(call: dict[str, object]) -> None:
         if call["operation"] == "reserve":
-            job.cancelled.set()
+            job.cancel()()
 
     rig.host.after_call = cancel
     with pytest.raises(EngineStoppedError):

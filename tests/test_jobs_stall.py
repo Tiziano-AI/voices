@@ -153,27 +153,25 @@ def test_a_wait_is_shown_without_a_write_so_a_full_disk_cannot_end_the_lane_or_f
     assert store.refused == 0, "Showing the wait wrote nothing."
 
 
-def test_a_full_disk_while_the_lane_gets_a_worker_pauses_the_queue_once_the_stage_would_start(tmp_path, library):
-    def waits(attempt: Attempt) -> None:
-        attempt.wait("loading_model", "Loading the speech model.")
-
-    lane = FakeLane(before_worker=waits)
+def test_a_full_disk_pauses_the_queue_before_the_lane_gets_a_worker(tmp_path, library):
+    """A store that cannot record pauses the queue before it asks for a worker, so no GPU is held for a stage that
+    could not be recorded running."""
+    lane = FakeLane()
     engine = FakeEngine()
     jobs, store, _clock = filling_runner(tmp_path, engine, room=0, lane=lane)
     job = jobs.submit(RENDER, client_key="render")
     jobs.start()
     try:
         until(lambda: jobs.stall is not None)
-        shown = jobs.get(job.id)
-        assert shown.reason is not None and shown.reason.code == "loading_model", "The wait shows in the job."
-        assert [event[0] for event in lane.events] == ["ensure", "idle"], "The worker is ready; the pause idles it."
+        assert [event[0] for event in lane.events] == ["idle"], "No worker was asked for; the pause idles the lane."
+        assert jobs.get(job.id).state == "queued"
         store.free()
         assert jobs.wait(job.id, 10).state == "done"
         until(lambda: len(lane.named("idle")) == 2)
     finally:
         jobs.close()
 
-    assert [event[0] for event in lane.events] == ["ensure", "idle", "ensure", "call", "idle"]
+    assert [event[0] for event in lane.events] == ["idle", "ensure", "call", "idle"]
     assert len(engine.arguments("speak")) == 1
 
 

@@ -1,12 +1,13 @@
-"""The DGX Spark worker's speech engine: the four roles on ``cuda:0``, run by ``main.py`` only after ``open``.
+"""The DGX Spark worker's speech engine on ``cuda:0``, run by ``main.py`` only after ``open``.
 
-Only the standard library is imported here; Torch, NumPy and the model libraries are imported by name inside
-``open_engine`` and what it returns. ``docs/spark-worker.md`` owns how roles load and warm, the two loops, the
-sampling each result records and what is refused.
+Imports only the standard library at module load; Torch, NumPy and model libraries load inside ``open_engine``.
 """
 
+import hashlib
 import importlib.metadata as metadata
+import io
 import math
+import re
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -14,12 +15,20 @@ from importlib import import_module
 from typing import Any
 
 DEVICE = "cuda:0"
-SHORT, LONG = 1024, 2048  # The faster loop's talker caches, in positions: prompt plus frames.
-FRAMES_PER_TOKEN = 6  # Frames a line's text token may need when choosing the cache; speech takes about 3 to 5.
-MAX_NEW_TOKENS = 2048  # Frames either loop may generate: 164 s of speech at 12.5 frames a second.
+SHORT, LONG = 1024, 2048  # Faster talker cache sizes (prompt + frames).
+FRAMES_PER_TOKEN = 6
+MAX_NEW_TOKENS = 2048  # Max generated frames (~164 s at 12.5 Hz).
 ASR_MAX_NEW_TOKENS = 1024
-SILENT_PEAK = 1e-3  # -60 dBFS: audio that never reaches it holds no speech.
+SILENT_PEAK = 1e-3  # -60 dBFS floor.
+MAX_PEAK = 1.0
+MAX_PROMPTS = 8  # Bounded content-addressed clone-prompt cache.
 RATE_16K = 16_000
+_GPU_FAILURE = re.compile(
+    r"(?:CUDA error:|CUBLAS_STATUS_[A-Z0-9_]+|CUDNN_STATUS_[A-Z0-9_]+|CUSOLVER_STATUS_[A-Z0-9_]+|"
+    r"CURAND_STATUS_[A-Z0-9_]+|NCCL error|cudaError[A-Z][A-Za-z0-9_]*|"
+    r"CUDA out of memory|device-side assert|an illegal memory access)",
+    re.IGNORECASE,
+)
 SAMPLING: dict[str, Any] = {
     "do_sample": True,
     "temperature": 0.9,
@@ -27,36 +36,27 @@ SAMPLING: dict[str, Any] = {
     "top_p": 1.0,
     "repetition_penalty": 1.05,
 }
-SUBTALKER: dict[str, Any] = {
-    "do_sample": True,
-    "temperature": 0.9,
-    "top_k": 50,
-    "top_p": 1.0,
-}  # The code predictor's sampling.
+SUBTALKER: dict[str, Any] = {"do_sample": True, "temperature": 0.9, "top_k": 50, "top_p": 1.0}
 CONTROLS: dict[str, Any] = {"dtype": "bfloat16", "attention": "sdpa", "offline": True, "non_streaming_mode": True}
-# What a result's engine is made of, reported in ready.
 PACKAGES = (
     "torch nvidia-cudnn-cu13 transformers accelerate tokenizers safetensors huggingface-hub qwen-tts-hf "
     "faster-qwen3-tts numpy soundfile librosa"
 ).split()
-UNALIGNABLE = {"Japanese": "nagisa", "Korean": "soynlp"}  # Word splitters the aligner needs and the lock lacks.
+UNALIGNABLE = {"Japanese": "nagisa", "Korean": "soynlp"}
 TINY_TEXT, TINY_INSTRUCT, TINY_FRAMES = "Hi.", "A calm adult voice.", 32
 
 
 class Refused(Exception):
-    """A refusal in words; its ``code`` tells the worker whether to keep serving."""
-
     def __init__(self, code: str, text: str) -> None:
         super().__init__(text)
         self.code = code
 
 
 class _NoRoom(Exception):
-    """A prompt that leaves a talker cache too little room for the line's frames."""
+    pass
 
 
 def open_engine() -> "Engine":
-    """Import Torch and refuse unless it sees a CUDA GPU."""
     torch = import_module("torch")
     if not torch.cuda.is_available():
         raise RuntimeError("Torch in the speech engine's environment sees no CUDA GPU.")
@@ -64,13 +64,16 @@ def open_engine() -> "Engine":
 
 
 class Engine:
-    """The roles loaded so far in this worker, each on ``cuda:0``."""
-
     def __init__(self, torch: Any, np: Any) -> None:
         self.torch, self.np = torch, np
         self.speech: dict[str, Speech] = {}
         self.heard: dict[str, Heard] = {}
-        known = (getattr(torch.cuda, "OutOfMemoryError", None), getattr(torch, "AcceleratorError", None))
+        known = (
+            getattr(torch.cuda, "OutOfMemoryError", None),
+            getattr(torch, "AcceleratorError", None),
+            getattr(torch.cuda, "CudaError", None),
+            getattr(torch.cuda, "DeferredCudaCallError", None),
+        )
         self._gpu_errors = tuple(kind for kind in known if isinstance(kind, type))
 
     def identity(self) -> dict[str, object]:
@@ -108,7 +111,6 @@ class Engine:
         return {**facts, "gpu_allocated_bytes": int(torch.cuda.memory_allocated())}
 
     def _to_gpu(self, *modules: Any) -> tuple[float, float]:
-        """Clone each parameter and buffer out of the checkpoint's memory map, then move: when it began and ended."""
         started = time.monotonic()
         for module in modules:
             for tensor in (*module.parameters(), *module.buffers()):
@@ -122,9 +124,9 @@ class Engine:
         with self._gpu():
             return self.speech["design"].speak(text, language, {"instruct": instruct})
 
-    def clone(self, *, text: str, language: str, ref: str, ref_text: str) -> tuple[bytes, int, dict[str, Any]]:
+    def clone(self, *, text: str, language: str, ref: bytes, ref_text: str) -> tuple[bytes, int, dict[str, Any]]:
         with self._gpu():
-            return self.speech["base"].speak(text, language, {"ref_audio": ref, "ref_text": ref_text})
+            return self.speech["base"].clone(text, language, ref, ref_text)
 
     def recognize(self, *, audio: bytes, language: str) -> tuple[str, dict[str, Any]]:
         with self._gpu():
@@ -142,29 +144,28 @@ class Engine:
 
     @contextmanager
     def _gpu(self) -> Iterator[None]:
-        """A CUDA failure is ``cuda_fatal``, which ends the worker: its CUDA context may be unusable."""
         try:
             yield
         except Refused:
             raise
         except Exception as error:
-            if isinstance(error, self._gpu_errors) or "CUDA" in str(error):
+            if isinstance(error, self._gpu_errors) or (
+                isinstance(error, RuntimeError) and _GPU_FAILURE.search(str(error)) is not None
+            ):
                 raise Refused("cuda_fatal", f"The GPU failed during this call: {error}") from error
             raise
 
     def tone(self, rate: int, seconds: float) -> Any:
-        """A quiet 220 Hz tone for the warm-up calls."""
         np = self.np
         return (0.1 * np.sin(2 * np.pi * 220 * np.arange(int(rate * seconds)) / rate)).astype(np.float32)
 
 
 class Speech:
-    """VoiceDesign or Base on the GPU, generated by the faster loop or the stock one."""
-
     def __init__(self, engine: Engine, role: str, wrapper: Any, faster: bool) -> None:
         self.engine, self.role, self.wrapper = engine, role, wrapper
-        self.upsample = int(wrapper.model.speech_tokenizer.get_decode_upsample_rate())  # Samples per frame.
+        self.upsample = int(wrapper.model.speech_tokenizer.get_decode_upsample_rate())
         self.talkers: dict[int, Talker] = {}
+        self._prompts: dict[tuple[bytes, bytes], Any] = {}
         self.fast: Any = None
         if faster:
             bf16, code = engine.torch.bfloat16, wrapper.model.talker.code_predictor
@@ -174,16 +175,15 @@ class Speech:
             self.fast = import_module("faster_qwen3_tts").FasterQwen3TTS(
                 wrapper, predictor, self.talker(SHORT), device=DEVICE, dtype=bf16, max_seq_len=SHORT
             )
-            self.fast.warmup()  # Captures the predictor's and the short talker's CUDA graphs.
+            self.fast.warmup()
 
     def talker(self, limit: int) -> "Talker":
-        """The talker cache of ``limit`` positions, built when first needed."""
         if limit not in self.talkers:
             model, torch = self.wrapper.model, self.engine.torch
             graph = import_module("faster_qwen3_tts.talker_graph").TalkerGraph(
                 model.talker.model, model.config.talker_config, device=DEVICE, dtype=torch.bfloat16, max_seq_len=limit
             )
-            if self.fast is not None:  # Built after warm-up, which captured only the first one.
+            if self.fast is not None:
                 graph.capture(prefill_len=100, num_warmup=3)
             self.talkers[limit] = Talker(graph)
         return self.talkers[limit]
@@ -196,6 +196,20 @@ class Speech:
             voice = {"voice_clone_prompt": self.wrapper.create_voice_clone_prompt(ref_audio=reference, ref_text="Hi.")}
         self.once(TINY_TEXT, "English", TINY_FRAMES, voice)
 
+    def clone(self, text: str, language: str, ref: bytes, ref_text: str) -> tuple[bytes, int, dict[str, Any]]:
+        """Synthesize using only the verified ``ref`` bytes (never re-reading a path)."""
+        key = (hashlib.sha256(ref).digest(), hashlib.sha256(ref_text.encode("utf-8")).digest())
+        prompt = self._prompts.get(key)
+        if prompt is None:
+            padded = self._padded(ref)
+            prompt = self.wrapper.create_voice_clone_prompt(
+                ref_audio=padded, ref_text=ref_text, x_vector_only_mode=False
+            )
+            if len(self._prompts) >= MAX_PROMPTS:
+                self._prompts.pop(next(iter(self._prompts)))
+            self._prompts[key] = prompt
+        return self.speak(text, language, {"voice_clone_prompt": prompt})
+
     def speak(self, text: str, language: str, voice: dict[str, Any]) -> tuple[bytes, int, dict[str, Any]]:
         np = self.engine.np
         tokens = len(self.wrapper.processor.tokenizer(text)["input_ids"])
@@ -203,7 +217,8 @@ class Speech:
             audio, rate = self.once(text, language, MAX_NEW_TOKENS, voice)
             limit = prefill = None
             frames = round(audio.size / self.upsample)
-            cut = frames >= MAX_NEW_TOKENS
+            # In qwen-tts-hf prefill emits no codec frame, so hitting MAX_NEW_TOKENS yields MAX_NEW_TOKENS - 1 frames.
+            cut = frames >= MAX_NEW_TOKENS - 1
         else:
             audio, rate, limit, prefill = self._fitted(text, language, voice, tokens)
             frames = round(audio.size / self.upsample)
@@ -221,6 +236,10 @@ class Speech:
         peak = float(np.max(np.abs(audio)))
         if peak < SILENT_PEAK:
             raise Refused("output_refused", "The speech engine produced only silence for this line.")
+        if peak > MAX_PEAK:
+            raise Refused(
+                "output_refused", f"The speech engine produced out-of-range audio (peak {peak:.3f} exceeds 1.0)."
+            )
         loop = "stock" if self.fast is None else "faster"
         facts: dict[str, Any] = {"loop": loop, **self.engine.facts(), **SAMPLING, "seed": None}
         facts |= {f"subtalker_{key}": value for key, value in SUBTALKER.items()}
@@ -230,8 +249,6 @@ class Speech:
         return audio.astype("<f4").tobytes(), rate, facts
 
     def _fitted(self, text: str, language: str, voice: dict[str, Any], tokens: int) -> tuple[Any, int, int, int]:
-        """Generate with the short talker cache if the prompt leaves room for the line, else, or once if it cut the
-        line off, with the long one."""
         short = self.talker(SHORT)
         short.room = tokens * FRAMES_PER_TOKEN
         self.fast.talker_graph = short
@@ -255,7 +272,6 @@ class Speech:
         return audio, rate, LONG, long.prefill
 
     def once(self, text: str, language: str, cap: int, voice: dict[str, Any]) -> tuple[Any, int]:
-        """One generation of up to ``cap`` frames: the mono float32 samples and their rate."""
         call: dict[str, Any] = {"text": text, "language": language, "max_new_tokens": cap, **SAMPLING}
         call["non_streaming_mode"] = True
         if self.fast is not None:
@@ -269,24 +285,27 @@ class Speech:
             if self.role == "design":
                 wavs, rate = self.wrapper.generate_voice_design(**call, **voice)
             else:
-                if "ref_audio" in voice:  # As the faster loop does: 0.5 s of silence after the reference.
-                    voice = {**voice, "ref_audio": self._padded(voice["ref_audio"])}
                 wavs, rate = self.wrapper.generate_voice_clone(**call, **voice, x_vector_only_mode=False)
         if len(wavs) != 1:
             raise RuntimeError(f"the speech model returned {len(wavs)} takes for one line")
-        return self.engine.np.asarray(wavs[0], dtype=self.engine.np.float32).reshape(-1), int(rate)
+        raw = self.engine.np.asarray(wavs[0], dtype=self.engine.np.float32)
+        if raw.ndim == 1:
+            audio = raw
+        elif raw.ndim == 2 and 1 in raw.shape:
+            audio = raw.reshape(-1)
+        else:
+            raise Refused("output_refused", f"The speech engine produced non-mono audio with shape {tuple(raw.shape)}.")
+        return audio, int(rate)
 
-    def _padded(self, path: str) -> tuple[Any, int]:
+    def _padded(self, ref: bytes) -> tuple[Any, int]:
         np = self.engine.np
-        audio, rate = import_module("soundfile").read(path, dtype="float32", always_2d=False)
+        audio, rate = import_module("soundfile").read(io.BytesIO(ref), dtype="float32", always_2d=False)
         if audio.ndim > 1:
             audio = audio.mean(axis=1)
         return np.concatenate([audio, np.zeros(int(0.5 * rate), dtype=np.float32)]), int(rate)
 
 
 class Talker:
-    """A talker cache that notes each prompt's length and turns away one leaving less than ``room`` frames."""
-
     def __init__(self, graph: Any) -> None:
         self.graph, self.room, self.prefill = graph, 0, 0
 
@@ -301,8 +320,6 @@ class Talker:
 
 
 class Heard:
-    """Speech recognition or the forced aligner on the GPU, with its processor."""
-
     def __init__(self, engine: Engine, role: str, model: Any, processor: Any) -> None:
         self.engine, self.role, self.model, self.processor = engine, role, model, processor
 
@@ -327,7 +344,6 @@ class Heard:
         return transcript, {**facts, "max_new_tokens": ASR_MAX_NEW_TOKENS, "new_tokens": tokens}
 
     def _generate(self, audio: Any, language: str, cap: int) -> tuple[Any, bool]:
-        """Up to ``cap`` tokens after the prompt, and whether the model ended them itself."""
         torch = self.engine.torch
         request = self.processor.apply_transcription_request(audio=audio, language=language, sampling_rate=RATE_16K)
         inputs = request.to(DEVICE, torch.bfloat16)

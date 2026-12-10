@@ -124,9 +124,9 @@ class FakeEngine:
         _log("design", text=text, instruct=instruct, language=language)
         return _speech(_fault("design"))
 
-    def clone(self, *, text: str, language: str, ref: str, ref_text: str) -> tuple[object, object, dict[str, object]]:
-        heard = hashlib.sha256(Path(ref).read_bytes()).hexdigest()
-        _log("clone", text=text, language=language, ref=ref, ref_text=ref_text, ref_read_sha256=heard)
+    def clone(self, *, text: str, language: str, ref: bytes, ref_text: str) -> tuple[object, object, dict[str, object]]:
+        heard = hashlib.sha256(ref).hexdigest()
+        _log("clone", text=text, language=language, ref_len=len(ref), ref_text=ref_text, ref_read_sha256=heard)
         samples, rate, facts = _speech(_fault("clone"))
         return samples, rate, {**facts, "ref_read_sha256": heard}
 

@@ -112,8 +112,8 @@ def test_each_call_writes_or_reads_only_its_named_files_and_echoes_what_it_consu
     request = clone(11, "copy", reference)
     reply = child.ask(request)
     assert (reply["ref_sha256"], reply["ref_text_sha256"]) == (request["ref_sha256"], request["ref_text_sha256"])
-    assert reply["facts"]["ref_read_sha256"] == sha256(reference)  # The engine read the verified file.
-    assert engine_log(worker_root)[-1]["ref"] == str(worker_root.resolve() / "refs" / request["ref"])
+    assert reply["facts"]["ref_read_sha256"] == sha256(reference)  # The engine received the verified bytes.
+    assert engine_log(worker_root)[-1]["ref_len"] == len(reference)
 
     hear = call_dir(worker_root, "hear")
     audio = float32(16_000)
@@ -279,3 +279,29 @@ def test_a_worker_whose_root_others_can_enter_exits_before_hello(spawn, worker_r
     child = spawn()
     assert child.finish() == protocol.EXIT_USAGE
     assert "private" in child.stderr()
+
+
+def test_clone_passes_verified_bytes_immune_to_post_read_file_replacement(worker_root):
+    from voices.spark_worker import main as worker_main
+
+    original = b"RIFF original verified wav bytes"
+    ref_path = worker_root / "refs" / f"ref-{sha256(original)}.wav"
+    ref_path.write_bytes(original)
+    call_dir(worker_root, "swap")
+    seen: list[object] = []
+
+    class _StubEngine:
+        def clone(self, *, text: str, language: str, ref: bytes, ref_text: str) -> tuple[bytes, int, dict[str, object]]:
+            ref_path.write_bytes(b"TAMPERED AFTER VERIFICATION")
+            seen.append(ref)
+            return float32(160), 24_000, {}
+
+    root_fd = os.open(worker_root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        worker = worker_main.Worker(_StubEngine(), worker_main.Frames(-1), root_fd)  # type: ignore[arg-type]
+        worker.loaded.add("base")
+        reply = protocol.decode(worker.clone(clone(1, "swap", original)))
+    finally:
+        os.close(root_fd)
+    assert reply["ok"] is True and reply["ref_sha256"] == sha256(original)
+    assert seen == [original] and isinstance(seen[0], bytes)

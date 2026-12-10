@@ -86,8 +86,8 @@ class Engine(Protocol):
 
     def design(self, *, text: str, instruct: str, language: str) -> tuple[bytes, int, Mapping[str, Fact]]: ...
 
-    def clone(self, *, text: str, language: str, ref: str, ref_text: str) -> tuple[bytes, int, Mapping[str, Fact]]:
-        """Speak in the voice of the reference WAV at absolute path ``ref``, named by its content's SHA-256."""
+    def clone(self, *, text: str, language: str, ref: bytes, ref_text: str) -> tuple[bytes, int, Mapping[str, Fact]]:
+        """Speak in the voice of the SHA-256-verified reference WAV bytes ``ref``."""
         ...
 
     def recognize(self, *, audio: bytes, language: str) -> tuple[str, Mapping[str, Fact]]:

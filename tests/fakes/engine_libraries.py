@@ -82,6 +82,10 @@ class Libraries:
             audio[:] = 0.0
         elif self.take == "nan":
             audio[3] = np.nan
+        elif self.take == "over_range":
+            audio[3] = 1.25
+        elif self.take == "stereo":
+            audio = np.stack([audio, audio], axis=1)
         return [audio], RATE
 
 
@@ -277,8 +281,12 @@ def _inference_mode() -> Iterator[None]:
         _current.inference = False
 
 
-def _read(path: str, **options: Any) -> tuple[np.ndarray, int]:
-    _current.log("soundfile.read", path=path, **options)
+def _read(source: object, **options: Any) -> tuple[np.ndarray, int]:
+    if hasattr(source, "read"):
+        data = source.read()  # type: ignore[union-attr]
+        _current.log("soundfile.read", data=data, **options)
+    else:
+        _current.log("soundfile.read", path=source, **options)
     return np.full(48_000, 0.1, dtype=np.float32), RATE
 
 

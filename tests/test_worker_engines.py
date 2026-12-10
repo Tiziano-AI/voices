@@ -170,20 +170,29 @@ def test_a_design_call_sends_exact_settings_and_returns_float32_samples_with_the
     }  # fmt: skip
 
 
-def test_a_clone_call_pads_its_reference_with_half_a_second_of_silence_in_either_loop(libs):
-    ref = "/worker/refs/ref-" + "b" * 64 + ".wav"
-    _, _, faster = opened(libs, "base").clone(text="Say it.", language="Italian", ref=ref, ref_text="Words.")
-    expected = {**FASTER, "text": "Say it.", "language": "Italian", "ref_audio": ref, "ref_text": "Words."}
-    assert libs.args("faster.clone") == [{**expected, "xvec_only": False, "append_silence": True}]
-    assert (faster["loop"], faster["append_silence"]) == ("faster", True)
-    _, _, stock = opened(libs, "base", "stock").clone(text="Say it.", language="Italian", ref=ref, ref_text="Words.")
-    assert libs.args("soundfile.read") == [{"path": ref, "dtype": "float32", "always_2d": False}]
-    [call] = libs.args("stock.clone")
-    padded, rate = call.pop("ref_audio")
+def test_a_clone_call_decodes_verified_bytes_and_pads_with_half_a_second_of_silence_in_either_loop(libs):
+    ref = b"RIFF-verified-reference-wav"
+    base_fast = opened(libs, "base")
+    _, _, faster = base_fast.clone(text="Say it.", language="Italian", ref=ref, ref_text="Words.")
+    assert libs.args("soundfile.read") == [{"data": ref, "dtype": "float32", "always_2d": False}]
+    [made] = libs.args("create_voice_clone_prompt")
+    padded, rate = made.pop("ref_audio")
     assert rate == 24_000 and padded.size == 48_000 + 12_000
     assert np.all(padded[:48_000] == np.float32(0.1)) and not padded[48_000:].any()
+    assert made == {"ref_text": "Words.", "x_vector_only_mode": False}
+    expected = {**FASTER, "text": "Say it.", "language": "Italian", "voice_clone_prompt": ["prompt"]}
+    assert libs.args("faster.clone") == [{**expected, "xvec_only": False, "append_silence": True}]
+    assert (faster["loop"], faster["append_silence"]) == ("faster", True)
+    # Repeat with identical verified bytes reuses the content-addressed prompt cache without re-decoding.
+    libs.calls.clear()
+    base_fast.clone(text="Again.", language="Italian", ref=ref, ref_text="Words.")
+    assert libs.args("soundfile.read") == [] and libs.args("create_voice_clone_prompt") == []
+
+    _, _, stock = opened(libs, "base", "stock").clone(text="Say it.", language="Italian", ref=ref, ref_text="Words.")
+    assert libs.args("soundfile.read") == [{"data": ref, "dtype": "float32", "always_2d": False}]
+    [call] = libs.args("stock.clone")
     assert call == {
-        "text": "Say it.", "language": "Italian", "ref_text": "Words.", "x_vector_only_mode": False,
+        "text": "Say it.", "language": "Italian", "voice_clone_prompt": ["prompt"], "x_vector_only_mode": False,
         "non_streaming_mode": True, "max_new_tokens": 2048, **TALKER, **STOCK_SUBTALKER,
     }  # fmt: skip
     assert (stock["loop"], stock["append_silence"], stock["max_seq_len"], stock["prefill_tokens"]) == (
@@ -225,6 +234,8 @@ def test_a_line_the_short_cache_cuts_off_after_all_is_generated_again_with_the_l
         ("one_sample", Line(), "output_refused", "produced no speech"),
         ("silent", Line(), "output_refused", "only silence"),
         ("nan", Line(), "output_refused", "samples that are not numbers"),
+        ("over_range", Line(), "output_refused", "out-of-range audio"),
+        ("stereo", Line(), "output_refused", "non-mono audio"),
         ("speech", Line(50, 5000), "output_refused", "too long for one take"),  # Cut at the long cache's end.
         ("speech", Line(2047, 5), "input_refused", "too long for the speech engine to start"),
     ],
@@ -239,12 +250,13 @@ def test_speech_that_cannot_be_used_is_refused_in_words_and_the_worker_keeps_ser
 
 def test_the_stock_loop_refuses_a_line_cut_at_its_frame_cap_and_keeps_one_ended_just_before(libs):
     engine = opened(libs, "design", "stock")
-    libs.lines = {"Good morning to you.": Line(20, 2047)}
-    assert design(engine)[2]["frames"] == 2047
-    libs.lines = {"Good morning to you.": Line(20, 5000)}
-    with pytest.raises(engines.Refused, match="stopped after 164 s of speech") as refused:
-        design(engine)
-    assert protocol.engine_code(refused.value) == "output_refused"
+    libs.lines = {"Good morning to you.": Line(20, 2046)}
+    assert design(engine)[2]["frames"] == 2046
+    for capped in (2047, 5000):  # Prefill emits no codec frame, so hitting 2048 steps yields 2047 frames.
+        libs.lines = {"Good morning to you.": Line(20, capped)}
+        with pytest.raises(engines.Refused, match="stopped after 164 s of speech") as refused:
+            design(engine)
+        assert protocol.engine_code(refused.value) == "output_refused"
 
 
 def test_recognition_hears_the_audio_alone_within_its_cap_and_refuses_a_transcript_cut_at_it(libs):
@@ -297,6 +309,10 @@ def test_japanese_and_korean_alignment_are_refused_before_the_aligner_is_touched
         (OutOfMemoryError("CUDA out of memory."), "cuda_fatal"),
         (AcceleratorError("an illegal memory access was encountered"), "cuda_fatal"),
         (RuntimeError("CUDA error: device-side assert triggered"), "cuda_fatal"),
+        (RuntimeError("CUBLAS_STATUS_EXECUTION_FAILED when calling cublasGemmEx"), "cuda_fatal"),
+        (RuntimeError("CUDNN_STATUS_INTERNAL_ERROR"), "cuda_fatal"),
+        (ValueError("CUDA option is invalid for this voice"), None),
+        (RuntimeError("Please check the CUDA documentation"), None),
         (ValueError("Loaded model does not support voice design generation"), None),
     ],
 )

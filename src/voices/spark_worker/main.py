@@ -171,8 +171,8 @@ class Frames:
 class Worker:
     """Answers requests after ``open``, one at a time, with the roles loaded so far."""
 
-    def __init__(self, engine: protocol.Engine, out: Frames, root: int, root_path: str) -> None:
-        self.engine, self.out, self.root, self.root_path = engine, out, root, root_path
+    def __init__(self, engine: protocol.Engine, out: Frames, root: int) -> None:
+        self.engine, self.out, self.root = engine, out, root
         self.loaded: set[str] = set()
         self.started = 0.0
         self.handlers: dict[str, Callable[[Frame], bytes]] = {
@@ -271,14 +271,14 @@ class Worker:
         with self._attempt(request) as attempt:
             refs = _open(protocol.REFS, _DIRECTORY, self.root, "input_unusable", "references folder")
             try:
-                _read(request["ref"], refs, request["ref_sha256"], "reference")
+                ref_bytes = _read(request["ref"], refs, request["ref_sha256"], "reference")
             finally:
                 os.close(refs)
             attempt.reserve()
             output = self.engine.clone(
                 text=request["text"],
                 language=request["language"],
-                ref=os.path.join(self.root_path, protocol.REFS, request["ref"]),
+                ref=ref_bytes,
                 ref_text=request["ref_text"],
             )
             echoes = {"ref_sha256": request["ref_sha256"], "ref_text_sha256": request["ref_text_sha256"]}
@@ -338,7 +338,6 @@ def _run(out: Frames, stream: BinaryIO, root: int) -> int:
     except protocol.FrameError as error:
         out.fatal("bad_frame", str(error))
         return protocol.EXIT_BAD_FRAME
-    root_path = os.getcwd()
     try:
         engine, ready = _open_engine(sys.argv[1], request["grant"])
     except Exception as error:
@@ -346,7 +345,7 @@ def _run(out: Frames, stream: BinaryIO, root: int) -> int:
         out.fatal("engine_unavailable", f"{type(error).__name__}: {error}")
         return protocol.EXIT_ENGINE_UNAVAILABLE
     out.send(ready)
-    return Worker(engine, out, root, root_path).serve(stream)
+    return Worker(engine, out, root).serve(stream)
 
 
 def main() -> int:

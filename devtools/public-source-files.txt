@@ -124,6 +124,8 @@ src/voices/runtime_identity.py
 src/voices/spark/__init__.py
 src/voices/spark/grant.py
 src/voices/spark/slot_cli.py
+src/voices/spark/worker_process.py
+src/voices/spark/worker_root.py
 src/voices/spark_worker/__init__.py
 src/voices/spark_worker/engines.py
 src/voices/spark_worker/main.py
@@ -156,6 +158,7 @@ tests/fakes/engine.py
 tests/fakes/fake_engines.py
 tests/fakes/fake_gpu_slot.py
 tests/fakes/lane.py
+tests/fakes/rogue_worker.py
 tests/fakes/slot_host.py
 tests/fixtures/LICENSE.Apache-2.0
 tests/fixtures/NOTICE.md
@@ -230,6 +233,8 @@ tests/test_timestamps.py
 tests/test_transcription.py
 tests/test_worker_main.py
 tests/test_worker_paths.py
+tests/test_worker_process.py
+tests/test_worker_process_rogue.py
 tests/test_worker_protocol.py
 tests/ui_test_server.py
 tests/worker_child.py

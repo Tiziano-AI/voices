@@ -3,6 +3,7 @@
 Like the real engines module it imports only the standard library, never Voices, and stays valid Python 3.14. It
 reads what to do from `fake-engine.json` in the worker's root (its working directory), when present, and appends
 one JSON line per event to `fake-engine.log` there, so a test sees what reached the engine and in which order.
+Its `imported` line also records the worker's process ids, umask, environment and open descriptors as it runs.
 Every plan key is optional:
 
 - `noisy`: print to stdout, through Python and straight to fd 1, at import, at open and in every call.
@@ -45,12 +46,27 @@ def _noise(where: str) -> None:
         os.write(1, f"fake engine fd 1 noise at {where}\n".encode())
 
 
+def _descriptors() -> list[list[int]]:
+    """Every descriptor open below 1024 as `[fd, device, inode]`: the worker's own and any it inherited."""
+    found: list[list[int]] = []
+    for fd in range(1024):
+        try:
+            info = os.fstat(fd)
+        except OSError:
+            continue
+        found.append([fd, info.st_dev, info.st_ino])
+    return found
+
+
 _IMPORTED = sorted({name.partition(".")[0] for name in sys.modules})
 # Where each module the interpreter does not list as standard library came from, when it has a file.
 _ORIGINS = {
     name: getattr(sys.modules[name], "__file__", None) for name in _IMPORTED if name not in sys.stdlib_module_names
 }
-_log("imported", modules=_IMPORTED, origins=_ORIGINS)
+_UMASK = os.umask(0o077)
+os.umask(_UMASK)
+_PROCESS = {"pid": os.getpid(), "pgid": os.getpgid(0), "ppid": os.getppid(), "umask": _UMASK, "fds": _descriptors()}
+_log("imported", modules=_IMPORTED, origins=_ORIGINS, environ=dict(os.environ), **_PROCESS)
 _noise("import")
 time.sleep(float(str(_PLAN.get("import_sleep", 0))))
 

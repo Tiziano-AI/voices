@@ -13,11 +13,13 @@ Its three files ship in the Voices wheel under `voices/spark_worker/` but run on
 
 All three import only the standard library at import time, never `voices.*`, and stay valid Python 3.14: Ruff and
 basedpyright check that folder as 3.14 while the package is 3.15. Importing them as package modules has no effect.
+The service's side, `voices.spark.worker_process`, is [below](#the-service-side).
 
 ## Start
 
 The service runs `<engine python> -I -B <voices>/spark_worker/main.py <voices>/spark_worker/engines.py` directly
-(no shell or launcher), in its own process group, with the worker's root as working directory. The worker refuses
+(no shell or launcher), in its own process group, with the worker's root as working directory
+([how](#the-service-side)). The worker refuses
 to start, exit status 2 before any frame, without `-I` and `-B`, without the engines module as its one absolute
 argument, or when its root is not owned by its user with no group or other access. `-I` keeps the `voices`
 package and the user's site off the import path; that is why siblings are loaded by path.
@@ -99,3 +101,44 @@ Torch only inside `open_engine` and what that returns.
 `tests/fakes/fake_engines.py` is a standard-library engines module for tests: driven by `fake-engine.json` in the
 worker's root, it prints noise, sleeps, refuses, dies mid-call, ignores SIGTERM or returns malformed output on
 demand, and logs every event to `fake-engine.log` there.
+
+## The service side
+
+`voices.spark.worker_process` starts, asks and ends the worker for the lane; nothing else in the service signals or
+reaps a worker. `voices.spark.worker_root` owns the worker's folder (`prepare_root`) and environment
+(`worker_environment`).
+
+- `spawn(python, main, engines, root, lock_fd, *, stderr=None, hello_within=10, grace=2)` makes `root` and its
+  `home`, `cache`, `tmp`, `calls` and `refs` folders private (mode 0700) where missing, and refuses a link, another
+  owner or another mode with `SparkStateError`. It execs `python` as an argument vector: a direct child leading its
+  own process group, in `root`, with umask 077, stderr on `stderr` (the service's own when None) and no descriptor
+  but the standard three and `lock_fd`, the service lock, which must be close-on-exec in the service. It returns
+  once a `hello` from that very process and group arrives within `hello_within` seconds, barrier still closed; the
+  lane binds its `pid`.
+- The environment is exactly `worker_environment(root)`: `HOME`, `XDG_CACHE_HOME` and `TMPDIR` in the root,
+  `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, `LC_ALL=C.UTF-8`. Nothing of the service's environment reaches the
+  engine; macOS adds `__CF_USER_TEXT_ENCODING` to every process.
+- `open(grant, timeout=120)` sends the one `open` and returns `ready`. The lane calls it only after the host has bound
+  this worker to the grant; nothing else sends `open`.
+- `request(frame, timeout)` numbers a request (ids rise from 1), checks it as the worker will, sends it and returns
+  its reply within `timeout` seconds: a result, or a refusal after which the worker keeps serving. Requests go one
+  at a time.
+- `stop(deadline)` sends SIGTERM to the worker's process group, SIGKILL after the grace (at once when only 3 s are
+  left before `deadline`, a `time.monotonic` value) and reaps it, returning its status. It signals only the worker it
+  started while that worker is unreaped, under the lock its reaping takes, so a reaped worker, or one reaped by
+  anything else, is never signalled again. Any thread may call it; an exchange under way then ends with its account.
+
+Anything else ends the worker and raises; nothing abnormal comes back as a reply:
+
+| Raised | `ending` | When |
+| --- | --- | --- |
+| `WorkerGoneError`: reaped, it holds no GPU memory | `not_started` | The interpreter could not be executed. |
+| | `exited` | It closed its pipe and exited within the grace: `status` is its exit status (3 to 7 [above](#codes-and-exits)) or minus the signal that ended it; after a fatal reply or event, `fatal_code` and `detail` are its code and words. |
+| | `stopped` | `stop` ended it. |
+| | `broke_protocol` | A hello from another process or group, a frame breaking the protocol, a reply to another request, a second answer, output while nothing was asked, or a closed pipe or fatal answer without exiting: ended as by `stop`. |
+| | `overdue` | No hello, `ready` or reply in its time: ended as by `stop`. |
+| `WorkerExitAmbiguousError` | | Still not reaped at the deadline, or reaped by something else in this process. Its `stop` tries again. |
+
+The lane releases a grant only once `status` is set, keeps the grant recorded and starts no other worker while an
+exit is ambiguous, and sends `open` only after a validated bind. The errors' messages are for a person, such as "The
+speech engine did not answer within 600 s, so Voices stopped it."

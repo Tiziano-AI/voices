@@ -25,7 +25,6 @@ Python manifests/lock and `web/package.json`/`web/pnpm-lock.yaml` own dependency
 - `voices.runtime_identity.RuntimeIdentity` owns runtime/source provenance. The digest covers installed Python bytes observed before generation, not Git or previously imported bytecode. Package identity covers the home's selected dependencies, not the whole environment. Historical unknowns remain unknown.
 - Typer vendors Click: `cli_entrypoint` handles Typer's actual exception classes, not unrelated standalone Click classes. `cli_json`/`cli_support` separate JSON stdout from diagnostics.
 - Native pnpm `packageManager` and `devEngines.runtime` select the web runtime without replacing ambient tools.
-- `ffmpeg_audio` owns FFmpeg capture; `useRecorder` owns browser capture.
 - Free CLI capture has one lexical owner, `ffmpeg_audio.free_recording`: cooperative stop, forced retirement when necessary, child collection and pipe closure precede every exit. EOF/interrupt abort only after cleanup; a forced or failed stop never enters review. Guided capture retains `subprocess.run` ownership.
 ## Boundary owners
 
@@ -47,7 +46,7 @@ Python manifests/lock and `web/package.json`/`web/pnpm-lock.yaml` own dependency
 | Audio adapter | `voices.adapter.ffmpeg_audio` | Owns import normalization, bounded upload decoding and FFmpeg microphone capture. |
 | Stores | `voices.store.{library_store,output_store,publication}` | Read and locate schema-v2 voices and renders; `publication` makes every write and delete. |
 | Workflows | `voices.workflow.{design_voice,clone_voice,synthesize_voice,align_speech,transcribe_speech}` | Own design, clone review/save (uploads via the bounded decoder), synthesis, supplied-text alignment, and independent audio-only recognition. |
-| Spark worker | `voices.spark_worker.{protocol,main,engines}` | The DGX Spark's one Torch process: stdlib-only CPython 3.14 files run by path, never importing Voices. [Protocol v1](docs/spark-worker.md) owns its barrier, frames, files and exits. |
+| Spark worker | `voices.spark_worker.{protocol,main,engines}`, `voices.spark.worker_{process,root}` | The DGX Spark's one Torch process: stdlib-only CPython 3.14 run by path, never importing Voices, which the service starts, asks and ends. [Worker](docs/spark-worker.md) owns its barrier, frames, files, exits and supervision. |
 | Spark GPU slot | `voices.spark.{slot_cli,grant}` | One bounded `serve.py gpu-slot` call as owner `voices` gives an exact typed reply or `SlotUncertain`, never an admit or release. A grant is recorded before its first ask and removed only on `released`. [GPU slot](docs/spark-slot.md) owns the contract. |
 | Jobs | `voices.jobs.{model,kind,stages,review,takes,store,book,runner,lane}` | Each home's one FIFO queue, one stage at a time on its `Engine` (on a Spark through a `Lane`). Speech references are captured at submit; each stage publishes once as `<job>.<stage>`, a kept take once per purpose. [Jobs](docs/jobs.md) owns states, cancel, takes and recovery. |
 | Operator skill | `skills/voices-local-studio` | One canonical skill for portable/Claude plugins and explicit standalone sync; dev/release proof stays in docs/devtools. |

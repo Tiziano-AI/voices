@@ -138,11 +138,25 @@ def test_a_number_python_declines_to_read_is_named_truthfully(tmp_path):
         load_prompts(prompt_file, default_text="Hello.", default_language="English")
 
 
-def test_a_deeply_nested_id_without_a_name_is_an_invalid_entry(tmp_path):
-    """The default name is derived from a string id only, so a nested id reaches validation instead of str()."""
+@pytest.mark.parametrize("depth", range(20_000, 100_001, 10_000))
+def test_a_deeply_nested_id_without_a_name_is_refused_in_plain_words(tmp_path, depth):
+    """The default name is derived from a string id only, so a nested id reaches validation instead of str().
+
+    How deep an interpreter build parses, and how deep it prints, differ between builds of one Python version, so
+    no single depth proves this everywhere: each depth that parses here must reach validation, and one that does
+    not parse is refused as too deep. A name derived through str() would escape as RecursionError at a depth
+    that parses and does not print.
+    """
+    nested = "[" * depth + "]" * depth
+    try:
+        json.loads(nested)
+    except RecursionError:
+        refusal = r"^Malformed JSON on line 1: nested too deeply\.$"
+    else:
+        refusal = "^Line 1: invalid prompt entry"
     prompt_file = tmp_path / "prompts.jsonl"
-    prompt_file.write_text('{"id":' + "[" * 100_000 + "]" * 100_000 + ',"instruct":"x"}\n', encoding="utf-8")
-    with pytest.raises(InvalidPromptFileError, match="^Line 1: invalid prompt entry"):
+    prompt_file.write_text('{"id":' + nested + ',"instruct":"x"}\n', encoding="utf-8")
+    with pytest.raises(InvalidPromptFileError, match=refusal):
         load_prompts(prompt_file, default_text="Hello.", default_language="English")
 
 

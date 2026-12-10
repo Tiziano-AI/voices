@@ -1,5 +1,6 @@
-"""The Studio's work that is not engine work: reading the library, parsing a prompt pack, decoding an upload into
-a take, publishing a take once (a preview exported, a reviewed recording saved as a voice) and deleting a voice.
+"""The Studio's work that is not engine work: reading the library and the outputs, parsing a prompt pack, decoding
+an upload into a take or into the audio a recognition reads, publishing a take once (a preview exported, a reviewed
+recording saved as a voice), saving a reviewed take sent as a file, and deleting a voice.
 
 Engine work is queued as jobs (``voices.jobs``); this module reaches it only through the runner it is given.
 """
@@ -12,7 +13,7 @@ from pathlib import Path
 from fastapi import UploadFile
 
 from voices import config
-from voices.domain.contracts import VoiceRecord
+from voices.domain.contracts import VoiceRecord, require_non_empty_text
 from voices.domain.errors import (
     InvalidInputError,
     InvalidOutputEntryError,
@@ -20,8 +21,10 @@ from voices.domain.errors import (
     JobNotFoundError,
 )
 from voices.edge.contracts import (
+    CloneFileForm,
     CloneReviewForm,
     CloneSaveRequest,
+    HeardForm,
     PromptPackForm,
     PromptPackRow,
     RenderArtifact,
@@ -32,16 +35,25 @@ from voices.edge.job_views import output_artifact
 from voices.edge.storage import StudioSpool
 from voices.jobs.kind import parse_stage
 from voices.jobs.model import Job, JsonObject
+from voices.jobs.recognition import AlignJob, TranscribeJob
 from voices.jobs.review import ReviewJob, ReviewStageOutput
 from voices.jobs.runner import JobRunner
 from voices.jobs.stages import VoiceToSave, publish_speech, save_voice
 from voices.jobs.store import sha256
 from voices.jobs.takes import Purpose, TakeIntent
 from voices.store import publication
-from voices.store.library_store import list_voice_records, load_voice_record, load_voice_snapshot, voice_save_outcome
+from voices.store.library_store import (
+    list_voice_records,
+    load_voice_record,
+    load_voice_snapshot,
+    require_voice_save,
+    voice_save_outcome,
+)
+from voices.store.output_store import list_output_artifacts, output_artifact_for_name
 from voices.util.prompt_loader import load_prompts
 from voices.util.slug import display_name_from_voice_id
-from voices.workflow.clone_voice import decode_upload_take, prepare_clone_voice
+from voices.workflow.clone_voice import clone_reference_voice, decode_upload_take, prepare_clone_voice
+from voices.workflow.transcribe_speech import decode_upload_16k
 
 MISSING_TXT_SHARED_TEXT = "A .txt prompt pack needs Shared text: every row uses it as its reference text."
 EXPORTED_ELSEWHERE = "This take was already exported."
@@ -106,10 +118,11 @@ def load_voice_detail(library: Path, voice_id: str) -> VoiceDetail:
     return detail_from_record(load_voice_record(library, voice_id))
 
 
-def _write_upload(upload: UploadFile, destination: Path) -> None:
-    """Copy one parsed upload into its attempt folder, refusing more than the upload cap."""
+def _write_upload(upload: UploadFile, destination: Path) -> str:
+    """Copy one parsed upload into its attempt folder, refusing more than the upload cap; return its digest."""
     upload.file.seek(0)
     total_bytes = 0
+    digest = hashlib.sha256()
     with destination.open("wb") as output_file:
         while chunk := upload.file.read(1_048_576):
             total_bytes += len(chunk)
@@ -117,6 +130,8 @@ def _write_upload(upload: UploadFile, destination: Path) -> None:
                 max_upload_mib = config.MAX_UPLOAD_BYTES // (1024 * 1024)
                 raise InvalidInputError(f"Upload exceeds the {max_upload_mib} MiB local limit.")
             output_file.write(chunk)
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def parse_prompt_pack(context: StudioContext, upload: UploadFile, form: PromptPackForm) -> list[PromptPackRow]:
@@ -164,6 +179,83 @@ def decode_review_upload(context: StudioContext, upload: UploadFile, form: Clone
         fallback_name=fallback_name,
     )
     return request, take.wav
+
+
+def decode_heard_upload(
+    context: StudioContext, upload: UploadFile, form: HeardForm, kind: str
+) -> tuple[TranscribeJob | AlignJob, bytes]:
+    """Decode one uploaded clip into the 16 kHz WAV a ``transcribe`` or ``align`` job reads, and the job's request.
+
+    The model pin and the text are checked first, so a request the job would refuse decodes nothing. The upload
+    lives only in its attempt folder for this request; the job keeps its name, its digest and the decoded WAV.
+    """
+    revision = form.model_revision
+    if kind == "transcribe" and revision is None:
+        raise InvalidInputError("Transcription requires an explicit ASR model revision.")
+    context.runner.context.engine.model("asr" if kind == "transcribe" else "align", revision)
+    if kind == "align":
+        require_non_empty_text("Text", form.text or "")
+    name = Path(upload.filename or "audio").name
+    with context.spool.attempt() as attempt:
+        source = attempt / "upload"
+        digest = _write_upload(upload, source)
+        wav = decode_upload_16k(upload=source, workdir=attempt)
+    decoded, language, text = sha256(wav), form.language, form.text or ""
+    if kind == "transcribe" and revision is not None:
+        heard = TranscribeJob(
+            audio_name=name, audio_sha256=digest, input_sha256=decoded, language=language, model_revision=revision
+        )
+        return heard, wav
+    aligned = AlignJob(
+        audio_name=name,
+        audio_sha256=digest,
+        input_sha256=decoded,
+        language=language,
+        text=text,
+        model_revision=revision,
+    )
+    return aligned, wav
+
+
+def save_clone_file(context: StudioContext, upload: UploadFile, form: CloneFileForm) -> VoiceDetail:
+    """Save a reviewed take, sent as a file, as a clone voice for this home's Base, as ``voices clone save`` does.
+
+    An id the library would refuse is refused before the take is decoded, in the bounded CPU child, as any upload.
+    """
+    require_voice_save(context.library, form.voice_id, overwrite=form.overwrite)
+    with context.spool.attempt() as attempt:
+        source = attempt / "upload"
+        _write_upload(upload, source)
+        take = attempt / "take.wav"
+        take.write_bytes(decode_upload_take(upload=source, workdir=attempt, review_policy="import").wav)
+        record = clone_reference_voice(
+            voice_id=form.voice_id,
+            name=form.name,
+            audio_path=take,
+            transcript=form.transcript,
+            language=form.language,
+            library=context.library,
+            overwrite=form.overwrite,
+            engine=context.runner.context.engine,
+        )
+    return detail_from_record(record)
+
+
+def list_outputs(out_dir: Path, voice_id: str, name: str | None) -> list[RenderArtifact]:
+    """One voice's outputs pairs, newest first, as ``voices outputs list`` reads them; with ``name`` (a WAV or
+    sidecar file name) only that pair, as ``voices outputs show`` reads it."""
+    if name is None:
+        found = list_output_artifacts(out_dir, voice_id)
+    else:
+        found = [output_artifact_for_name(out_dir, voice_id, name)]
+    return [
+        RenderArtifact(
+            record=artifact.record,
+            audio_url=f"/api/outputs/{voice_id}/{artifact.wav_path.name}",
+            sidecar_url=f"/api/outputs/{voice_id}/{artifact.sidecar_path.name}",
+        )
+        for artifact in found
+    ]
 
 
 def export_preview_take(context: StudioContext, job_id: str, index: int) -> RenderArtifact:

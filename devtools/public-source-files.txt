@@ -21,6 +21,7 @@ devtools/sync_skill.py
 docs/audio-inference.md
 docs/jobs.md
 docs/performance-identity.md
+docs/spark-cli.md
 docs/spark-lane.md
 docs/spark-service.md
 docs/spark-slot.md
@@ -79,12 +80,14 @@ src/voices/cli_create.py
 src/voices/cli_diagnostics.py
 src/voices/cli_edge.py
 src/voices/cli_entrypoint.py
+src/voices/cli_jobs.py
 src/voices/cli_json.py
 src/voices/cli_library.py
 src/voices/cli_outputs.py
 src/voices/cli_record.py
 src/voices/cli_review.py
 src/voices/cli_service.py
+src/voices/cli_spark.py
 src/voices/cli_speech.py
 src/voices/cli_support.py
 src/voices/cli_transcribe.py
@@ -119,6 +122,7 @@ src/voices/jobs/kind.py
 src/voices/jobs/lane.py
 src/voices/jobs/loop.py
 src/voices/jobs/model.py
+src/voices/jobs/recognition.py
 src/voices/jobs/review.py
 src/voices/jobs/runner.py
 src/voices/jobs/stage_runner.py
@@ -129,6 +133,7 @@ src/voices/runtime_identity.py
 src/voices/spark/__init__.py
 src/voices/spark/client.py
 src/voices/spark/doctor.py
+src/voices/spark/follow.py
 src/voices/spark/grant.py
 src/voices/spark/handover.py
 src/voices/spark/lane.py
@@ -137,6 +142,7 @@ src/voices/spark/lane_setup.py
 src/voices/spark/lane_watch.py
 src/voices/spark/memory.py
 src/voices/spark/places.py
+src/voices/spark/remote.py
 src/voices/spark/service.py
 src/voices/spark/service_status.py
 src/voices/spark/slot_cli.py
@@ -189,6 +195,7 @@ tests/helpers.py
 tests/job_scenarios.py
 tests/publication_scenarios.py
 tests/spark_cli_rig.py
+tests/spark_client_rig.py
 tests/spark_lane_child.py
 tests/spark_lane_rig.py
 tests/spark_service_rig.py
@@ -217,6 +224,7 @@ tests/test_edge_api.py
 tests/test_edge_batch_design.py
 tests/test_edge_compare.py
 tests/test_edge_form_limits.py
+tests/test_edge_heard_jobs.py
 tests/test_edge_jobs.py
 tests/test_edge_listener_surface.py
 tests/test_edge_local_admission.py
@@ -259,6 +267,10 @@ tests/test_skill_audit_parity.py
 tests/test_slot_cli.py
 tests/test_slot_cli_replies.py
 tests/test_slug.py
+tests/test_spark_cli.py
+tests/test_spark_cli_console.py
+tests/test_spark_cli_jobs.py
+tests/test_spark_follow.py
 tests/test_spark_handover.py
 tests/test_spark_imports.py
 tests/test_spark_lane_bind.py

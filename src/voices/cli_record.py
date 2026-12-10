@@ -10,6 +10,7 @@ from rich.table import Table
 from voices import config
 from voices.cli_json import context_from_typer, emit_json, run_cli_action
 from voices.cli_review import prompt_non_empty, record_and_review
+from voices.cli_spark import PLAN_INSTEAD, RECORD_INSTEAD, no_device, on_spark
 from voices.cli_support import console, default_display_name, resolve_optional_name
 from voices.config import get_library_path
 from voices.domain.contracts import require_supported_language, require_voice_id
@@ -109,6 +110,8 @@ def record(
     context = context_from_typer(ctx)
 
     def run() -> None:
+        if on_spark():
+            no_device(RECORD_INSTEAD)
         if context.json_output:
             raise InvalidInputError("JSON mode supports 'record plan' only; microphone capture is interactive.")
         resolved_mode = _require_record_mode(mode)
@@ -156,6 +159,8 @@ def plan_recording(
     context = context_from_typer(ctx)
 
     def run() -> None:
+        if on_spark():
+            no_device(PLAN_INSTEAD)
         payload = _record_plan_payload(mode, language, script)
         if context.json_output:
             emit_json(payload)

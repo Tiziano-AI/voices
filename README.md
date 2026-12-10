@@ -252,10 +252,10 @@ Speak immediately through macOS speakers.
 uv run voices say "Top of the shop, ninety." --voice bingo_caller
 ```
 
-- `--voice` is optional; when omitted, `say` uses the most recently created saved voice
-- an empty library needs a reference from `design`, `clone review`/`clone save`, or `record` before speech can be generated
+- without `--voice`, `say` uses the most recently created voice
+- an empty library needs a voice from `design`, `clone review`/`clone save` or `record` first
 - text must be non-empty after trimming
-- `say` is ephemeral playback and does not create persisted render artifacts
+- `say` plays and saves nothing
 
 ### `render`
 
@@ -278,9 +278,15 @@ Audio-only `transcribe` recognizes existing WAV; `align` estimates supplied-word
 times without verifying speech. See [commands, immutable revisions, JSON and
 limits](docs/audio-inference.md). Neither captures, plays or saves audio.
 
+### `jobs`
+
+`jobs show|wait|cancel <job id>` reads, waits for or cancels a job of a DGX
+Spark's service or a Mac's Studio (`--port`). On a DGX Spark every library,
+outputs and model command is a [client of the service](docs/spark-cli.md).
+
 ### `list`, `resolve`, `show`, `outputs`, and `delete`
 
-Inspect the library, resolve human input to stable ids, inspect rendered outputs, and manage saved voices.
+Inspect and manage saved voices, resolve human input to stable ids, and inspect rendered outputs.
 
 ```bash
 uv run voices list
@@ -298,14 +304,12 @@ uv run voices delete bingo_caller --dry-run
 uv run voices delete bingo_caller --yes
 ```
 
-- `list` shows `id`, `lang`, `source`, and wrapped `desc`
-- `list` filters by `--language`, `--source`, `--query`, and `--limit`
+- `list` shows `id`, `lang`, `source` and wrapped `desc`, filtered by `--language`, `--source`, `--query`, `--limit`
 - `resolve` returns one exact or unambiguous saved `voice_id`
 - `show` prints the full persisted metadata plus derived `description` and `source_kind`
 - `outputs list` reads persisted render sidecars under `./outputs/<voice_id>/`
-- `outputs show` accepts either a WAV or JSON sidecar filename and returns the persisted output metadata plus artifact paths
-- `delete --dry-run` reports the voice that would be deleted without removing files
-- `delete --yes` removes a saved voice without an interactive confirmation step
+- `outputs show` takes a WAV or sidecar file name and returns its metadata and paths
+- `delete --dry-run` previews without removing files; `--yes` skips the confirmation
 
 ## Bundled browser studio
 

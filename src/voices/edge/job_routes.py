@@ -1,8 +1,9 @@
 """The Studio's job routes: submit engine work, watch it, cancel it, play and publish what it produced.
 
 - ``POST /api/jobs/{kind}`` queues a ``preview``, ``render`` or ``design`` job from ``{client_key, request}``;
-  ``POST /api/jobs/review`` queues a review from an uploaded take (multipart). Both answer 202 with the job's
-  view; the same client key and request return the job already made.
+  ``POST /api/jobs/review`` queues a review from an uploaded take, and ``POST /api/jobs/transcribe`` or ``align``
+  a recognition or an alignment of an uploaded clip (multipart). Each answers 202 with the job's view; the same
+  client key and request return the job already made.
 - ``GET /api/jobs/{id}`` returns a job's view; with ``wait`` (at most 25 seconds) it answers once the job ends or
   its ``revision`` differs from the one given. ``GET /api/jobs`` lists kept jobs (``active=true``: those not
   ended); with ``watch=<id>:<revision>,...`` and ``wait`` it answers once any watched job changed, so one request
@@ -33,6 +34,7 @@ from voices.domain.errors import InvalidInputError
 from voices.edge.contracts import (
     CloneReviewForm,
     CloneSaveRequest,
+    HeardForm,
     JobProblemView,
     QueueStallView,
     QueueView,
@@ -41,13 +43,22 @@ from voices.edge.contracts import (
     VoiceDetail,
 )
 from voices.edge.job_views import JobSubmission, JobView, job_views
-from voices.edge.service import StudioContext, decode_review_upload, export_preview_take, save_reviewed_take
+from voices.edge.service import (
+    StudioContext,
+    decode_heard_upload,
+    decode_review_upload,
+    export_preview_take,
+    save_reviewed_take,
+)
 from voices.home import current_home
 from voices.jobs.book import utc_clock
 from voices.jobs.model import Job
 from voices.jobs.stages import DesignJob, PreviewJob, RenderJob
 
 REVIEW_JOB_PATH = "/api/jobs/review"
+TRANSCRIBE_JOB_PATH = "/api/jobs/transcribe"
+ALIGN_JOB_PATH = "/api/jobs/align"
+ALIGN_TEXT_MAX_BYTES = 256 * 1024  # The supplied text of one clip of at most MAX_UPLOAD_AUDIO_SECONDS.
 MAX_WAIT_SECONDS = 25.0
 POLL_SECONDS = 0.1
 UPLOAD_FIELD_MAX_BYTES = 64 * 1024
@@ -96,6 +107,44 @@ def job_router(context: StudioContext, source_sha256: str, public_origin: str | 
             raise InvalidInputError("The browser left before its take was queued for review.")
         job = await run_in_threadpool(runner.submit, review, client_key=form.client_key, attachment=take)
         return views([job])[0]
+
+    async def submit_heard(request: Request, audio: UploadFile, form: HeardForm, kind: str) -> JobView:
+        heard, decoded = await run_in_threadpool(decode_heard_upload, context, audio, form, kind)
+        if await request.is_disconnected():
+            raise InvalidInputError("The caller left before its audio was queued.")
+        job = await run_in_threadpool(runner.submit, heard, client_key=form.client_key, attachment=decoded)
+        return views([job])[0]
+
+    @router.post(
+        TRANSCRIBE_JOB_PATH,
+        status_code=status.HTTP_202_ACCEPTED,
+        form_limits={"max_files": 1, "max_fields": 3, "max_part_size": UPLOAD_FIELD_MAX_BYTES},
+    )
+    async def submit_transcribe(
+        request: Request,
+        audio: UploadFile = File(...),
+        client_key: str = Form(...),
+        language: str = Form(...),
+        model_revision: str = Form(...),
+    ) -> JobView:
+        form = HeardForm(client_key=client_key, language=language, model_revision=model_revision)
+        return await submit_heard(request, audio, form, "transcribe")
+
+    @router.post(
+        ALIGN_JOB_PATH,
+        status_code=status.HTTP_202_ACCEPTED,
+        form_limits={"max_files": 1, "max_fields": 4, "max_part_size": ALIGN_TEXT_MAX_BYTES},
+    )
+    async def submit_align(
+        request: Request,
+        audio: UploadFile = File(...),
+        client_key: str = Form(...),
+        language: str = Form(...),
+        text: str = Form(...),
+        model_revision: str | None = Form(None),
+    ) -> JobView:
+        form = HeardForm(client_key=client_key, language=language, model_revision=model_revision, text=text)
+        return await submit_heard(request, audio, form, "align")
 
     @router.post("/api/jobs/{kind}", status_code=status.HTTP_202_ACCEPTED)
     async def submit(kind: Literal["preview", "render", "design"], submission: JobSubmission) -> JobView:

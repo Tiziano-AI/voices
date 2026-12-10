@@ -30,7 +30,7 @@ Python manifests/lock and `web/package.json`/`web/pnpm-lock.yaml` own dependency
 
 | Boundary | Owner | Contract |
 | --- | --- | --- |
-| CLI ingress | `voices.cli`, `voices.cli_{diagnostics,library,speech,create,clone,outputs,record,edge,align,transcribe}` | Typer args and global output mode enter workflows and return human or JSON output. `voices.cli` owns the root app and callback; feature modules register commands. `voices.cli_edge` owns the read-only `edge get` probe. |
+| CLI ingress | `voices.cli`, `voices.cli_{diagnostics,library,speech,create,clone,outputs,record,edge,align,transcribe,jobs,spark}` | Typer args and global output mode enter workflows and return human or JSON output. `voices.cli` owns the root app; feature modules register commands. `voices.cli_edge` owns the read-only `edge get` probe. On a DGX Spark, the service's clients ([Spark CLI](docs/spark-cli.md)). |
 | CLI JSON envelope | `voices.cli_json` | Owns `--json`, stdout JSON, and product-error envelopes. |
 | CLI human helpers | `voices.cli_{support,review}` | Own terminal rendering, playback, prompts, transcript approval, and human exits. |
 | Local HTTP ingress | `voices.edge.{app,listener_gate,local_admission}` | Own admission, response headers, body caps, upload slots and space, browser JSON contracts and errors. |
@@ -48,8 +48,8 @@ Python manifests/lock and `web/package.json`/`web/pnpm-lock.yaml` own dependency
 | Workflows | `voices.workflow.{design_voice,clone_voice,synthesize_voice,align_speech,transcribe_speech}` | Own design, clone review/save (uploads via the bounded decoder), synthesis, supplied-text alignment, and independent audio-only recognition. |
 | Spark worker | `voices.spark_worker.{protocol,main,engines}`, `voices.spark.worker_{process,group,root}` | The DGX Spark's one Torch process: stdlib-only CPython 3.14 run by path, never importing Voices. [Worker](docs/spark-worker.md) owns its barrier, frames, files, exits, supervision. |
 | Spark GPU slot, lane | `voices.spark.{slot_cli,grant,memory,handover,lane*,worker_engine}` | One grant, one worker over `gpu-slot`: recorded before its ask, kept until `released`; `SlotUncertain` never admits or releases; the worker starts once admitted, is reaped before release. [Slot](docs/spark-slot.md), [lane](docs/spark-lane.md). |
-| Spark service | `voices.spark.{service*,unit,places,client,systemctl,doctor}`, `voices.cli_service` | A Spark's Studio, not `ui`: `voices serve` under systemd, settling any recorded grant first. [Service](docs/spark-service.md). |
-| Jobs | `voices.jobs.{model,kind,stages,review,takes,store,book,*runner,lane}` | Each home's one FIFO queue, one stage at a time on its `Engine` (on a Spark through a `Lane`). Speech references are captured at submit; each stage publishes once as `<job>.<stage>`, a kept take once per purpose. [Jobs](docs/jobs.md) owns states, cancel, takes and recovery. |
+| Spark service | `voices.spark.{service*,unit,places,client,follow,remote,systemctl,doctor}`, `voices.cli_service` | A Spark's Studio, not `ui`: `voices serve` under systemd, settling any recorded grant first. [Service](docs/spark-service.md). |
+| Jobs | `voices.jobs.{model,kind,stages,review,recognition,takes,store,book,*runner,lane}` | Each home's one FIFO queue, one stage at a time on its `Engine` (on a Spark through a `Lane`). Speech references are captured at submit; each stage publishes once as `<job>.<stage>`, a kept take once per purpose. [Jobs](docs/jobs.md) owns states, cancel, takes and recovery. |
 | Operator skill | `skills/voices-local-studio` | One canonical skill for portable/Claude plugins and explicit standalone sync; dev/release proof stays in docs/devtools. |
 | Public archives | `devtools/export_public.py`, `devtools/public-source-files.txt` | Export only named regular blobs from HEAD, excluding history, local state, historical release records and unadmitted media. |
 | Codex projection | `.codex/environments/environment.toml` | Owns app top-bar setup (bundle before `uv sync`), build, gate and safe zero-argument CLI actions, not another API; [Development](README.md#development) lists them and `tests/test_codex_environment.py` checks them. |
@@ -101,7 +101,7 @@ Sidecar names and `output_audio` must be matching canonical basenames. The outpu
 - `voices --json <command>` is the one machine surface. Success and product-domain failures emit one JSON document to stdout; progress, diagnostics, playback prompts and Rich output never share stdout. Collections return `items/count/limit`, reads canonical models/paths, writes `voice` or `artifact`/paths, and errors `error.code/message/exit_code`.
 - `voices doctor` replaces readiness/status and never loads models. It reports `home`, `auth_required=false`, library precedence, effective library and voice count, output root, studio bundle and FFmpeg readiness, runtime identity (source SHA-256, selected package versions), and pinned MLX model IDs/revisions.
 - Read/discovery commands are `languages`, filtered `list`, `resolve`, `show`, `outputs list`, and `outputs show`. `resolve` accepts exact id, exact display name, or one unambiguous fuzzy id/name/description match.
-- Write/playback commands are `design`, `design-batch`, `render`, `say`, and `delete`. `design`, `design-batch`, and `delete` support dry runs; render writes a schema-v2 sidecar and WAV.
+- Write/playback commands are `design`, `design-batch`, `render`, `say` and `delete`; all but `render` and `say` have dry runs; render writes a schema-v2 sidecar and WAV.
 - `render --model-revision` pins a full 40-hex Base revision. `align` uses Qwen3-ForcedAligner for supplied-word times, never spoken-content verification. `transcribe` requires WAV, public language and explicit ASR revision, recognizing without supplied text. [Existing-audio inference](docs/audio-inference.md) owns their JSON fields, shared audio identity, validation, dependencies and claim limits.
 - Clone import is explicit: `clone review --audio ... --review-out review.json` writes review JSON plus normalized WAV; `clone save --review ... --id ... --name ...` is the only CLI step persisting an imported clone review.
 - `record` remains interactive FFmpeg `avfoundation` microphone capture and saves a normal clone voice after transcript/playback review. `record plan` is the non-interactive script/timing/stop-rule read; JSON mode does not start capture.
@@ -111,7 +111,7 @@ Sidecar names and `output_audio` must be matching canonical basenames. The outpu
 - Each recorder permission request has one capture identity. Reset/unmount invalidates it; a late stream is stopped before encoder/meter setup, and a late rejection cannot replace newer state. Cleanup detaches recorder callbacks, stops an active encoder, retires every track, and closes the audio context. The browser cannot dismiss a pending operating-system permission prompt.
 - `RecordPane` consumes captured bytes only after transcript review succeeds. Failure retains the same Blob for explicit review retry or download, without new capture. Reset/close discards that unsaved panel-local take; it is not crash recovery. Capture language/mode/script are locked while permission, capture or retained-take processing is active.
 - CLI `render` and studio **Render export** without a preview synthesize a new performance. **Save preview**, board **Save clip** and **Save compared clips** publish the auditioned take with its generation-time draft once; repeats, even after a restart, return that pair. A take no longer kept fails without resynthesis. Partial compare saves retain successful downloads and allow retry.
-- Human `list` renders `id`, `lang`, `source`, and `desc`; empty libraries point to `design`, `clone review` plus `clone save`, and `record`. Human `show` adds derived description/source/path fields to full metadata.
+- Human `list` renders `id`, `lang`, `source`, `desc` (empty: how to make a voice); `show` adds derived description/source/path fields.
 
 ## Canonical audio review path
 
@@ -125,7 +125,7 @@ minimums and the single save of a reviewed take. Optional compute does not chang
 
 `listener_gate` wraps every layer, FastAPI's error handler included, so admission, response headers, body caps and upload space apply to every connection before any route, lookup or body read. The listener binds `127.0.0.1` and ignores forwarding headers. `/api` refuses any `Sec-Fetch-Site` but `same-origin`/`none` on every route, `same-site` included. [Local admission](docs/performance-identity.md#local-http-admission) owns the full rules; [capture](docs/audio-inference.md#browser-uploads) owns upload caps, slots, spool budget, attempts and decoding. Validation and parser 400s share the browser envelope.
 
-Read routes expose UI config, ordered voice summaries, full voice detail, and saved reference audio.
+Read routes expose UI config, ordered voice summaries and detail, reference audio and outputs pairs.
 
 Preview stages carry effective `input`; browser requests carry reference/model preconditions, checked at submit, before inference (stage `input_conflict`). A compare is one preview job, a stage per voice; one voice's failure keeps the others. The exact wire contract is in [performance identity](docs/performance-identity.md).
 

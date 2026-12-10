@@ -6,8 +6,8 @@ ended. ``reason`` says why a queued job waits; while the queue is paused because
 every job that has not ended shows that instead (``queue_stalled``), whatever state it last recorded.
 ``cancel_held`` says its cancel is honoured but not yet recorded, because the store cannot record it. A stage
 shows what its kind produced once there is something to show: a preview's take (and the outputs pair it was
-exported to), a render's outputs pair, a designed voice's id, or a review's draft (and the voice its take was saved
-as).
+exported to), a render's outputs pair, a designed voice's id, a review's draft (and the voice its take was saved
+as), or a recognition's or an alignment's result document.
 """
 
 from datetime import datetime
@@ -16,8 +16,10 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
+from voices.domain.alignment_contracts import AlignmentResult
 from voices.domain.contracts import OutputRecord
 from voices.domain.speech_contracts import SpeechInput
+from voices.domain.transcription_contracts import TranscriptionResult
 from voices.edge.contracts import CloneReviewDraft, PreviewClip, RenderArtifact
 from voices.jobs.kind import parse_stage
 from voices.jobs.loop import Stall
@@ -68,6 +70,8 @@ class StageView(_View):
     artifact: RenderArtifact | None = None
     voice_id: str | None = None
     review: CloneReviewDraft | None = None
+    transcription: TranscriptionResult | None = None
+    alignment: AlignmentResult | None = None
 
 
 class JobView(_View):
@@ -158,6 +162,10 @@ def _stage_view(job: Job, stage: Stage, out_dir: Path) -> StageView:
         return view.model_copy(update={"voice_id": voice_id if isinstance(voice_id, str) else None})
     if stage.output is None:
         return view
+    if job.kind == "transcribe":
+        return view.model_copy(update={"transcription": parse_stage(TranscriptionResult, stage.output)})
+    if job.kind == "align":
+        return view.model_copy(update={"alignment": parse_stage(AlignmentResult, stage.output)})
     audio_url = f"/api/jobs/{job.id}/stages/{stage.index}/audio"
     if job.kind == "preview":
         draft = parse_stage(SpeechStageOutput, stage.output).draft

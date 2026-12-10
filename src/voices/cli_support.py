@@ -1,6 +1,7 @@
 """Shared CLI helpers and operator-facing rendering for the voices product."""
 
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Never
 
@@ -17,6 +18,7 @@ from voices.domain.errors import (
     VoiceNotFoundError,
     VoicesError,
 )
+from voices.edge.contracts import VoiceSummary
 from voices.store.library_store import list_voice_records
 
 console = Console()
@@ -45,7 +47,7 @@ PublicOriginOption = Annotated[
 
 def cli_error_message(error: VoicesError) -> str:
     """Return the error's message plus the CLI's own way out, where it has one."""
-    if isinstance(error, VoiceAlreadyExistsError):
+    if error.code == VoiceAlreadyExistsError.code:  # Raised here, or reported by a DGX Spark's service.
         return f"{error} Use --overwrite to replace."
     return str(error)
 
@@ -105,20 +107,46 @@ def select_voice_id(library: Path, requested_voice_id: str | None) -> str:
     return records[-1].id
 
 
-def render_voice_table(records: list[VoiceRecord]) -> Table:
+@dataclass(frozen=True, slots=True)
+class VoiceRow:
+    """What lists, filters and resolves show of one saved voice: read from its record on the Mac, from the DGX
+    Spark service's summary there."""
+
+    id: str
+    name: str
+    language: str
+    source_kind: str
+    description: str
+    created_at: str
+
+    @classmethod
+    def of(cls, voice: VoiceRecord | VoiceSummary) -> "VoiceRow":
+        if isinstance(voice, VoiceSummary):
+            return cls(voice.id, voice.name, voice.language, voice.source_kind, voice.description, voice.created_at)
+        kind, description = voice.source_kind(), voice.description()
+        return cls(voice.id, voice.name, voice.language, kind, description, voice.created_at)
+
+    def summary(self) -> dict[str, object]:
+        """The CLI's summary object of the voice."""
+        return {
+            "id": self.id,
+            "name": self.name,
+            "language": self.language,
+            "source_kind": self.source_kind,
+            "description": self.description,
+            "created_at": self.created_at,
+        }
+
+
+def render_voice_table(voices: list[VoiceRow]) -> Table:
     """Build the canonical list table for saved voices."""
     table = Table(title="Voices", expand=True)
     table.add_column("id", no_wrap=True)
     table.add_column("lang", no_wrap=True)
     table.add_column("source", no_wrap=True)
     table.add_column("desc", overflow="fold", ratio=1)
-    for record in records:
-        table.add_row(
-            record.id,
-            record.language,
-            record.source_kind(),
-            record.description(),
-        )
+    for voice in voices:
+        table.add_row(voice.id, voice.language, voice.source_kind, voice.description)
     return table
 
 

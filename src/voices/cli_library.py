@@ -6,6 +6,7 @@ from typing import Annotated
 import typer
 
 from voices.cli_json import (
+    CliContext,
     collection_payload,
     context_from_typer,
     emit_json,
@@ -13,7 +14,15 @@ from voices.cli_json import (
     require_limit,
     run_cli_action,
 )
-from voices.cli_support import EMPTY_LIBRARY_GUIDANCE, LibraryOption, console, render_record_panel, render_voice_table
+from voices.cli_spark import on_spark, spark_service
+from voices.cli_support import (
+    EMPTY_LIBRARY_GUIDANCE,
+    LibraryOption,
+    VoiceRow,
+    console,
+    render_record_panel,
+    render_voice_table,
+)
 from voices.config import get_library_path
 from voices.domain.contracts import VoiceRecord, require_optional_supported_language
 from voices.domain.errors import InvalidInputError, VoiceNotFoundError
@@ -38,20 +47,15 @@ def register_library_commands(root: typer.Typer) -> None:
 
         def run() -> None:
             resolved_limit = require_limit(limit)
-            records = _filter_records(
-                list_voice_records(get_library_path(library)),
-                language=language,
-                source=source,
-                query=query,
-            )
-            limited_records = records[:resolved_limit] if resolved_limit is not None else records
+            voices = _filter_voices(_library_voices(context, library)[1], language=language, source=source, query=query)
+            limited_voices = voices[:resolved_limit] if resolved_limit is not None else voices
             if context.json_output:
-                emit_json(collection_payload([_voice_summary(record) for record in limited_records], resolved_limit))
+                emit_json(collection_payload([voice.summary() for voice in limited_voices], resolved_limit))
                 return
-            if not limited_records:
+            if not limited_voices:
                 console.print(f"[dim]{EMPTY_LIBRARY_GUIDANCE}[/]")
                 return
-            console.print(render_voice_table(limited_records))
+            console.print(render_voice_table(limited_voices))
 
         run_cli_action(context, run)
 
@@ -65,18 +69,18 @@ def register_library_commands(root: typer.Typer) -> None:
         context = context_from_typer(ctx)
 
         def run() -> None:
-            lib = get_library_path(library)
-            record, match = _resolve_voice_record(lib, query)
+            lib, voices = _library_voices(context, library)
+            voice, match = _resolve_voice(voices, query)
             payload: dict[str, object] = {
-                "voice_id": record.id,
+                "voice_id": voice.id,
                 "match": match,
-                "voice": _voice_summary(record),
-                "paths": _voice_paths(lib, record.id),
+                "voice": voice.summary(),
+                "paths": _voice_paths(lib, voice.id),
             }
             if context.json_output:
                 emit_json(payload)
                 return
-            console.print(record.id)
+            console.print(voice.id)
 
         run_cli_action(context, run)
 
@@ -90,8 +94,12 @@ def register_library_commands(root: typer.Typer) -> None:
         context = context_from_typer(ctx)
 
         def run() -> None:
-            lib = get_library_path(library)
-            record = load_voice_record(lib, voice_id)
+            if on_spark():
+                service = spark_service(context, library=library)
+                lib, record = service.library, service.voice(voice_id)
+            else:
+                lib = get_library_path(library)
+                record = load_voice_record(lib, voice_id)
             if context.json_output:
                 emit_json(_voice_payload(lib, record))
                 return
@@ -113,8 +121,9 @@ def register_library_commands(root: typer.Typer) -> None:
             typer.confirm(f"Delete voice '{voice_id}'?", abort=True)
 
         def run() -> None:
-            lib = get_library_path(library)
-            record = load_voice_record(lib, voice_id)
+            service = spark_service(context, library=library) if on_spark() else None
+            lib = get_library_path(library) if service is None else service.library
+            record = load_voice_record(lib, voice_id) if service is None else service.voice(voice_id)
             payload: dict[str, object] = {
                 "voice": model_object(record),
                 "paths": _voice_paths(lib, record.id),
@@ -129,7 +138,10 @@ def register_library_commands(root: typer.Typer) -> None:
                     return
                 console.print(f"[yellow]Would delete:[/] {voice_id}")
                 return
-            publication.delete_voice(lib, voice_id, publication_id=publication.new_publication_id())
+            if service is None:
+                publication.delete_voice(lib, voice_id, publication_id=publication.new_publication_id())
+            else:
+                service.delete(voice_id)
             if context.json_output:
                 emit_json(payload)
                 return
@@ -149,57 +161,53 @@ def _voice_paths(library: Path, voice_id: str) -> dict[str, object]:
     }
 
 
-def _voice_summary(record: VoiceRecord) -> dict[str, object]:
-    """Project one saved voice into a CLI summary object."""
-    return {
-        "id": record.id,
-        "name": record.name,
-        "language": record.language,
-        "source_kind": record.source_kind(),
-        "description": record.description(),
-        "created_at": record.created_at,
-    }
+def _library_voices(context: CliContext, library: Path | None) -> tuple[Path, list[VoiceRow]]:
+    """The library and its saved voices, oldest first: read here on the Mac, asked of the service on a DGX Spark."""
+    if on_spark():
+        service = spark_service(context, library=library)
+        return service.library, [VoiceRow.of(summary) for summary in service.voices()]
+    lib = get_library_path(library)
+    return lib, [VoiceRow.of(record) for record in list_voice_records(lib)]
 
 
 def _voice_payload(library: Path, record: VoiceRecord) -> dict[str, object]:
     """Project one saved voice into the exact-read JSON shape."""
     return {
         "voice": model_object(record),
-        "summary": _voice_summary(record),
+        "summary": VoiceRow.of(record).summary(),
         "paths": _voice_paths(library, record.id),
     }
 
 
-def _filter_records(
-    records: list[VoiceRecord],
+def _filter_voices(
+    voices: list[VoiceRow],
     *,
     language: str | None,
     source: str | None,
     query: str | None,
-) -> list[VoiceRecord]:
+) -> list[VoiceRow]:
     """Apply CLI list filters to saved voices."""
     resolved_language = require_optional_supported_language(language)
     resolved_source = None if source is None else source.strip().lower()
     if resolved_source is not None and resolved_source not in {"design", "clone"}:
         raise InvalidInputError("--source must be 'design' or 'clone'.")
     resolved_query = None if query is None else query.strip().lower()
-    filtered: list[VoiceRecord] = []
-    for record in records:
-        if resolved_language is not None and record.language != resolved_language:
+    filtered: list[VoiceRow] = []
+    for voice in voices:
+        if resolved_language is not None and voice.language != resolved_language:
             continue
-        if resolved_source is not None and record.source_kind() != resolved_source:
+        if resolved_source is not None and voice.source_kind != resolved_source:
             continue
         if resolved_query:
-            haystack = " ".join((record.id, record.name, record.language, record.source_kind(), record.description()))
+            haystack = " ".join((voice.id, voice.name, voice.language, voice.source_kind, voice.description))
             if resolved_query not in haystack.lower():
                 continue
-        filtered.append(record)
+        filtered.append(voice)
     return filtered
 
 
-def _resolve_voice_record(library: Path, query: str) -> tuple[VoiceRecord, str]:
-    """Resolve human input into one saved voice record and match reason."""
-    records = list_voice_records(library)
+def _resolve_voice(records: list[VoiceRow], query: str) -> tuple[VoiceRow, str]:
+    """Resolve human input into one saved voice and match reason."""
     normalized = query.strip()
     if not normalized:
         raise InvalidInputError("resolve query must not be empty.")
@@ -213,7 +221,7 @@ def _resolve_voice_record(library: Path, query: str) -> tuple[VoiceRecord, str]:
     fuzzy_matches = [
         record
         for record in records
-        if lowered in record.id.lower() or lowered in record.name.lower() or lowered in record.description().lower()
+        if lowered in record.id.lower() or lowered in record.name.lower() or lowered in record.description.lower()
     ]
     if len(fuzzy_matches) == 1:
         return fuzzy_matches[0], "fuzzy"

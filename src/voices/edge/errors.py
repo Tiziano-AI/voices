@@ -21,9 +21,11 @@ from voices.domain.errors import (
     PreviewStorageError,
     PublicationConflictError,
     PublicationRecoveryError,
+    ReportedError,
     VoiceAlreadyExistsError,
     VoiceNotFoundError,
     VoicesError,
+    error_class,
 )
 
 
@@ -77,11 +79,23 @@ def edge_status_for_error(error: VoicesError) -> int:
 OVERWRITE_EXISTING_VOICE = "Overwrite existing voice"
 
 
+_OVERWRITE_WAY_OUT = f' Tick "{OVERWRITE_EXISTING_VOICE}" to replace it.'
+
+
 def studio_error_message(error: VoicesError) -> str:
     """Return the error's message plus the studio's own way out, where it has one."""
     if isinstance(error, VoiceAlreadyExistsError):
-        return f'{error} Tick "{OVERWRITE_EXISTING_VOICE}" to replace it.'
+        return f"{error}{_OVERWRITE_WAY_OUT}"
     return str(error)
+
+
+def reported_error(payload: EdgeErrorPayload) -> ReportedError:
+    """The product error behind one error envelope, as the command line words it: its code, its own message without
+    the studio's way out, and its exit status. A refusal that is not a product error (the listener's or the request
+    parser's) is the caller's input."""
+    found = error_class(name=payload.error_code) or InvalidInputError
+    message = payload.detail.removesuffix(_OVERWRITE_WAY_OUT) if found is VoiceAlreadyExistsError else payload.detail
+    return ReportedError(found.code, message, found.exit_code)
 
 
 def edge_payload_for_error(error: VoicesError) -> EdgeErrorPayload:

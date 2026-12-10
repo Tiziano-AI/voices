@@ -15,7 +15,7 @@ Studio that loses its service says to run that command. The [lane](spark-lane.md
 | Status | `voices.spark.service_status` | Stages, the status line, and `read_status(places, unit)`: one reading of systemd, the listener, the grant record and lingering. |
 | Unit | `voices.spark.unit` | `unit_text(voices, public_origin=None)`: the unit file, each directive with its reason as a comment; `named_origin(text)` reads back the public origin a unit names. |
 | systemd | `voices.spark.systemctl` | `UserUnit(run)`: `show()` and `act(...)` through `systemctl --user`; tests inject `run`. |
-| Client | `voices.spark.client` | `ServiceClient(port)` and `probe(port)`: requests to the listener, never a model. |
+| Client | `voices.spark.client` | `ServiceClient(port)` and `probe(port)`: requests to the listener, never a model. Every library, outputs and engine command is its client here; [Spark CLI](spark-cli.md) owns that. |
 | Commands | `voices.cli_service` | `serve`, `service ...` and `release`. |
 | Doctor | `voices.spark.doctor` | The Spark's doctor sections. |
 

@@ -45,7 +45,8 @@ Change = Callable[[Job, datetime], Job]
 
 @dataclass(frozen=True, slots=True)
 class _Unkept:
-    """A take the store refused to keep or to record: the attempt that made it, and its digest once written."""
+    """A take the store refused to keep or to record: the attempt that made it, and its digest once written (a stage
+    that makes no audio has none)."""
 
     job_id: str
     stage: int
@@ -178,7 +179,7 @@ class StageRunner:
         """Write the take, record it, and publish it for a kind that publishes. A store that refuses either keeps
         the take in memory for the stage's next attempt and raises, which pauses the queue."""
         try:
-            if digest is None:
+            if digest is None and output.audio is not None:
                 with self._book.recording():
                     digest = self._book.store.write_blob(attempt.job_id, stage_output_name(attempt.stage), output.audio)
             publishing = self._produced(attempt, kind, output, digest)
@@ -188,7 +189,7 @@ class StageRunner:
         if publishing:
             self.publish(attempt.job_id, attempt.stage)
 
-    def _produced(self, attempt: Attempt, kind: Kind, output: StageOutput, digest: str) -> bool:
+    def _produced(self, attempt: Attempt, kind: Kind, output: StageOutput, digest: str | None) -> bool:
         """Settle a finished call: discarded when cancelled, else returned, or marked for publishing (True)."""
         with self._book.lock:
             job, now = self._book.get(attempt.job_id), self._book.clock()

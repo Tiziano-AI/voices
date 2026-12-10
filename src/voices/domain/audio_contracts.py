@@ -1,7 +1,9 @@
 """Identity of source audio and the exact normalized waveform used by inference."""
 
+import hashlib
 from typing import Literal
 
+import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -18,3 +20,13 @@ class AudioIdentity(BaseModel):
     sample_rate: Literal[16000] = 16000
     duration_seconds: float = Field(gt=0)
     waveform_basis: Literal["ffmpeg-normalized-mono-pcm16-to-float32"] = "ffmpeg-normalized-mono-pcm16-to-float32"
+
+
+def normalized_audio_identity(path: str, sha256: str, normalized: np.ndarray, sample_rate: int) -> AudioIdentity:
+    """Identify a source by its name and bytes' digest, and the exact little-endian float32 waveform a model gets."""
+    return AudioIdentity(
+        path=path,
+        sha256=sha256,
+        normalized_sha256=hashlib.sha256(normalized.tobytes(order="C")).hexdigest(),
+        duration_seconds=normalized.size / sample_rate,
+    )

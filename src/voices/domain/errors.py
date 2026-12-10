@@ -10,6 +10,7 @@ EXIT_MISSING = 3
 EXIT_GENERATION = 4
 EXIT_INTERNAL = 5
 EXIT_REFUSED = 78  # The DGX Spark service refuses to start for a reason no restart can cure (EX_CONFIG).
+EXIT_INTERRUPTED = 130  # A person pressed Ctrl-C (128 + SIGINT).
 
 
 class VoicesError(Exception):
@@ -207,11 +208,55 @@ class ServiceControlError(VoicesError):
     exit_code = EXIT_INTERNAL
 
 
+class ServiceVersionMismatchError(VoicesError):
+    """The Voices service or Studio that answers runs other Voices source than this command, so they may not agree."""
+
+    code = "service_version_mismatch"
+    exit_code = EXIT_MISSING
+
+
 class WrongHomeError(VoicesError):
     """The command belongs to Voices' other home: the Mac runs its Studio itself, the DGX Spark through a service."""
 
     code = "wrong_home"
     exit_code = EXIT_INPUT
+
+
+class DeviceUnavailableError(VoicesError):
+    """The command needs speakers or a microphone this home does not give the command line: a DGX Spark has none."""
+
+    code = "device_unavailable"
+    exit_code = EXIT_INPUT
+
+
+class JobCancelledError(VoicesError):
+    """The job a command waited for was cancelled, by Ctrl-C (exit 130) or from elsewhere; nothing more of it ran."""
+
+    code = "job_cancelled"
+    exit_code = EXIT_GENERATION
+
+
+class CommandInterruptedError(VoicesError):
+    """A person pressed Ctrl-C and the command stopped before it knew how its job ended; the job is the service's."""
+
+    code = "interrupted"
+    exit_code = EXIT_INTERRUPTED
+
+
+class ReportedError(VoicesError):
+    """A product error the Voices service or Studio reported for a request, with its own code, words and exit status."""
+
+    def __init__(self, code: str, message: str, exit_code: int) -> None:
+        super().__init__(message, exit_code)
+        self.code = code
+
+
+def error_class(*, code: str | None = None, name: str | None = None) -> type[VoicesError] | None:
+    """The product error with this code, or this class name, as a listener reports it; None when there is none."""
+    found = [VoicesError]
+    for known in found:
+        found.extend(known.__subclasses__())
+    return next((known for known in found if code in (None, known.code) and name in (None, known.__name__)), None)
 
 
 class SlotRefusedError(VoicesError):

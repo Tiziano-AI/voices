@@ -21,7 +21,11 @@ from voices.domain.errors import AudioConversionError, PreviewStorageError
 from voices.edge import app as edge_app
 from voices.edge.storage import StudioSpool
 
-UPLOAD_ROUTES = [("/api/jobs/review", "audio"), ("/api/design/pack", "file")]
+UPLOAD_ROUTES = [
+    ("/api/jobs/review", "audio"), ("/api/design/pack", "file"), ("/api/jobs/transcribe", "audio"),
+    ("/api/clone/save-file", "audio"),
+]  # fmt: skip
+CAPPED_ROUTES = [*UPLOAD_ROUTES, ("/api/jobs/align", "audio")]  # Align's text part has its own, larger cap.
 
 
 @pytest.fixture
@@ -49,10 +53,12 @@ def untouched_default(tmp_path: Path) -> Iterator[TestClient]:
 def _untouched(client: TestClient, tmp_path: Path) -> Iterator[TestClient]:
     with (
         patch("voices.workflow.clone_voice.normalize_upload_audio") as decode,
+        patch("voices.workflow.transcribe_speech.normalize_upload_audio") as heard,
         patch("voices.edge.service.load_prompts") as prompts,
     ):
         yield client
     decode.assert_not_called()
+    heard.assert_not_called()
     prompts.assert_not_called()
     assert not (tmp_path / "voices").exists()
     assert _attempts(client) == []
@@ -74,7 +80,7 @@ def test_testclient_uses_supported_httpx2_transport(studio: TestClient):
     assert response.status_code == 200
 
 
-@pytest.mark.parametrize(("path", "field"), UPLOAD_ROUTES)
+@pytest.mark.parametrize(("path", "field"), CAPPED_ROUTES)
 @pytest.mark.parametrize("framing", ["declared", "lying", "chunked"])
 def test_body_cap_counts_bytes_received_before_multipart_parsing(
     untouched: TestClient, path: str, field: str, framing: str
@@ -153,7 +159,7 @@ def test_multipart_parts_and_fields_are_capped(
     assert response.json()["detail"].startswith(detail)
 
 
-@pytest.mark.parametrize(("path", "field"), UPLOAD_ROUTES)
+@pytest.mark.parametrize(("path", "field"), CAPPED_ROUTES)
 def test_urlencoded_bodies_within_limits_still_need_the_file(untouched: TestClient, path: str, field: str):
     response = untouched.post(
         path, content=b"language=English", headers={"Content-Type": "application/x-www-form-urlencoded"}
@@ -206,6 +212,7 @@ def test_each_upload_reserves_its_worst_case_spool_share_before_its_body_is_read
     monkeypatch.setattr(config, "MAX_UPLOAD_BYTES", 4096)
     monkeypatch.setattr(edge_app, "UPLOAD_FORM_ALLOWANCE_BYTES", 1024)
     monkeypatch.setattr(edge_app, "upload_decoded_max_bytes", lambda: decoded)
+    monkeypatch.setattr(edge_app, "upload_16k_max_bytes", lambda: decoded)
     form = httpx.Request(
         "POST", f"{BASE_URL}/", files={"audio": ("take.webm", b"x" * 100)}, data={"client_key": "same-take"}
     )

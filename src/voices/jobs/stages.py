@@ -5,6 +5,7 @@
 - ``render`` speaks one line in one voice and publishes the WAV and its sidecar to the outputs.
 - ``design`` designs one or more voices from descriptions (a prompt pack is several rows) and publishes each.
 - ``review`` transcribes one recorded or imported take for a person to review (``voices.jobs.review``).
+- ``transcribe`` and ``align`` recognize or align audio a caller sent (``voices.jobs.recognition``).
 
 Speech jobs snapshot every reference at submit, so they speak with what the caller saw even when the voice is
 replaced or deleted before they run. A voice or row that cannot be captured becomes a failed stage while the others
@@ -43,6 +44,7 @@ from voices.jobs.kind import (
     uses,
 )
 from voices.jobs.model import JsonObject, StageError
+from voices.jobs.recognition import ALIGN, TRANSCRIBE, AlignJob, TranscribeJob, capture_heard
 from voices.jobs.review import REVIEW, ReviewJob, capture_review
 from voices.store import publication
 from voices.store.library_store import VoiceSnapshot, encode_wav, finalize_voice_record, require_voice_save
@@ -96,7 +98,7 @@ class DesignJob(Contract):
     overwrite: bool = False
 
 
-JobRequest = PreviewJob | RenderJob | DesignJob | ReviewJob
+JobRequest = PreviewJob | RenderJob | DesignJob | ReviewJob | TranscribeJob | AlignJob
 
 
 class SpeechStageInput(Contract):
@@ -143,10 +145,13 @@ def request_digest(request: JobRequest) -> str:
 def capture(request: JobRequest, context: StageContext, attachment: bytes | None = None) -> Capture:
     """Validate a request and capture every stage's input now; refuse a request that is invalid as a whole.
 
-    ``attachment`` is the one file a request may carry: a review's take. Other kinds refuse one.
+    ``attachment`` is the one file a request may carry: a review's take, or the decoded audio a recognition or an
+    alignment reads. Other kinds refuse one.
     """
     if isinstance(request, ReviewJob):
         return capture_review(request, attachment)
+    if isinstance(request, (TranscribeJob, AlignJob)):
+        return capture_heard(request, attachment, context)
     if attachment is not None:
         raise InvalidInputError(f"A {request.kind} job takes no attached file.")
     blobs: dict[str, bytes] = {}
@@ -322,5 +327,7 @@ KINDS: Mapping[str, Kind] = MappingProxyType(
         "render": Kind("render", uses("base"), _run_speech, publish_speech, _outputs),
         "design": Kind("design", uses("design"), _run_design, save_voice, _library),
         "review": REVIEW,
+        "transcribe": TRANSCRIBE,
+        "align": ALIGN,
     }
 )

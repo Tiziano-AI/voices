@@ -1,5 +1,7 @@
 """Design creation commands for the voices CLI."""
 
+import functools
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
@@ -10,6 +12,7 @@ from rich.table import Table
 from rich.text import Text
 
 from voices.cli_json import collection_payload, context_from_typer, emit_json, model_object, run_cli_action
+from voices.cli_spark import on_spark, spark_service
 from voices.cli_support import (
     LibraryOption,
     cli_error_message,
@@ -20,11 +23,16 @@ from voices.cli_support import (
 )
 from voices.config import DEFAULT_LANGUAGE, get_library_path
 from voices.domain.contracts import (
+    DesignPromptInput,
+    VoiceRecord,
     VoiceSaveOutcome,
     require_non_empty_text,
     require_supported_language,
     require_voice_id,
 )
+from voices.domain.errors import InvalidInputError, VoicesError
+from voices.jobs.stages import DesignRow
+from voices.spark.remote import Remote
 from voices.store.library_store import voice_save_outcome
 from voices.util.prompt_loader import load_prompts
 from voices.workflow.design_voice import create_designed_voice, create_voice_batch
@@ -87,7 +95,9 @@ def design(
     context = context_from_typer(ctx)
 
     def run() -> None:
-        lib = get_library_path(library)
+        service = spark_service(context, library=library) if on_spark() else None
+        lib = get_library_path(library) if service is None else service.library
+        saved = voice_save_outcome if service is None else _service_outcome(service)
         resolved_id = require_voice_id(id)
         resolved_language = require_supported_language(language)
         resolved_name = resolve_optional_name(name)
@@ -100,7 +110,7 @@ def design(
                 language=resolved_language,
                 description=resolved_instruct,
                 reference_line=resolved_text,
-                save=voice_save_outcome(lib, resolved_id, overwrite=overwrite),
+                save=saved(lib, resolved_id, overwrite=overwrite),
             )
             payload: dict[str, object] = {
                 "voice": {
@@ -124,17 +134,30 @@ def design(
                 return
             console.print(_dry_run_table("Dry Run — nothing generated or saved", [planned]))
             return
-        record = create_designed_voice(
-            voice_id=resolved_id,
-            name=resolved_name,
-            instruct=resolved_instruct,
-            text=resolved_text,
-            language=resolved_language,
-            library=lib,
-            overwrite=overwrite,
-            engine=context.engine(),
-            compute=context.compute,
-        )
+        if service is not None:
+            row = DesignRow(
+                voice_id=resolved_id,
+                name=resolved_name,
+                instruct=resolved_instruct,
+                text=resolved_text,
+                language=resolved_language,
+            )
+            designed = service.design([row], overwrite=overwrite)[0]
+            if isinstance(designed, VoicesError):
+                raise designed
+            record = designed
+        else:
+            record = create_designed_voice(
+                voice_id=resolved_id,
+                name=resolved_name,
+                instruct=resolved_instruct,
+                text=resolved_text,
+                language=resolved_language,
+                library=lib,
+                overwrite=overwrite,
+                engine=context.engine(),
+                compute=context.compute,
+            )
         if context.json_output:
             emit_json(
                 {
@@ -169,7 +192,9 @@ def design_batch(
     context = context_from_typer(ctx)
 
     def run() -> None:
-        lib = get_library_path(library)
+        service = spark_service(context, library=library) if on_spark() else None
+        lib = get_library_path(library) if service is None else service.library
+        saved = voice_save_outcome if service is None else _service_outcome(service)
         resolved_language = require_supported_language(language)
         # One checked shared line, as the Studio form checks it, for loading, the dry run and the real run.
         shared_text = None if text is None else require_non_empty_text("--text", text)
@@ -182,7 +207,7 @@ def design_batch(
                     language=prompt.language or resolved_language,
                     description=prompt.instruct,
                     reference_line=prompt.text or shared_text,
-                    save=voice_save_outcome(lib, prompt.id, overwrite=overwrite),
+                    save=saved(lib, prompt.id, overwrite=overwrite),
                 )
                 for prompt in prompts
             ]
@@ -202,21 +227,24 @@ def design_batch(
                 return
             console.print(_dry_run_table("Dry Run — nothing generated or saved", planned))
             return
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            console=err_console if context.json_output else console,
-        ) as progress:
-            progress.add_task("Generating voices…", total=len(prompts))
-            successes, failures = create_voice_batch(
-                prompts=prompts,
-                default_text=shared_text,
-                default_language=resolved_language,
-                library=lib,
-                overwrite=overwrite,
-                engine=context.engine(),
-                compute=context.compute,
-            )
+        if service is not None:
+            successes, failures = _service_batch(service, prompts, shared_text, resolved_language, overwrite)
+        else:
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                console=err_console if context.json_output else console,
+            ) as progress:
+                progress.add_task("Generating voices…", total=len(prompts))
+                successes, failures = create_voice_batch(
+                    prompts=prompts,
+                    default_text=shared_text,
+                    default_language=resolved_language,
+                    library=lib,
+                    overwrite=overwrite,
+                    engine=context.engine(),
+                    compute=context.compute,
+                )
         if context.json_output:
             success_items: list[dict[str, object]] = [
                 {
@@ -255,3 +283,43 @@ def design_batch(
             raise SystemExit(4)
 
     run_cli_action(context, run)
+
+
+def _service_outcome(service: Remote) -> Callable[..., VoiceSaveOutcome]:
+    """A dry run's save outcome as :func:`voice_save_outcome` decides it, from the voices the DGX Spark's service
+    lists, asked once."""
+    saved = functools.cache(lambda: frozenset(voice.id for voice in service.voices()))
+
+    def outcome(_library: Path, voice_id: str, *, overwrite: bool) -> VoiceSaveOutcome:
+        if voice_id not in saved():
+            return "create"
+        return "replace" if overwrite else "refuse"
+
+    return outcome
+
+
+def _service_batch(
+    service: Remote, prompts: list[DesignPromptInput], shared_text: str | None, language: str, overwrite: bool
+) -> tuple[list[VoiceRecord], list[tuple[str, VoicesError]]]:
+    """Design a prompt file's voices in the DGX Spark's service, as one job: what the Mac's batch returns."""
+    rows = [
+        DesignRow(
+            voice_id=prompt.id,
+            name=prompt.name or None,
+            instruct=prompt.instruct,
+            text=prompt.text or shared_text,
+            language=prompt.language or language,
+        )
+        for prompt in prompts
+    ]
+    sent = [row for row in rows if row.text is not None]
+    designed = iter(service.design(sent, overwrite=overwrite) if sent else [])
+    successes: list[VoiceRecord] = []
+    failures: list[tuple[str, VoicesError]] = []
+    for row in rows:
+        outcome = next(designed) if row.text is not None else InvalidInputError("No reference line provided.")
+        if isinstance(outcome, VoicesError):
+            failures.append((row.voice_id or "", outcome))
+        else:
+            successes.append(outcome)
+    return successes, failures

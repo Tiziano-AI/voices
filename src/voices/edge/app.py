@@ -1,4 +1,5 @@
-"""The Studio's local HTTP app: the bundled page, library reads, prompt-pack parsing and the job routes.
+"""The Studio's local HTTP app: the bundled page, library and outputs reads, prompt-pack parsing, saving a reviewed
+take sent as a file, and the job routes.
 
 Engine work reaches the Studio only as jobs (``voices.edge.job_routes``); the app owns the runner's lifetime.
 """
@@ -25,18 +26,34 @@ from voices import config
 from voices.compute import LOCAL_COMPUTE, ComputeSelection
 from voices.domain.engine_contracts import Engine
 from voices.domain.errors import VoicesError
-from voices.edge.contracts import OutputDownloadTarget, PromptPackForm, PromptPackRow, UiConfigResponse
+from voices.edge.contracts import (
+    CloneFileForm,
+    OutputDownloadTarget,
+    PromptPackForm,
+    PromptPackRow,
+    RenderArtifact,
+    UiConfigResponse,
+    VoiceDetail,
+)
 from voices.edge.errors import edge_payload_for_error, edge_status_for_error
-from voices.edge.job_routes import REVIEW_JOB_PATH, UPLOAD_FIELD_MAX_BYTES, job_router
+from voices.edge.job_routes import (
+    ALIGN_JOB_PATH,
+    REVIEW_JOB_PATH,
+    TRANSCRIBE_JOB_PATH,
+    UPLOAD_FIELD_MAX_BYTES,
+    job_router,
+)
 from voices.edge.listener_gate import GatePolicy, ListenerGate, UploadRoute
 from voices.edge.local_admission import LISTEN_HOST, PublicOrigin
 from voices.edge.service import (
     StudioContext,
     delete_voice,
+    list_outputs,
     list_voice_summaries,
     load_voice_detail,
     parse_prompt_pack,
     reference_audio_bytes,
+    save_clone_file,
 )
 from voices.edge.storage import StudioSpool
 from voices.edge.studio_jobs import hold_studio_jobs
@@ -51,6 +68,7 @@ from voices.store.output_store import resolve_output_path
 from voices.studio_bundle import resolve_web_dist
 from voices.workflow.clone_voice import upload_decoded_max_bytes
 from voices.workflow.synthesize_voice import speech_checkpoints
+from voices.workflow.transcribe_speech import upload_16k_max_bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +81,7 @@ class LaunchOptions:
 
 
 PROMPT_PACK_PATH = "/api/design/pack"
+CLONE_FILE_PATH = "/api/clone/save-file"
 JSON_BODY_MAX_BYTES = 1024 * 1024
 UPLOAD_FORM_ALLOWANCE_BYTES = 1024 * 1024
 
@@ -110,6 +129,9 @@ def _gate_policy(public_origin: PublicOrigin | None) -> GatePolicy:
         body_max=JSON_BODY_MAX_BYTES,
         uploads={
             REVIEW_JOB_PATH: UploadRoute(upload_body_max, too_large, decoded_max=upload_decoded_max_bytes()),
+            CLONE_FILE_PATH: UploadRoute(upload_body_max, too_large, decoded_max=upload_decoded_max_bytes()),
+            TRANSCRIBE_JOB_PATH: UploadRoute(upload_body_max, too_large, decoded_max=upload_16k_max_bytes()),
+            ALIGN_JOB_PATH: UploadRoute(upload_body_max, too_large, decoded_max=upload_16k_max_bytes()),
             PROMPT_PACK_PATH: UploadRoute(upload_body_max, too_large),
         },
         max_uploads=config.MAX_CONCURRENT_UPLOADS,
@@ -212,6 +234,10 @@ def create_edge_app(
             headers={"Content-Disposition": f'attachment; filename="{voice_id}-reference.wav"'},
         )
 
+    @app.get("/api/outputs")
+    async def outputs_list(voice: str, name: str | None = None) -> list[RenderArtifact]:
+        return await run_in_threadpool(list_outputs, context.out_dir, voice, name)
+
     @app.get("/api/outputs/{voice_id}/{filename}")
     async def output_file(voice_id: str, filename: str) -> FileResponse:
         target = OutputDownloadTarget(voice_id=voice_id, filename=filename)
@@ -228,6 +254,20 @@ def create_edge_app(
     ) -> list[PromptPackRow]:
         form = PromptPackForm(language=language, text=text, overwrite=overwrite)
         return await run_in_threadpool(parse_prompt_pack, context, file, form)
+
+    @app.post(CLONE_FILE_PATH, form_limits={"max_files": 1, "max_fields": 5, "max_part_size": UPLOAD_FIELD_MAX_BYTES})
+    async def clone_save_file(
+        audio: UploadFile = File(...),
+        voice_id: str = Form(...),
+        name: str = Form(...),
+        transcript: str = Form(...),
+        language: str = Form(...),
+        overwrite: bool = Form(False),
+    ) -> VoiceDetail:
+        form = CloneFileForm(
+            voice_id=voice_id, name=name, transcript=transcript, language=language, overwrite=overwrite
+        )
+        return await run_in_threadpool(save_clone_file, context, audio, form)
 
     @app.delete("/api/voices/{voice_id}", status_code=status.HTTP_204_NO_CONTENT)
     async def voice_delete(voice_id: str) -> Response:

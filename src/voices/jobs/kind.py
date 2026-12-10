@@ -14,7 +14,7 @@ from voices.domain.engine_contracts import Engine, Role
 from voices.domain.errors import JobRecordError, VoicesError
 from voices.jobs.model import JsonObject
 
-KindName = Literal["preview", "render", "design", "review"]
+KindName = Literal["preview", "render", "design", "review", "transcribe", "align"]
 # (file name, digest) -> the job file's bytes, refused when they no longer match the digest.
 BlobReader = Callable[[str, str], bytes]
 
@@ -57,10 +57,11 @@ class Capture:
 
 @dataclass(frozen=True, slots=True)
 class StageOutput:
-    """What one engine call produced: a record and the WAV it describes."""
+    """What one engine call produced: a record and the WAV it describes, or no WAV for a kind that makes no audio
+    (recognition, alignment)."""
 
     output: JsonObject
-    audio: bytes
+    audio: bytes | None
 
 
 @dataclass(frozen=True, slots=True)

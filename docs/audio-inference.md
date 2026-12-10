@@ -89,7 +89,8 @@ After any non-design ingress produces an audio file, both the CLI and the browse
 
 ### Browser uploads
 
-Studio clone/record audio and prompt packs are bounded before any workflow runs:
+Studio clone/record audio, prompt packs and the files a DGX Spark's commands send are bounded before any workflow
+runs:
 
 - the listener counts body bytes as they arrive, before multipart parsing: `config.MAX_UPLOAD_BYTES` (100 MiB) for the file plus 1 MiB for fields. A declared length past that is refused before any byte is read, and so is the first byte past it or past the declared length; oversize is 413 `RequestTooLarge` in the browser envelope. One file and at most five fields of 64 KiB
 - at most `config.MAX_CONCURRENT_UPLOADS` (2) uploads run at once, and each first reserves its worst case in `config.MAX_UPLOAD_SPOOL_BYTES` (256 MiB): twice its declared length (its cap when it declares none) for the parser's copy and the attempt copy, plus the largest normalized WAV for audio. An upload that finds no slot or no room is refused unread with 429 `UploadBusy` and can be retried when others finish; the budget always holds one full upload
@@ -98,7 +99,10 @@ Studio clone/record audio and prompt packs are bounded before any workflow runs:
 - audio decodes in a CPU FFmpeg child that reads only the local file through approved containers (WAV, AIFF, CAF, MP3, FLAC, Ogg, WebM, MP4/M4A, ADTS AAC) and decoders, is killed after `config.UPLOAD_DECODE_TIMEOUT_SECONDS` (60 s), keeps 2 KiB of diagnostics, and is refused beyond `config.MAX_UPLOAD_AUDIO_SECONDS` (600 s) or with no samples
 - review, transcription and save read only the resulting 24 kHz mono 16-bit WAV, never the uploaded bytes
 
-CLI `clone review --audio`, `transcribe` and `align` read the operator's own file without these upload limits.
+On a Mac, CLI `clone review --audio`, `transcribe` and `align` read the operator's own file without these upload
+limits. On a DGX Spark they send it to the service under them ([Spark CLI](spark-cli.md)); there `transcribe` and
+`align` read the 16 kHz mono 16-bit WAV the upload decodes to, and an alignment's text is one part of at most
+256 KiB.
 
 ## Audio-only transcription
 

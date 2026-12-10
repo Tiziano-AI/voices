@@ -10,8 +10,9 @@ receipt, so a crash between publishing and recording never turns into a second v
 request is refused once the take is published; while an intent waits, it is refused only when the publication
 proves to have happened, and otherwise replaces the intent.
 
-Kept takes are bounded in count and bytes: a new preview or review first removes the oldest ended ones beyond the
-bounds, and is refused when jobs that have not ended already fill them. Every kind is refused past a bound on the
+Kept takes are bounded in count and bytes, together with the audio recognitions and alignments were sent: a new job
+of these kinds first removes the oldest ended ones beyond the bounds, and is refused when jobs that have not ended
+already fill them. Every kind is refused past a bound on the
 jobs that have not ended. Removing, purging and publishing takes run under one lock, so a take is never removed
 while it is being published.
 
@@ -44,6 +45,9 @@ from voices.jobs.store import sha256, stage_output_name
 from voices.store import publication
 
 TAKE_KINDS = frozenset(("preview", "review"))
+# Kinds whose jobs keep audio of their own after they end, within the bounds on takes: kept takes, and the decoded
+# audio a recognition or an alignment was sent.
+KEEPING_KINDS = TAKE_KINDS | {"transcribe", "align"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,10 +111,10 @@ class TakeShelf:
             raise JobQueueFullError(
                 f"{self._limits.open_jobs} jobs are already waiting or running. Wait for some to finish or cancel one."
             )
-        if kind not in TAKE_KINDS:
+        if kind not in KEEPING_KINDS:
             return
         with self._lock:
-            takes = [job for job in self._book.jobs() if job.kind in TAKE_KINDS]
+            takes = [job for job in self._book.jobs() if job.kind in KEEPING_KINDS]
             sizes = {job.id: self._book.store.size(job.id) for job in takes}
             count, total = len(takes), sum(sizes.values()) + incoming
             for job in takes:  # Oldest first.
@@ -120,8 +124,8 @@ class TakeShelf:
                     count, total = count - 1, total - sizes[job.id]
             if count >= self._limits.takes or total > self._limits.take_bytes:
                 raise JobQueueFullError(
-                    "Previews and reviews that are still waiting or running fill the room kept for takes. "
-                    "Wait for them to finish or cancel one."
+                    "Previews, reviews and recognitions that are still waiting or running fill the room kept for takes "
+                    "and sent audio. Wait for them to finish or cancel one."
                 )
 
     def purge(self, keep: timedelta) -> None:

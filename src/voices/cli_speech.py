@@ -6,12 +6,14 @@ from typing import Annotated
 
 import typer
 
-from voices.cli_json import context_from_typer, emit_json, model_object, run_cli_action
+from voices.cli_json import CliContext, context_from_typer, emit_json, model_object, run_cli_action
+from voices.cli_spark import PLAY_INSTEAD, SAY_INSTEAD, given, no_device, on_spark, spark_service
 from voices.cli_support import LibraryOption, console, play_wav, resolve_render_text, select_voice_id
 from voices.config import DEFAULT_OUTPUT_DIR, get_library_path
 from voices.domain.errors import InvalidInputError
+from voices.jobs.stages import RenderJob
 from voices.store.library_store import write_wav
-from voices.store.output_store import output_artifact_for_name
+from voices.store.output_store import OutputArtifact, output_artifact_for_name
 from voices.workflow.synthesize_voice import render_speech, synthesize_to_memory
 
 
@@ -30,6 +32,8 @@ def register_speech_commands(root: typer.Typer) -> None:
         context = context_from_typer(ctx)
 
         def run() -> None:
+            if on_spark():
+                no_device(SAY_INSTEAD)
             spoken_text = text.strip()
             if not spoken_text:
                 raise InvalidInputError("Text must not be empty.")
@@ -74,6 +78,18 @@ def register_speech_commands(root: typer.Typer) -> None:
         context = context_from_typer(ctx)
 
         def run() -> None:
+            if on_spark():
+                if play:
+                    no_device(PLAY_INSTEAD)
+                request = RenderJob(
+                    voice_id=voice_id,
+                    text=resolve_render_text(text, text_file),
+                    language=language,
+                    model_revision=model_revision,
+                )
+                service = spark_service(context, library=library, out_dir=given(ctx, "out_dir", out_dir))
+                _rendered(context, service.render(request))
+                return
             resolved_text = resolve_render_text(text, text_file)
             wav_path = render_speech(
                 voice_id=voice_id,
@@ -89,18 +105,23 @@ def register_speech_commands(root: typer.Typer) -> None:
                 artifact = output_artifact_for_name(out_dir, voice_id, wav_path.name)
                 if play:
                     play_wav(wav_path)
-                emit_json(
-                    {
-                        "artifact": model_object(artifact.record),
-                        "paths": {
-                            "wav": str(artifact.wav_path),
-                            "sidecar": str(artifact.sidecar_path),
-                        },
-                    }
-                )
+                _rendered(context, artifact)
                 return
             console.print(f"[green]Output:[/] {wav_path}")
             if play:
                 play_wav(wav_path)
 
         run_cli_action(context, run)
+
+
+def _rendered(context: CliContext, artifact: OutputArtifact) -> None:
+    """Say where a render was saved: its sidecar and paths in JSON mode, its WAV for a person."""
+    if context.json_output:
+        emit_json(
+            {
+                "artifact": model_object(artifact.record),
+                "paths": {"wav": str(artifact.wav_path), "sidecar": str(artifact.sidecar_path)},
+            }
+        )
+        return
+    console.print(f"[green]Output:[/] {artifact.wav_path}")

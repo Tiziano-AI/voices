@@ -6,8 +6,10 @@ from typing import Annotated
 import typer
 
 from voices.cli_json import context_from_typer, emit_json, model_object, run_cli_action
+from voices.cli_spark import on_spark, spark_service
 from voices.cli_support import console
-from voices.workflow.transcribe_speech import transcribe_speech
+from voices.domain.contracts import require_supported_language
+from voices.workflow.transcribe_speech import read_wav_source, resolve_audio_source, transcribe_speech
 
 
 def register_transcription_commands(root: typer.Typer) -> None:
@@ -31,13 +33,19 @@ def register_transcription_commands(root: typer.Typer) -> None:
         context = context_from_typer(ctx)
 
         def run() -> None:
-            result = transcribe_speech(
-                audio=audio,
-                language=language,
-                model_revision=model_revision,
-                engine=context.engine(),
-                compute=context.compute,
-            )
+            if on_spark():
+                service = spark_service(context, uses_library=False)
+                source, spoken = resolve_audio_source(audio), require_supported_language(language)
+                sent = read_wav_source(source)
+                result = service.transcribe(source, sent, language=spoken, model_revision=model_revision)
+            else:
+                result = transcribe_speech(
+                    audio=audio,
+                    language=language,
+                    model_revision=model_revision,
+                    engine=context.engine(),
+                    compute=context.compute,
+                )
             if context.json_output:
                 emit_json(model_object(result))
                 return

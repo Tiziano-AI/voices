@@ -14,6 +14,7 @@ from voices.cli_json import (
     require_limit,
     run_cli_action,
 )
+from voices.cli_spark import given, on_spark, spark_service
 from voices.cli_support import console
 from voices.config import DEFAULT_OUTPUT_DIR
 from voices.store.output_store import OutputArtifact, list_output_artifacts, output_artifact_for_name
@@ -74,7 +75,11 @@ def list_outputs(
 
     def run() -> None:
         resolved_limit = require_limit(limit)
-        artifacts = list_output_artifacts(out_dir, voice)
+        if on_spark():
+            service = spark_service(context, uses_library=False, out_dir=given(ctx, "out_dir", out_dir))
+            artifacts = service.outputs_of(voice)
+        else:
+            artifacts = list_output_artifacts(out_dir, voice)
         limited_artifacts = artifacts[:resolved_limit] if resolved_limit is not None else artifacts
         if context.json_output:
             emit_json(collection_payload([_artifact_item(artifact) for artifact in limited_artifacts], resolved_limit))
@@ -98,7 +103,11 @@ def show_output(
     context = context_from_typer(ctx)
 
     def run() -> None:
-        artifact = output_artifact_for_name(out_dir, voice_id, filename_or_path)
+        if on_spark():
+            service = spark_service(context, uses_library=False, out_dir=given(ctx, "out_dir", out_dir))
+            artifact = service.outputs_of(voice_id, Path(filename_or_path).name)[0]  # A name, never a path.
+        else:
+            artifact = output_artifact_for_name(out_dir, voice_id, filename_or_path)
         if context.json_output:
             emit_json(_artifact_payload(artifact))
             return

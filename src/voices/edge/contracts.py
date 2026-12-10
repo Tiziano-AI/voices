@@ -12,6 +12,7 @@ from voices.domain.contracts import (
     OutputRecord,
     VoiceRecord,
     VoiceSaveOutcome,
+    require_non_empty_text,
     require_supported_language,
     require_voice_id,
     validate_output_artifact_name,
@@ -224,6 +225,55 @@ class CloneReviewForm(BaseModel):
         if value is None:
             return None
         return require_voice_id(value)
+
+
+class HeardForm(BaseModel):
+    """Validated multipart metadata for recognizing, or aligning supplied text to, one uploaded clip."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    client_key: str
+    language: str
+    model_revision: str | None = None
+    text: str | None = None
+
+    @field_validator("language")
+    @classmethod
+    def validate_language(cls, value: str) -> str:
+        """Normalize the clip's language."""
+        return require_supported_language(value)
+
+
+class CloneFileForm(BaseModel):
+    """Validated multipart metadata for saving one reviewed take, sent as a file, as a clone voice."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    voice_id: str
+    name: str
+    transcript: str
+    language: str
+    overwrite: bool = False
+
+    @field_validator("voice_id")
+    @classmethod
+    def validate_voice_id(cls, value: str) -> str:
+        return require_voice_id(value)
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        return require_non_empty_text("voice name", value)
+
+    @field_validator("transcript")
+    @classmethod
+    def validate_transcript(cls, value: str) -> str:
+        return require_non_empty_text("reference text", value)
+
+    @field_validator("language")
+    @classmethod
+    def validate_language(cls, value: str) -> str:
+        return require_supported_language(value)
 
 
 class OutputDownloadTarget(BaseModel):

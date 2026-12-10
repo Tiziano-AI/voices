@@ -9,12 +9,14 @@ from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 from voices import config
 from voices.cli_json import context_from_typer, emit_json, model_object, run_cli_action
+from voices.cli_spark import on_spark, spark_service
 from voices.cli_support import console, default_display_name, resolve_optional_name
 from voices.config import get_library_path
 from voices.domain.contracts import require_non_empty_text, require_supported_language, require_voice_id
 from voices.domain.create_contracts import CloneReviewRequest, TranscriptionSegment
 from voices.domain.errors import InvalidInputError, InvalidPromptFileError
 from voices.store.library_store import write_wav
+from voices.workflow.align_speech import read_source
 from voices.workflow.clone_voice import clone_reference_voice, prepare_clone_review
 
 clone_app = typer.Typer(help="Review and save imported reference voices.")
@@ -125,6 +127,24 @@ def review_clone(
         resolved_name = resolve_optional_name(name)
         resolved_voice_id = require_voice_id(voice_id) if voice_id is not None else None
         resolved_transcript = require_non_empty_text("transcript", transcript) if transcript is not None else None
+        if on_spark():
+            asked: dict[str, str | None] = {"language": resolved_language, "transcript": resolved_transcript}
+            asked |= {"name": resolved_name}
+            form = {key: value for key, value in {**asked, "voice_id": resolved_voice_id}.items() if value is not None}
+            service = spark_service(context, library=library)
+            review_path, review_audio_path = _prepare_review_paths(review_out)
+            draft, take = service.review(audio, read_source(audio, "Audio"), form)
+            review_file = CloneReviewFile(
+                audio_path=str(review_audio_path),
+                suggested_voice_id=draft.suggested_voice_id,
+                transcript=draft.transcript,
+                language=draft.language,
+                duration_seconds=draft.duration_seconds,
+                segments=draft.segments,
+            )
+            review_audio_path.write_bytes(take)
+            _keep_review(context.json_output, review_path, review_file)
+            return
         fallback_name = resolved_name or default_display_name(audio.stem)
         prepared = prepare_clone_review(
             engine=context.engine(),
@@ -150,19 +170,24 @@ def review_clone(
             segments=prepared.draft.segments,
         )
         write_wav(review_audio_path, prepared.normalized_audio, config.FALLBACK_SAMPLE_RATE)
-        try:
-            _write_review_file(review_path, review_file)
-        except OSError as exc:
-            review_audio_path.unlink(missing_ok=True)
-            raise InvalidInputError(f"Unable to write review file '{review_path}': {exc}") from exc
-        if context.json_output:
-            emit_json(_review_payload(review_file, review_path))
-            return
-        console.print(f"[green]Review:[/] {review_path}")
-        console.print(f"[green]Audio:[/] {review_audio_path}")
-        console.print(f"[green]Suggested voice:[/] {review_file.suggested_voice_id}")
+        _keep_review(context.json_output, review_path, review_file)
 
     run_cli_action(context, run)
+
+
+def _keep_review(json_output: bool, review_path: Path, review_file: CloneReviewFile) -> None:
+    """Write the review file beside its WAV, and say where both are."""
+    try:
+        _write_review_file(review_path, review_file)
+    except OSError as exc:
+        Path(review_file.audio_path).unlink(missing_ok=True)
+        raise InvalidInputError(f"Unable to write review file '{review_path}': {exc}") from exc
+    if json_output:
+        emit_json(_review_payload(review_file, review_path))
+        return
+    console.print(f"[green]Review:[/] {review_path}")
+    console.print(f"[green]Audio:[/] {review_file.audio_path}")
+    console.print(f"[green]Suggested voice:[/] {review_file.suggested_voice_id}")
 
 
 @clone_app.command("save")
@@ -183,17 +208,24 @@ def save_clone(
         resolved_name = resolve_optional_name(name)
         if resolved_name is None:
             raise InvalidInputError("voice name must not be empty")
-        lib = get_library_path(library)
-        record = clone_reference_voice(
-            voice_id=resolved_id,
-            name=resolved_name,
-            audio_path=Path(review_file.audio_path),
-            transcript=review_file.transcript,
-            language=review_file.language,
-            library=lib,
-            overwrite=overwrite,
-            engine=context.engine(),
-        )
+        if on_spark():
+            service = spark_service(context, library=library)
+            take = Path(review_file.audio_path)
+            form = {"voice_id": resolved_id, "name": resolved_name, "transcript": review_file.transcript}
+            form |= {"language": review_file.language, "overwrite": str(overwrite).lower()}
+            lib, record = service.library, service.save_clone(take, read_source(take, "Reviewed audio"), form)
+        else:
+            lib = get_library_path(library)
+            record = clone_reference_voice(
+                voice_id=resolved_id,
+                name=resolved_name,
+                audio_path=Path(review_file.audio_path),
+                transcript=review_file.transcript,
+                language=review_file.language,
+                library=lib,
+                overwrite=overwrite,
+                engine=context.engine(),
+            )
         payload: dict[str, object] = {
             "voice": model_object(record),
             "paths": {

@@ -11,14 +11,16 @@ from voices.adapter.dgx_compute import execute
 from voices.adapter.ffmpeg_audio import convert_to_reference_audio
 from voices.compute import LOCAL_COMPUTE, ComputeSelection
 from voices.domain.alignment_contracts import AlignmentResult, AlignmentWord
-from voices.domain.audio_contracts import AudioIdentity
+from voices.domain.audio_contracts import AudioIdentity, normalized_audio_identity
 from voices.domain.contracts import require_non_empty_text, require_supported_language
 from voices.domain.engine_contracts import Engine
 from voices.domain.errors import AudioConversionError, GenerationError, InvalidInputError
 from voices.domain.revisions import require_model_revision
+from voices.runtime_identity import RuntimeIdentity
 
 
-def _read_file(path: Path, label: str) -> bytes:
+def read_source(path: Path, label: str) -> bytes:
+    """Read one caller's file whole, naming it by ``label`` when it is missing or unreadable."""
     try:
         if not path.is_file():
             raise InvalidInputError(f"{label} must be an existing file: {path}")
@@ -42,26 +44,17 @@ def align_speech(
     model_id, selected_revision = checkpoints.model("align", model_revision)
     revision = require_model_revision(selected_revision)
     language = require_supported_language(language)
-    try:
-        text = _read_file(text_file, "Text file").decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise InvalidInputError("Text file must contain UTF-8 text.") from exc
-    require_non_empty_text("Text", text)
+    text = read_supplied_text(text_file)
     source = audio.expanduser().resolve()
-    source_hash = hashlib.sha256(_read_file(source, "Audio")).hexdigest()
+    source_hash = hashlib.sha256(read_source(source, "Audio")).hexdigest()
     normalized = np.ascontiguousarray(
         convert_to_reference_audio(source, sample_rate=config.ALIGNER_SAMPLE_RATE), dtype="<f4"
     )
     if normalized.ndim != 1 or not normalized.size or not bool(np.isfinite(normalized).all()):
         raise AudioConversionError("Alignment requires nonempty, finite, normalized mono audio.")
-    if hashlib.sha256(_read_file(source, "Audio")).hexdigest() != source_hash:
+    if hashlib.sha256(read_source(source, "Audio")).hexdigest() != source_hash:
         raise InvalidInputError("Audio source changed during normalization; retry with a stable file.")
-    audio_identity = AudioIdentity(
-        path=str(source),
-        sha256=source_hash,
-        normalized_sha256=hashlib.sha256(normalized.tobytes(order="C")).hexdigest(),
-        duration_seconds=normalized.size / config.ALIGNER_SAMPLE_RATE,
-    )
+    audio_identity = normalized_audio_identity(str(source), source_hash, normalized, config.ALIGNER_SAMPLE_RATE)
     if compute.backend == "dgx":
         result = execute(
             compute,
@@ -77,12 +70,35 @@ def align_speech(
     else:
         aligned = engine.align(audio16k=normalized, text=text, language=language, revision=revision)
         runtime, words = aligned.runtime, list(aligned.words)
+    return alignment_result(words, text, language, model_id, revision, runtime, audio_identity)
+
+
+def read_supplied_text(text_file: Path) -> str:
+    """Read the supplied transcript: UTF-8 and not blank."""
+    try:
+        text = read_source(text_file, "Text file").decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise InvalidInputError("Text file must contain UTF-8 text.") from exc
+    require_non_empty_text("Text", text)
+    return text
+
+
+def alignment_result(
+    words: list[AlignmentWord],
+    text: str,
+    language: str,
+    model_id: str,
+    revision: str,
+    runtime: RuntimeIdentity,
+    audio: AudioIdentity,
+) -> AlignmentResult:
+    """Bind estimated word times to their audio, text and model, refusing a timeline a model should never return."""
     try:
         return AlignmentResult(
             model_id=model_id,
             model_revision=revision,
             runtime=runtime,
-            audio=audio_identity,
+            audio=audio,
             text=text,
             language=language,
             words=words,

@@ -33,10 +33,28 @@ const RESTART_ADVICE: Record<Home, string> = {
 
 let studioHome: Home | null = null;
 
+/** The home whose Studio this page talks to, once the page has read its config; null before. */
+export function knownStudioHome(): Home | null {
+  return studioHome;
+}
+
 /** What the page says once the Studio stops answering: the advice for its home, once the page knows that home. */
 export function studioConnectionLostMessage(home: Home | null = studioHome): string {
   const advice = home === null ? null : RESTART_ADVICE[home];
   return advice ? `Studio connection lost. ${advice}` : 'Studio connection lost.';
+}
+
+/**
+ * What a proxy in front of the Studio answers while the Studio does not answer it, such as the DGX Spark's public
+ * hostname while its service restarts: bad gateway, unavailable, gateway timeout. The Studio itself answers 503 only
+ * with its error envelope, and never 502 or 504.
+ */
+const GATEWAY_STATUSES = new Set([502, 503, 504]);
+
+function studioEnvelope(body: unknown): body is EdgeErrorPayload {
+  if (typeof body !== 'object' || body === null) return false;
+  const { error_code: code, detail } = body as Record<string, unknown>;
+  return typeof code === 'string' && typeof detail === 'string';
 }
 
 async function parseResponse<T>(response: Response): Promise<T> {
@@ -44,18 +62,25 @@ async function parseResponse<T>(response: Response): Promise<T> {
     return (await response.json()) as T;
   }
 
+  let body: unknown = null;
+  try {
+    body = await response.json();
+  } catch {
+    body = null; // Not JSON: a proxy's own page, or no body at all.
+  }
+  // A proxy saying the Studio is out of reach is a lost connection, not the Studio's refusal: the page keeps
+  // following and retries, as when the Studio cannot be reached at all.
+  if (GATEWAY_STATUSES.has(response.status) && !studioEnvelope(body)) {
+    throw new Error(studioConnectionLostMessage());
+  }
   const fallback = {
     error_code: 'UnknownError',
     detail: response.statusText || 'Request failed.',
   } satisfies EdgeErrorPayload;
-
-  let payload = fallback;
-  try {
-    payload = (await response.json()) as EdgeErrorPayload;
-  } catch {
-    payload = fallback;
-  }
-  throw new EdgeRequestError(response.status, payload);
+  throw new EdgeRequestError(
+    response.status,
+    typeof body === 'object' && body !== null ? (body as EdgeErrorPayload) : fallback,
+  );
 }
 
 async function send(input: string, init?: RequestInit): Promise<Response> {

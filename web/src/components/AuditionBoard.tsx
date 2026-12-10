@@ -8,7 +8,7 @@ import {
   type AuditionBoardState,
   type BoardCandidate,
 } from '../hooks/useAuditionBoard';
-import { jobWait } from '../lib/jobs';
+import { jobWait } from '../lib/jobStatus';
 import type { AudioSessionState } from '../lib/types';
 import { JobNotice } from './JobNotice';
 

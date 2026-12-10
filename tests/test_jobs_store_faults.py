@@ -161,6 +161,31 @@ def test_a_cancel_held_as_the_queue_goes_idle_is_still_recorded_once_the_disk_ha
     assert [arguments["text"] for arguments in engine.arguments("speak")] == [RENDER.text]
 
 
+@pytest.mark.parametrize("disk", ["has room again", "is still full"])
+def test_a_take_left_by_a_pause_goes_once_the_cancel_of_its_job_is_recorded(tmp_path, library, disk):
+    engine = FakeEngine()
+    jobs, store = filling(tmp_path, engine)
+    job = jobs.submit(RENDER, client_key="render")
+    store.room = 1  # Room to record the stage running; recording its take's result finds the disk full.
+    with pytest.raises(JobStoreUnwritableError):
+        jobs.step()
+    take = tmp_path / "jobs" / job.id / "stage-0.wav"
+    assert take.exists()
+
+    if disk == "has room again":
+        store.free()
+        assert jobs.cancel(job.id).state == "cancelled"
+    else:
+        assert jobs.cancel(job.id).state == "cancelled"
+        assert take.exists(), "Kept until the cancel is recorded."
+        store.free()
+        drain(jobs)
+    assert recorded(tmp_path, job.id) == ("cancelled", True)
+    assert not take.exists()
+    assert len(engine.arguments("speak")) == 1
+    assert list_output_artifacts(tmp_path / "outputs", "test_voice") == []
+
+
 def test_a_restart_before_a_held_cancel_is_recorded_forgets_it_and_the_job_waits_its_turn_again(tmp_path, library):
     jobs, store = filling(tmp_path, FakeEngine())
     job = jobs.submit(RENDER, client_key="render")

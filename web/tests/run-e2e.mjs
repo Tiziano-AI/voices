@@ -114,6 +114,8 @@ await runFixture('seeded', 'tests/studio-record.spec.ts');
 await runFixture('seeded', 'tests/studio-record-recovery.spec.ts');
 await runFixture('slow', 'tests/studio-cancel.spec.ts');
 await runFixture('slow', 'tests/studio-jobs.spec.ts');
+await runFixture('slow', 'tests/studio-gateway.spec.ts');
+await runFixture('seeded', 'tests/studio-running-cancel.spec.ts');
 await runFixture('stalled', 'tests/studio-stalled.spec.ts');
 await runFixture('stalled', 'tests/studio-stalled-cancel.spec.ts');
 await runFixture('faults', 'tests/studio-faults.spec.ts');

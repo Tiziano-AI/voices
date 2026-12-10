@@ -2,9 +2,10 @@
 
 A job keeps its place by submit order and runs all its stages before the next job starts. Each stage is one engine
 call: on the Mac straight on the in-process engine, on the DGX Spark through the lane that holds the GPU for the
-service's worker; a stage that needs no model runs in place. A stage's output is written to its job's folder before
-anything is decided about it; a kind that publishes then marks the stage ``publishing`` and publishes it as
-``<job>.<stage>``. From that mark on the publication always finishes, and a published stage is never run again.
+service's worker; a stage that needs no model runs in place. ``voices.jobs.stage_runner`` runs one attempt at a stage,
+keeps its take and publishes it. While the lane gets a worker ready the job shows why it waits. That wait is shown,
+not recorded: a restart replaces it with ``service_restarted`` anyway, and a disk that cannot record must not end
+the lane's attempt halfway to the GPU.
 
 Cancelling a job that waits for its turn ends it at once. Cancelling the running job asks the lane to end its
 attempt (the Mac cannot stop an MLX call, so its result is discarded when the call returns); nothing it produced is
@@ -15,45 +16,37 @@ Constructing a runner recovers its store: a publication a crash interrupted is f
 never reached ``publishing``, so it is proven unpublished and goes back to the queue unless its job was cancelled;
 a record that cannot be read is reported in ``problems`` and left as it is, and its client key submits nothing
 until that folder is gone. ``voices.jobs.loop`` runs the queue in the background and pauses it (``stall``) while
-the store cannot record progress.
+the store cannot record progress. A take a cancelled stage left in its job's folder goes once the cancel is recorded.
 """
 
 import re
 import threading
-from collections.abc import Callable
-from contextlib import suppress
 from datetime import datetime, timedelta
-from functools import partial
 from uuid import uuid4
 
-from voices.domain.errors import InvalidInputError, JobKeyConflictError, JobNotFoundError, JobRecordError, VoicesError
+from voices.domain.errors import InvalidInputError, JobKeyConflictError, JobNotFoundError, JobRecordError
 from voices.jobs.book import Clock, JobBook, JobProblem, utc_clock
-from voices.jobs.kind import Kind, StageContext, StageOutput
-from voices.jobs.lane import Attempt, Lane, LaneInterruption
+from voices.jobs.kind import StageContext
+from voices.jobs.lane import Attempt, Lane
 from voices.jobs.loop import STALL_RETRY_SECONDS, QueueLoop, Stall
 from voices.jobs.model import (
     RESTARTED_TEXT,
     Job,
-    Stage,
     StageError,
     WaitCode,
-    after_stage,
     cancelled_from,
-    failed_from,
-    moved,
     new_job,
     settled,
     waiting,
     with_stage,
 )
-from voices.jobs.stages import KINDS, JobRequest, capture, publication_failure, request_digest
+from voices.jobs.stage_runner import StageRunner
+from voices.jobs.stages import KINDS, JobRequest, capture, request_digest
 from voices.jobs.store import JobStore, new_job_id, stage_output_name
 from voices.jobs.takes import JobLimits, TakeShelf
-from voices.store import publication
 
 KEEP_ENDED = timedelta(hours=24)
 _CLIENT_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
-Change = Callable[[Job, datetime], Job]
 
 
 class JobRunner:
@@ -75,6 +68,7 @@ class JobRunner:
     ) -> None:
         self._book = JobBook(store, clock)
         self._lane = lane
+        self._stages = StageRunner(self._book, context, lane)
         self.context = context
         self.takes = TakeShelf(self._book, limits, (context.library, context.out_dir))
         self._keep = keep
@@ -146,7 +140,10 @@ class JobRunner:
             job = job.model_copy(update={"cancel_requested": True})
             attempt = self._active if self._active is not None and self._active.job_id == job_id else None
             if attempt is None:
-                return self._book.commit(cancelled_from(job, 0, self._book.clock()), hold=True)
+                job = self._book.commit(cancelled_from(job, 0, self._book.clock()), hold=True)
+                if job.id not in self._book.held():
+                    self._stages.leftovers(job)
+                return job
             job = self._book.commit(job, hold=True)
             if job.stages[attempt.stage].state != "publishing":
                 attempt.cancelled.set()
@@ -189,7 +186,8 @@ class JobRunner:
 
         Cancels held while the store could not record them are recorded first; until then nothing runs.
         """
-        self._book.record_held()
+        for recorded in self._book.record_held():
+            self._stages.leftovers(recorded)
         with self._book.lock:
             job = self._book.head()
             stage = None if job is None else job.next_stage()
@@ -209,119 +207,19 @@ class JobRunner:
                     self._lane.idle()
             return False
         try:
-            self._run(attempt)
+            self._stages.run(attempt)
         finally:
             with self._book.lock:
                 self._active = None
                 self._book.changed.notify_all()
         return True
 
-    def _run(self, attempt: Attempt) -> None:
-        job = self._book.get(attempt.job_id)
-        stage, kind = job.stages[attempt.stage], KINDS[job.kind]
-        if stage.state == "publishing":
-            self._publish(job.id, stage.index)
-            return
-        if job.cancel_requested:  # Cancelled while the queue was paused: it asks for no worker and runs nothing.
-            self._discard_output(job.id, stage.index)
-            self._book.change(job.id, lambda job, now: cancelled_from(job, attempt.stage, now))
-            return
-        try:
-            if self._lane is not None and attempt.roles:
-                self._lane.ensure_worker(attempt)
-        except LaneInterruption as interruption:
-            self._interrupted(attempt, interruption)
-            return
-        except Exception as error:
-            no_worker = StageError.of(error)
-            self._end(attempt, lambda job, now: failed_from(job, attempt.stage, no_worker, now))
-            return
-        if not self._started(attempt):
-            return
-        try:
-            output = self._call(attempt, kind, stage)
-            digest = self._book.store.write_blob(job.id, stage_output_name(stage.index), output.audio)
-        except LaneInterruption as interruption:
-            self._interrupted(attempt, interruption)
-            return
-        except Exception as error:
-            self._discard_output(job.id, stage.index)
-            self._end(attempt, _close_stage(attempt.stage, state="failed", error=StageError.of(error)))
-            return
-        if self._produced(attempt, kind, output, digest):
-            self._publish(job.id, stage.index)
-
-    def _call(self, attempt: Attempt, kind: Kind, stage: Stage) -> StageOutput:
-        inputs = stage.input
-        if inputs is None:
-            raise JobRecordError(f"Stage {stage.index} of job {attempt.job_id} has no captured input.")
-        read = partial(self._book.store.read_blob, attempt.job_id)
-
-        def call() -> StageOutput:
-            return kind.run(inputs, read, self.context)
-
-        return call() if self._lane is None or not attempt.roles else self._lane.call(attempt, call)
-
-    def _started(self, attempt: Attempt) -> bool:
-        """Mark the stage running, unless its job was cancelled while it waited for a worker."""
-        with self._book.lock:
-            job, now = self._book.get(attempt.job_id), self._book.clock()
-            if job.cancel_requested:
-                self._book.commit(cancelled_from(job, attempt.stage, now))
-                return False
-            job = with_stage(job, attempt.stage, now, state="running", attempt=attempt.attempt_id)
-            self._book.commit(moved(job, "running", now))
-            return True
-
-    def _produced(self, attempt: Attempt, kind: Kind, output: StageOutput, digest: str) -> bool:
-        """Settle a finished call: discarded when cancelled, else returned, or marked for publishing (True)."""
-        with self._book.lock:
-            job, now = self._book.get(attempt.job_id), self._book.clock()
-            if not job.cancel_requested:
-                state = "done" if kind.publish is None else "publishing"
-                job = with_stage(job, attempt.stage, now, state=state, output=output.output, output_sha256=digest)
-                self._book.commit(after_stage(job, now) if kind.publish is None else moved(job, "publishing", now))
-                return kind.publish is not None
-            self._book.commit(cancelled_from(job, attempt.stage, now))
-        self._discard_output(attempt.job_id, attempt.stage)
-        return False
-
-    def _publish(self, job_id: str, index: int) -> None:
-        """Publish one stage as ``<job>.<index>``; a repeat after a crash returns the first publication."""
-        job = self._book.get(job_id)
-        stage, kind = job.stages[index], KINDS[job.kind]
-        publication_id = job.publication_id(index)
-        try:
-            if kind.publish is None or stage.output is None or stage.output_sha256 is None:
-                raise JobRecordError(f"Stage {index} of job {job_id} has nothing recorded to publish.")
-            audio = self._book.store.read_blob(job_id, stage_output_name(index), stage.output_sha256)
-            result = kind.publish(stage.output, audio, publication_id, self.context)
-        except Exception as error:
-            failure = publication_failure(error, publication_id, kind, self.context)
-            self._book.change(job_id, _close_stage(index, state="failed", error=failure))
-            return
-        self._book.change(job_id, _close_stage(index, state="done", result=result))
-        self._forget(kind, publication_id)
-
-    def _interrupted(self, attempt: Attempt, interruption: LaneInterruption) -> None:
-        """Requeue a stage the lane ended before it produced anything, unless its job was cancelled."""
-
-        def requeued(job: Job, now: datetime) -> Job:
-            job = with_stage(job, attempt.stage, now, state="pending", attempt=None)
-            return waiting(job, interruption.code, interruption.text, interruption.holder, now)
-
-        self._end(attempt, requeued)
-
-    def _end(self, attempt: Attempt, change: Change) -> None:
-        """Record how an attempt ended; a cancelled job's unpublished stages are cancelled whatever happened."""
-
-        def ended(job: Job, now: datetime) -> Job:
-            return cancelled_from(job, attempt.stage, now) if job.cancel_requested else change(job, now)
-
-        self._book.change(attempt.job_id, ended)
-
     def _report(self, attempt: Attempt, code: WaitCode, text: str, holder: str | None) -> None:
-        """Show why the active job waits for its worker; ignored once its engine call has started."""
+        """Show why the active job waits for its worker; ignored once its engine call has started.
+
+        Shown, never recorded: a restart queues every job anew with ``service_restarted``, so a recorded wait would
+        never be read back, and a disk that cannot record cannot unwind the lane in the middle of getting the GPU.
+        """
         with self._book.lock:
             if self._active is not attempt:
                 return
@@ -330,17 +228,7 @@ class JobRunner:
                 return
             updated = waiting(job, code, text, holder, self._book.clock())
             if (updated.state, updated.reason) != (job.state, job.reason):
-                self._book.commit(updated)
-
-    def _discard_output(self, job_id: str, index: int) -> None:
-        with suppress(OSError, VoicesError):
-            self._book.store.remove_blob(job_id, stage_output_name(index))
-
-    def _forget(self, kind: Kind, publication_id: str) -> None:
-        """Drop a publication's receipt once its job records the result; a receipt left over is retried at start."""
-        if kind.publication_root is not None:
-            with suppress(OSError, VoicesError):
-                publication.forget(kind.publication_root(self.context), publication_id)
+                self._book.show(updated)
 
     def _recover(self) -> None:
         """Bring every job found to a state the queue can act on, before anything else can reach it."""
@@ -349,16 +237,16 @@ class JobRunner:
                 self._resume(job)
             for stage in self._book.get(job.id).stages:
                 if stage.state == "done":
-                    self._forget(KINDS[job.kind], job.publication_id(stage.index))
+                    self._stages.forget(KINDS[job.kind], job.publication_id(stage.index))
         self.takes.purge(self._keep)
 
     def _resume(self, job: Job) -> None:
         """Finish an interrupted publication; requeue a stage proven unpublished unless the job was cancelled."""
         interrupted = next((stage for stage in job.stages if stage.state in ("running", "publishing")), None)
         if interrupted is not None and interrupted.state == "publishing":
-            self._publish(job.id, interrupted.index)
+            self._stages.publish(job.id, interrupted.index)
         elif interrupted is not None:
-            self._discard_output(job.id, interrupted.index)
+            self._stages.discard_output(job.id, interrupted.index)
 
         def resumed(job: Job, now: datetime) -> Job:
             if interrupted is not None and interrupted.state == "running":
@@ -368,12 +256,3 @@ class JobRunner:
             return settled(waiting(job, "service_restarted", RESTARTED_TEXT, None, now), now)
 
         self._book.change(job.id, resumed)
-
-
-def _close_stage(index: int, **changes: object) -> Change:
-    """A change that ends one stage as given, then moves its job on."""
-
-    def closed(job: Job, now: datetime) -> Job:
-        return after_stage(with_stage(job, index, now, **changes), now)
-
-    return closed

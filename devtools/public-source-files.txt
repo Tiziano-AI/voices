@@ -120,6 +120,7 @@ src/voices/jobs/loop.py
 src/voices/jobs/model.py
 src/voices/jobs/review.py
 src/voices/jobs/runner.py
+src/voices/jobs/stage_runner.py
 src/voices/jobs/stages.py
 src/voices/jobs/store.py
 src/voices/jobs/takes.py
@@ -319,6 +320,7 @@ web/src/hooks/useReviewJob.ts
 web/src/hooks/useStudioController.ts
 web/src/lib/api.ts
 web/src/lib/appState.ts
+web/src/lib/jobStatus.ts
 web/src/lib/jobs.ts
 web/src/lib/previewInput.ts
 web/src/lib/themes.ts
@@ -344,11 +346,13 @@ web/tests/studio-cancel.spec.ts
 web/tests/studio-compare-recovery.spec.ts
 web/tests/studio-creation.spec.ts
 web/tests/studio-faults.spec.ts
+web/tests/studio-gateway.spec.ts
 web/tests/studio-jobs.spec.ts
 web/tests/studio-preview-export.spec.ts
 web/tests/studio-record-recovery.spec.ts
 web/tests/studio-record.spec.ts
 web/tests/studio-retained-empty.spec.ts
+web/tests/studio-running-cancel.spec.ts
 web/tests/studio-stalled-cancel.spec.ts
 web/tests/studio-stalled.spec.ts
 web/tests/studio.spec.ts

@@ -1,6 +1,7 @@
 """A compare is one preview job: each voice's take stands alone, through generation, reference and job-file failures."""
 
 import errno
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ from helpers import seed_voice
 from studio_app import BASE_URL, run, studio_app
 
 from voices.domain.errors import GenerationError
+from voices.jobs.runner import JobRunner
 from voices.jobs.store import JobStore
 from voices.store import library_store
 
@@ -54,18 +56,35 @@ def test_compare_keeps_successful_audio_and_export_when_another_voice_fails(tmp_
     assert len(engine.calls) == 3
 
 
-@pytest.mark.parametrize("failure", ["job-file-write", "reference-directory", "reference-read"])
+def test_a_compare_take_the_disk_refuses_pauses_the_queue_and_is_kept_without_speaking_again(tmp_path, monkeypatch):
+    monkeypatch.setattr("voices.edge.app.JobRunner", partial(JobRunner, retry=0.02))
+    _library(tmp_path)
+    engine = FakeEngine()
+    write_blob = JobStore.write_blob
+    refused: list[str] = []
+
+    def write_take(store, job_id, name, data):
+        if name == "stage-1.wav" and not refused:
+            refused.append(name)
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return write_blob(store, job_id, name, data)
+
+    monkeypatch.setattr(JobStore, "write_blob", write_take)
+    with TestClient(studio_app(tmp_path, engine), base_url=BASE_URL) as client:
+        view = run(client, "preview", {"voice_ids": VOICES, "text": "Keep the successful audio."})
+        assert [stage["state"] for stage in view["stages"]] == ["done", "done", "done"]
+        for stage in view["stages"]:
+            assert client.get(stage["clip"]["audio_url"]).status_code == 200
+    assert refused == ["stage-1.wav"]
+    assert len(engine.calls) == 3, "The refused take was stored once the disk had room, not spoken again."
+
+
+@pytest.mark.parametrize("failure", ["reference-directory", "reference-read"])
 def test_compare_keeps_successful_takes_through_voice_io_failure(tmp_path, monkeypatch, failure):
     library = _library(tmp_path)
     engine = FakeEngine()
-    write_blob = JobStore.write_blob
     open_directory = library_store.os.open
     open_asset = library_store._open_voice_asset
-
-    def write_take(store, job_id, name, data):
-        if name == "stage-1.wav":
-            raise OSError(errno.ENOSPC, "No space left on device")
-        return write_blob(store, job_id, name, data)
 
     def open_reference_directory(path, flags, *args, **kwargs):
         if path == library / "beta_voice":
@@ -90,7 +109,6 @@ def test_compare_keeps_successful_takes_through_voice_io_failure(tmp_path, monke
         return Unreadable(handle) if voice_id == "beta_voice" else handle
 
     patches = {
-        "job-file-write": (JobStore, "write_blob", write_take),
         "reference-directory": (library_store.os, "open", open_reference_directory),
         "reference-read": (library_store, "_open_voice_asset", open_reference_asset),
     }
@@ -99,18 +117,12 @@ def test_compare_keeps_successful_takes_through_voice_io_failure(tmp_path, monke
             patch.setattr(*patches[failure])
             view = run(client, "preview", {"voice_ids": VOICES, "text": "Keep the successful audio."})
         alpha, beta, gamma = view["stages"]
-        expected_code = "internal" if failure == "job-file-write" else "invalid_voice_entry"
-        assert beta["clip"] is None and beta["error"]["code"] == expected_code
-        expected_cause = {
-            "job-file-write": "No space left on device",
-            "reference-directory": "Permission denied",
-            "reference-read": "Input/output error",
-        }[failure]
+        assert beta["clip"] is None and beta["error"]["code"] == "invalid_voice_entry"
+        expected_cause = {"reference-directory": "Permission denied", "reference-read": "Input/output error"}[failure]
         assert expected_cause in beta["error"]["message"]
-        if failure != "job-file-write":
-            assert "beta_voice" in beta["error"]["message"] and "Check" in beta["error"]["message"]
-            assert str(library) not in beta["error"]["message"]
-        assert len(engine.calls) == (3 if failure == "job-file-write" else 2)
+        assert "beta_voice" in beta["error"]["message"] and "Check" in beta["error"]["message"]
+        assert str(library) not in beta["error"]["message"]
+        assert len(engine.calls) == 2
         for stage in (alpha, gamma):
             audio = client.get(stage["clip"]["audio_url"])
             assert client.get(_export(client, stage["clip"])["audio_url"]).content == audio.content

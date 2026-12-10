@@ -15,6 +15,7 @@ CLI does not yet.
 | `voices.jobs.store` | One folder per job, written so that a crash never leaves half a record. |
 | `voices.jobs.book` | The runner's jobs in memory and on disk under one lock; every change wakes waiters. It holds a cancel the store cannot record and names the job folders it cannot act on. |
 | `voices.jobs.runner` | `JobRunner`: submit, cancel, the queue and recovery. |
+| `voices.jobs.stage_runner` | One attempt at a stage: worker, engine call, take and publication; it keeps a take the store refused until it can store it. |
 | `voices.jobs.loop` | The queue's background thread, and its pause while the store cannot record progress. |
 | `voices.jobs.lane` | The `Lane` protocol a DGX Spark service implements; the Mac passes none. |
 
@@ -40,7 +41,9 @@ the job's `revision`; `wait(job_id, timeout, revision=...)` returns at the next 
 the timeout.
 
 A queued job carries a `reason`: `code`, `text`, `holder` (who holds what it waits for, when known) and `since`,
-when it began waiting for that reason. Repeating the same code keeps `since`.
+when it began waiting for that reason. Repeating the same code keeps `since`. A reason is shown, never recorded: a
+restart gives every queued job `service_restarted` anyway, so a lane's report writes nothing and a full disk cannot
+end it.
 
 | Code | Set by | Meaning |
 | --- | --- | --- |
@@ -62,12 +65,15 @@ needs no model (a review given its transcript) skips the lane.
 `step()` runs one stage on the caller's thread and returns False once nothing waits; `start()` and `close()` run
 the queue on one background thread. A failed engine call fails its stage and the job's later stages still run.
 
-A failure to record progress (a full disk, a folder made unwritable) pauses the queue instead of ending that thread.
-`stall` then keeps since when and why, in words for a person, every job not ended shows it, and the lane hears
-`idle()`. Every 5 seconds the thread proves the store writes again (`JobStore.probe()`) before any lane or engine
-work, then carries on from what each job last recorded, as a restart would: a stage recorded `publishing` publishes
-again under its id and gets the first publication back, a stage whose result was never recorded runs its engine
-call again, and a published stage never runs twice. Nothing restarts the thread; it never stops before `close()`.
+A failure to record progress (a full disk, a folder made unwritable) anywhere in a job's path, storing its take
+included, pauses the queue instead of ending that thread; only the engine's own failure fails a stage. `stall` then
+keeps since when and why, in words for a person, every job not ended shows it, and the lane hears `idle()`. Every 5
+seconds the thread proves the store writes again (`JobStore.probe()`) before any lane or engine work, then carries
+on from what each job last recorded, as a restart would: a stage recorded `publishing` publishes again under its id
+and gets the first publication back; a take the store refused, kept in memory meanwhile, is stored without speaking
+again; any other stage whose result was never recorded returns to `pending` and runs its engine call again; a
+published stage never runs twice. A refused write leaves no part of a take on disk. Nothing restarts the thread; it
+never stops before `close()`.
 
 ## The lane
 
@@ -81,7 +87,10 @@ call again, and a published stage never runs twice. Nothing restarts the thread;
 
 Either blocking method may raise `LaneInterruption(code, text, holder)`: the stage never produced output, so it
 returns to `pending`, the job queues with that reason, and the next attempt runs the engine call again. Reports
-reach the job only before its engine call starts. The DGX Spark's lane is [`SlotLane`](spark-lane.md).
+reach the job only before its engine call starts; `attempt.wait` never writes, so it never raises a store fault.
+The queue can pause right after `ensure_worker` or `call` returns, on a record the store refuses: the lane then
+hears `idle()` with its worker bound. Once the store writes again, a kept take is stored with neither method
+called; any other stage starts a new attempt. The DGX Spark's lane is [`SlotLane`](spark-lane.md).
 
 ## Cancelling
 
@@ -97,6 +106,7 @@ reach the job only before its engine call starts. The DGX Spark's lane is [`Slot
   so nothing runs before they are recorded. A restart before then forgets them, and the job comes back as last
   recorded: queued with `service_restarted`, or its interrupted stage requeued. A store that still cannot write
   fails the restart's recovery instead.
+- A take a pause left unrecorded (its stage still `running`) is removed as soon as the cancel is recorded.
 
 ## Store
 
@@ -161,9 +171,14 @@ Waits poll the runner on the event loop, so watching pages hold no worker thread
 A browser opens about six connections to one host, so `web/src/lib/jobs.ts` keeps one watch for all of a page's
 jobs, shows a banner while it cannot reach the Studio, naming the home's way to bring it back (on the Mac, running
 `voices ui` again), and retries after 1, 2 and then every 5 seconds; the first ask after that answers at once.
+A 502, 503 or 504 whose body is not the Studio's `{error_code, detail}` comes from a proxy in front of it (the DGX
+Spark's public hostname while its service restarts) and counts as lost too: the page keeps following, retries and
+sends owed cancels again. The Studio's own 503 always carries that envelope and stays a refusal.
 
 The page shows a queued job's reason, and from 5 seconds on how long it has waited, with **Cancel**, wherever the
-job was started. While the queue is paused, one banner gives the pause's text and each job says it is paused, still
+job was started. While a job starts, runs or saves, it says so and what **Cancel** does then on this home: on the
+Mac the step under way finishes and is thrown away, on the DGX Spark its worker stops at once, and a save under way
+finishes and is kept; nothing after it runs. While the queue is paused, one banner gives the pause's text and each job says it is paused, still
 with **Cancel**. Closing a panel, choosing another voice, removing a board card or clearing the board cancels the jobs
 it started. Until the Studio records a cancel, a banner (also inside the creation dialog) says what it owes: held
 cancels, which the watch follows and sends again to a Studio that restarted and forgot them while the page is open;

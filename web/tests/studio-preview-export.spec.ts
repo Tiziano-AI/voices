@@ -181,14 +181,14 @@ test('compare saves keep successful downloads through partial failure and retry'
       await route.fulfill({
         status: 503,
         contentType: 'application/json',
-        body: JSON.stringify({ detail: 'Synthetic export failure.' }),
+        body: JSON.stringify({ error_code: 'PreviewStorageError', detail: 'Synthetic export failure.' }),
       });
     } else {
       await route.continue();
     }
   });
   await page.getByRole('button', { name: 'Save compared clips' }).click();
-  await expect(page.getByText(/1 compared clip\(s\) could not be saved/)).toBeVisible();
+  await expect(page.getByText('1 compared clip(s) could not be saved. Synthetic export failure.')).toBeVisible();
   const downloads = page.locator('.compare-lane').getByRole('link', { name: 'WAV', exact: true });
   await expect(downloads).toHaveCount(1);
   const retainedHref = await downloads.first().getAttribute('href');

@@ -157,47 +157,54 @@ test('a design refused for a saved id names the way out on this form', async ({ 
   await page.screenshot({ path: path.join(screenshotDir, 'story-job-refused.png'), fullPage: true });
 });
 
-test('a cancel the Studio held is sent again once a restarted Studio has forgotten it', async ({ page }) => {
-  // The Studio answers the deck's preview as queued, holds its cancel (it cannot save it), then restarts: the
-  // watch loses it once, and the restarted Studio shows the job queued again, at the very revision the page holds.
-  const job = { ...endedJob('preview', [stage(0, { state: 'pending' })]), state: 'queued' as const, ahead: 1 };
-  const waiting = { code: 'behind_job', text: 'Waiting.', holder: null, since: job.observed_at };
-  const queued: StudioJob = { ...job, revision: 1, reason: waiting };
-  const held: StudioJob = { ...job, state: 'cancelled', revision: 2, cancel_requested: true, cancel_held: true };
-  const forgotten: StudioJob = { ...queued, revision: 2, reason: { ...waiting, code: 'service_restarted' } };
-  const recorded: StudioJob = { ...held, revision: 3, cancel_held: false };
-  const cancels: string[] = [];
-  const watches: URL[] = [];
-  await page.route('**/api/jobs/preview', (route) => fulfillJob(route, queued));
-  await page.route(`**/api/jobs/${job.id}/cancel`, async (route) => {
-    cancels.push(route.request().method());
-    await route.fulfill({ json: cancels.length === 1 ? held : recorded });
+// The restarting Studio is out of reach: the connection fails, or a proxy in front of it answers for it.
+for (const lost of ['fails', "gets a proxy's 502"] as const) {
+  test(`a cancel the Studio held is sent again once a restarted Studio has forgotten it (the watch ${lost})`, async ({
+    page,
+  }) => {
+    // The Studio answers the deck's preview as queued, holds its cancel (it cannot save it), then restarts: the
+    // watch loses it once, and the restarted Studio shows the job queued again, at the very revision the page holds.
+    const job = { ...endedJob('preview', [stage(0, { state: 'pending' })]), state: 'queued' as const, ahead: 1 };
+    const waiting = { code: 'behind_job', text: 'Waiting.', holder: null, since: job.observed_at };
+    const queued: StudioJob = { ...job, revision: 1, reason: waiting };
+    const held: StudioJob = { ...job, state: 'cancelled', revision: 2, cancel_requested: true, cancel_held: true };
+    const forgotten: StudioJob = { ...queued, revision: 2, reason: { ...waiting, code: 'service_restarted' } };
+    const recorded: StudioJob = { ...held, revision: 3, cancel_held: false };
+    const cancels: string[] = [];
+    const watches: URL[] = [];
+    await page.route('**/api/jobs/preview', (route) => fulfillJob(route, queued));
+    await page.route(`**/api/jobs/${job.id}/cancel`, async (route) => {
+      cancels.push(route.request().method());
+      await route.fulfill({ json: cancels.length === 1 ? held : recorded });
+    });
+    await page.route(
+      (url) => url.pathname === '/api/jobs' && url.searchParams.has('watch'),
+      async (route) => {
+        const url = new URL(route.request().url());
+        if (url.searchParams.get('watch') !== `${job.id}:2`) return; // Following the queued job: nothing changes.
+        watches.push(url);
+        // The Studio restarts; then the page asks at once; later asks wait while the cancel is sent again.
+        if (watches.length === 1 && lost === 'fails') await route.abort('failed');
+        else if (watches.length === 1)
+          await route.fulfill({ status: 502, contentType: 'text/html', body: '<h1>502</h1>' });
+        else if (watches.length === 2) await route.fulfill({ json: [forgotten] });
+      },
+    );
+
+    await page.goto(baseUrl);
+    await page.getByLabel('Line', { exact: true }).fill('Cancel me before the restart.');
+    await page.getByRole('button', { name: 'Play preview', exact: true }).click();
+    const deck = page.locator('.performance-deck .job-notice');
+    await deck.getByRole('button', { name: 'Cancel preview', exact: true }).click();
+    const notice = page.locator('.cancel-banner');
+    await expect(notice).toHaveText(
+      'Voices stopped a job you cancelled, but cannot save that cancel until it can save its work again. Keep ' +
+        'this page open: if the Studio restarts before then, this page cancels that job again.',
+    );
+
+    await expect(notice).toHaveCount(0);
+    expect(cancels).toEqual(['POST', 'POST']);
+    expect(watches.slice(0, 2).map((url) => url.searchParams.get('wait'))).toEqual(['25', '0']);
+    expect(watches.every((url) => !url.searchParams.has('stalled'))).toBe(true);
   });
-  await page.route(
-    (url) => url.pathname === '/api/jobs' && url.searchParams.has('watch'),
-    async (route) => {
-      const url = new URL(route.request().url());
-      if (url.searchParams.get('watch') !== `${job.id}:2`) return; // Following the queued job: nothing changes.
-      watches.push(url);
-      // The Studio restarts; then the page asks at once; later asks wait while the cancel is sent again.
-      if (watches.length === 1) await route.abort('failed');
-      else if (watches.length === 2) await route.fulfill({ json: [forgotten] });
-    },
-  );
-
-  await page.goto(baseUrl);
-  await page.getByLabel('Line', { exact: true }).fill('Cancel me before the restart.');
-  await page.getByRole('button', { name: 'Play preview', exact: true }).click();
-  const deck = page.locator('.performance-deck .job-notice');
-  await deck.getByRole('button', { name: 'Cancel preview', exact: true }).click();
-  const notice = page.locator('.cancel-banner');
-  await expect(notice).toHaveText(
-    'Voices stopped a job you cancelled, but cannot save that cancel until it can save its work again. Keep ' +
-      'this page open: if the Studio restarts before then, this page cancels that job again.',
-  );
-
-  await expect(notice).toHaveCount(0);
-  expect(cancels).toEqual(['POST', 'POST']);
-  expect(watches.slice(0, 2).map((url) => url.searchParams.get('wait'))).toEqual(['25', '0']);
-  expect(watches.every((url) => !url.searchParams.has('stalled'))).toBe(true);
-});
+}

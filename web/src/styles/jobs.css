@@ -1,4 +1,4 @@
-/* A job waiting its turn: why, for how long, and a way to cancel it. */
+/* A job waiting its turn (why, for how long) or under way (what Cancel does now), and a way to cancel it. */
 .job-notice {
   display: flex;
   flex-wrap: wrap;
@@ -24,9 +24,14 @@
   font-weight: 600;
 }
 
-.job-notice-waited {
+.job-notice-waited,
+.job-notice-cancel {
   color: var(--text-muted);
   font-size: 0.78rem;
+}
+
+.job-notice.is-compact .job-notice-cancel {
+  font-size: 0.72rem;
 }
 
 .job-notice.is-compact {

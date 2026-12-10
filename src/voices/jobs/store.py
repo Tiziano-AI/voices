@@ -140,12 +140,18 @@ class JobStore:
             self._flush_directory(job_fd)
 
     def write_blob(self, job_id: str, name: str, data: bytes) -> str:
-        """Write one file of a job, replacing an earlier attempt's; return its digest for the record."""
+        """Write one file of a job, replacing an earlier attempt's; return its digest for the record. A write the
+        disk refuses leaves no part of the file to hold its space."""
         name = _blob_name(name)
         with self._job(job_id) as job_fd:
             if durable.entry(job_fd, name) is not None:
                 durable.unlink(job_fd, name)
-            self._write(job_fd, name, data)
+            try:
+                self._write(job_fd, name, data)
+            except OSError:
+                with suppress(OSError):
+                    durable.unlink(job_fd, name)
+                raise
             self._flush_directory(job_fd)
         return sha256(data)
 

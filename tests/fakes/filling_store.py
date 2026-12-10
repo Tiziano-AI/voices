@@ -1,7 +1,7 @@
 """A job store on a disk that fills up: writes are refused while it is full, until the test frees it.
 
-:class:`FillingStore` fills after a number of record saves; :func:`fill_disk` makes every job store refuse its
-writes while an event is set, as a full disk does.
+:class:`FillingStore` fills after a number of record saves; :class:`TakeRefusingStore` refuses only a stage's take;
+:func:`fill_disk` makes every job store refuse its writes while an event is set, as a full disk does.
 """
 
 import errno
@@ -46,6 +46,21 @@ class FillingStore(JobStore):
         if self.room <= 0:
             self.refused += 1
             raise OSError(errno.ENOSPC, FULL)
+
+
+class TakeRefusingStore(JobStore):
+    """A disk with room for job records and the queue's probe but not for a stage's take while ``full``."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(root)
+        self.full = False
+        self.refused = 0
+
+    def write_blob(self, job_id: str, name: str, data: bytes) -> str:
+        if self.full and name.startswith("stage-"):
+            self.refused += 1
+            raise OSError(errno.ENOSPC, FULL)
+        return super().write_blob(job_id, name, data)
 
 
 def fill_disk(monkeypatch: pytest.MonkeyPatch, full: threading.Event) -> None:

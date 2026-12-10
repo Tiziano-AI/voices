@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 
-import { jobWait } from '../lib/jobs';
+import { knownStudioHome } from '../lib/api';
+import { jobUnderWay, jobWait } from '../lib/jobStatus';
 import type { JobView } from '../lib/types';
 
 interface JobNoticeProps {
@@ -15,9 +16,10 @@ interface JobNoticeProps {
 }
 
 /**
- * While a job waits its turn, or the queue is paused, say why (and for how long once that is a few seconds), and
- * offer to cancel it. A paused queue cannot save a cancel yet, so the Studio holds it and the page says so above
- * everything (`jobCancelNotice`). Shows nothing otherwise.
+ * While a job waits its turn, or the queue is paused, say why (and for how long once that is a few seconds); while
+ * it runs or saves what it made, say what Cancel does now on this home. Either way offer to cancel it. A paused
+ * queue cannot save a cancel yet, so the Studio holds it and the page says so above everything (`jobCancelNotice`).
+ * Shows nothing once the job has ended.
  */
 export function JobNotice({ job, label, onCancel, heading, compact = false }: JobNoticeProps) {
   const [now, setNow] = useState(() => Date.now());
@@ -31,12 +33,20 @@ export function JobNotice({ job, label, onCancel, heading, compact = false }: Jo
   }, [waiting]);
 
   const wait = jobWait(job, now);
-  if (!wait) return null;
+  const underWay = wait ? null : jobUnderWay(job, knownStudioHome(), compact);
+  if (!wait && !underWay) return null;
+  const text = wait?.text ?? underWay?.text;
   return (
-    <div className={compact ? 'job-notice is-compact' : 'job-notice'} role="status" data-wait-code={wait.code}>
+    <div
+      className={compact ? 'job-notice is-compact' : 'job-notice'}
+      role="status"
+      data-wait-code={wait?.code}
+      data-under-way={underWay?.state}
+    >
       <p>
-        <strong>{heading ? `${heading}: ${wait.text}` : wait.text}</strong>
-        {wait.waited ? <span className="job-notice-waited"> {wait.waited}</span> : null}
+        <strong>{heading ? `${heading}: ${text}` : text}</strong>
+        {wait?.waited ? <span className="job-notice-waited"> {wait.waited}</span> : null}
+        {underWay ? <span className="job-notice-cancel"> {underWay.cancel}</span> : null}
       </p>
       <button
         type="button"

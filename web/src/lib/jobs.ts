@@ -5,7 +5,8 @@ import type { JobView, StageView } from './types';
  * The Studio runs its engine work as jobs: a page submits one, then follows it until it ends. Every job this page
  * follows is watched through one long-poll (`GET /api/jobs?watch=`), so many waiting cards hold one connection. A
  * lost connection is retried while anything is followed: jobs outlive a Studio restart, so following resumes, and
- * the first answer after it is asked for at once, so a restarted Studio's jobs show as they now are. The watch also
+ * the first answer after it is asked for at once, so a restarted Studio's jobs show as they now are. A proxy that
+ * answers for a Studio it cannot reach (`api.ts`) is a lost connection too, never the Studio refusing. The watch also
  * says whether it last saw the queue paused (`stalled`): a pause records nothing, so only that wakes it.
  *
  * A cancel is the Studio's to keep: the page sends it and owes the person the truth about it until the Studio has
@@ -16,10 +17,7 @@ import type { JobView, StageView } from './types';
 
 const WATCH_WAIT_SECONDS = 25;
 /** The wait of every job not ended while the queue is paused, because the Studio cannot record their progress. */
-const QUEUE_STALLED = 'queue_stalled';
-const QUEUE_STALLED_NOTICE = 'Paused until Voices can save its work again.';
-/** A wait says how long it has lasted only from this many seconds on: a moment's wait is not worth a number. */
-const SHOW_WAITED_FROM_SECONDS = 5;
+export const QUEUE_STALLED = 'queue_stalled';
 const RETRY_DELAYS_MS = [1000, 2000, 5000];
 const ENDED = new Set(['done', 'failed', 'cancelled']);
 
@@ -414,36 +412,4 @@ export function finishedStage(view: JobView, index = 0): StageView {
   if (stage?.state === 'done') return stage;
   if (stage?.error) throw new JobStageError(stage.error.code, stage.error.message);
   throw new JobStageError('cancelled', STAGE_CANCELLED_MESSAGE);
-}
-
-/**
- * Why a job waits, in words for the person at the Studio, and how long it has waited once that is a few seconds;
- * null if it does not wait. A queued job waits its turn; any job not ended waits while the queue is paused.
- */
-export function jobWait(
-  view: JobView | null,
-  now: number,
-): { code: string; text: string; waited: string | null } | null {
-  if (!view?.reason || jobEnded(view)) return null;
-  const { code, since, text } = view.reason;
-  if (code === 'behind_job' && view.ahead === 0) return null;
-  const waitedMs = Date.parse(view.observed_at) - Date.parse(since) + (now - view.received_at);
-  return {
-    code,
-    text:
-      code === 'behind_job'
-        ? `Waiting for ${view.ahead} earlier ${view.ahead === 1 ? 'job' : 'jobs'} to finish.`
-        : code === QUEUE_STALLED
-          ? QUEUE_STALLED_NOTICE // The page says why once, above everything (`jobQueuePause`).
-          : text,
-    waited: waitedLabel(waitedMs),
-  };
-}
-
-function waitedLabel(milliseconds: number): string | null {
-  const seconds = Math.floor(milliseconds / 1000);
-  if (seconds < SHOW_WAITED_FROM_SECONDS) return null;
-  if (seconds < 60) return `Waited ${seconds} s so far.`;
-  const rest = seconds % 60;
-  return `Waited ${Math.floor(seconds / 60)} min${rest > 0 ? ` ${rest} s` : ''} so far.`;
 }

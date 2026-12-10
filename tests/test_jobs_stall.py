@@ -13,14 +13,16 @@ from pathlib import Path
 import pytest
 from fakes.clock import START, FakeClock
 from fakes.engine import FakeEngine
-from fakes.filling_store import FULL, FillingStore, fill_disk
-from fakes.lane import FakeLane
+from fakes.filling_store import FULL, FillingStore, TakeRefusingStore, fill_disk
+from fakes.lane import FakeLane, interrupted_once
 from fastapi.testclient import TestClient
 from helpers import seed_voice
-from job_scenarios import RENDER
+from job_scenarios import RENDER, drain
 from studio_app import BASE_URL, finished, studio_app, submit
 
+from voices.domain.errors import JobStoreUnwritableError
 from voices.jobs.kind import StageContext
+from voices.jobs.lane import Attempt
 from voices.jobs.runner import JobRunner
 from voices.store.output_store import list_output_artifacts
 
@@ -94,6 +96,112 @@ def test_a_store_full_before_the_engine_call_runs_nothing_until_it_records_then_
 
     assert len(engine.arguments("speak")) == 1
     assert len(list_output_artifacts(tmp_path / "outputs", "test_voice")) == 1
+
+
+def test_a_take_the_disk_refuses_pauses_the_queue_and_is_stored_once_it_can_without_speaking_again(tmp_path, library):
+    lane = FakeLane()
+    engine = FakeEngine()
+    store = TakeRefusingStore(tmp_path / "jobs")
+    context = StageContext(engine, tmp_path / "library", tmp_path / "outputs")
+    jobs = JobRunner(store, context, lane, FakeClock(), retry=0.01)
+    first = jobs.submit(RENDER, client_key="first")
+    second = jobs.submit(RENDER.model_copy(update={"text": "Behind the full disk."}), client_key="second")
+    store.full = True
+    jobs.start()
+    try:
+        until(lambda: store.refused >= 3)  # The queue tried again and again: its probe fits, the take does not.
+        assert jobs.stall is not None
+        assert f"Voices cannot save its work in {tmp_path / 'jobs'} ({FULL})" in jobs.stall.text
+        assert [jobs.get(job.id).state for job in (first, second)] == ["running", "queued"], "Nothing failed."
+        assert len(engine.arguments("speak")) == 1, "The take waits in memory: the engine never speaks it again."
+        assert [event[0] for event in lane.events] == ["ensure", "call", "idle"]
+        assert not (tmp_path / "jobs" / first.id / "stage-0.wav").exists(), "No part of the take holds the disk."
+
+        store.full = False
+        assert [jobs.wait(job.id, 10).state for job in (first, second)] == ["done", "done"]
+        until(lambda: len(lane.named("idle")) == 2)
+    finally:
+        jobs.close()
+
+    assert [arguments["text"] for arguments in engine.arguments("speak")] == [RENDER.text, "Behind the full disk."]
+    assert len(list_output_artifacts(tmp_path / "outputs", "test_voice")) == 2
+    assert [event[0] for event in lane.events] == ["ensure", "call", "idle", "ensure", "call", "idle"]
+
+
+def test_a_wait_is_shown_without_a_write_so_a_full_disk_cannot_end_the_lane_or_fail_the_job(tmp_path, library):
+    shown = []
+
+    def waits_on_a_full_disk(attempt: Attempt) -> None:
+        store.fill()
+        try:
+            attempt.wait("slot_wait", "Another studio holds the GPU.", "studio-b")
+        finally:
+            store.free()  # Room again before the job records its next step.
+        shown.append(jobs.get(attempt.job_id))
+
+    lane = FakeLane(before_worker=waits_on_a_full_disk)
+    engine = FakeEngine()
+    jobs, store, _clock = filling_runner(tmp_path, engine, room=10_000, lane=lane)
+    job = jobs.submit(RENDER, client_key="render")
+    drain(jobs)
+
+    assert jobs.get(job.id).state == "done", "The lane got its worker and the job ran."
+    assert len(engine.arguments("speak")) == 1
+    (waiting,) = shown
+    assert waiting.state == "queued"
+    assert waiting.reason is not None and (waiting.reason.code, waiting.reason.holder) == ("slot_wait", "studio-b")
+    assert store.refused == 0, "Showing the wait wrote nothing."
+
+
+def test_a_full_disk_while_the_lane_gets_a_worker_pauses_the_queue_once_the_stage_would_start(tmp_path, library):
+    def waits(attempt: Attempt) -> None:
+        attempt.wait("loading_model", "Loading the speech model.")
+
+    lane = FakeLane(before_worker=waits)
+    engine = FakeEngine()
+    jobs, store, _clock = filling_runner(tmp_path, engine, room=0, lane=lane)
+    job = jobs.submit(RENDER, client_key="render")
+    jobs.start()
+    try:
+        until(lambda: jobs.stall is not None)
+        shown = jobs.get(job.id)
+        assert shown.reason is not None and shown.reason.code == "loading_model", "The wait shows in the job."
+        assert [event[0] for event in lane.events] == ["ensure", "idle"], "The worker is ready; the pause idles it."
+        store.free()
+        assert jobs.wait(job.id, 10).state == "done"
+        until(lambda: len(lane.named("idle")) == 2)
+    finally:
+        jobs.close()
+
+    assert [event[0] for event in lane.events] == ["ensure", "idle", "ensure", "call", "idle"]
+    assert len(engine.arguments("speak")) == 1
+
+
+def test_a_stage_a_pause_cut_short_shows_why_it_waits_for_the_gpu_again(tmp_path, library):
+    seen = []
+
+    def waits_again(attempt: Attempt) -> None:
+        if len(lane.attempts) == 2:
+            attempt.wait("slot_wait", "Another studio holds the GPU.", "studio-b")
+            seen.append(jobs.get(attempt.job_id))
+
+    lane = FakeLane(before_worker=waits_again, during_call=interrupted_once("memory_short", "Memory ran short."))
+    engine = FakeEngine()
+    # Room to record the stage running (1), not the requeue after the lane ended its call (2).
+    jobs, store, _clock = filling_runner(tmp_path, engine, room=1, lane=lane)
+    job = jobs.submit(RENDER, client_key="render")
+    with pytest.raises(JobStoreUnwritableError):
+        jobs.step()
+    assert jobs.get(job.id).stages[0].state == "running"
+
+    store.free()
+    drain(jobs)
+    (again,) = seen
+    assert again.state == "queued"
+    assert again.reason is not None and (again.reason.code, again.reason.holder) == ("slot_wait", "studio-b")
+    assert again.stages[0].state == "pending"
+    assert jobs.get(job.id).state == "done"
+    assert len(engine.arguments("speak")) == 1
 
 
 def test_a_paused_queue_shows_on_every_job_still_waiting_in_the_watch_and_in_the_service_view(tmp_path, monkeypatch):

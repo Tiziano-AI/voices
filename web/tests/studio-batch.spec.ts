@@ -27,7 +27,8 @@ async function openBatch(page: Page): Promise<{ dialog: Locator; batch: Locator;
   const dialog = page.getByRole('dialog');
   await dialog.getByText('Prompt-pack batch design').click();
   const batch = dialog.locator('details');
-  return { dialog, batch, status: batch.getByRole('status') };
+  // The run's outcome; a running run's own notice (`.job-notice`) is a status too.
+  return { dialog, batch, status: batch.locator('[role="status"]:not(.job-notice)') };
 }
 
 test('prompt-pack dry run previews each row beside the controls, then the real run creates', async ({ page }) => {

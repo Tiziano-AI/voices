@@ -2,9 +2,11 @@
 
 A change is saved to the job's record before the book shows it, so what any caller reads has already been recorded,
 and every change bumps the job's ``revision`` and wakes whoever waits on it. A write the disk refuses is reported as
-:class:`JobStoreUnwritableError` and changes nothing. The one exception is a change the caller asks the book to
-hold (a cancel): while the store cannot record it, it is shown at once all the same, kept in memory only (``held``),
-and recorded by :meth:`JobBook.record_held` once the store can. A restart before then forgets it.
+:class:`JobStoreUnwritableError` and changes nothing. Two exceptions. A change the caller asks the book to hold (a
+cancel): while the store cannot record it, it is shown at once all the same, kept in memory only (``held``), and
+recorded by :meth:`JobBook.record_held` once the store can. A restart before then forgets it. And a state that need
+not outlive the process (why a job waits for its worker) is only shown (:meth:`JobBook.show`); the job's next
+recorded change records it with that change.
 
 The book also keeps what it found and could not act on at load: job folders whose record cannot be read, and jobs
 that repeat another's client key. Each is reported (:meth:`JobBook.problems`) for as long as its folder is there.
@@ -147,16 +149,25 @@ class JobBook:
             self.changed.notify_all()
             return job
 
+    def show(self, job: Job) -> Job:
+        """Show a job's new state and wake its waiters without recording it: for a state a restart replaces anyway,
+        so it never waits on, or fails for, the disk."""
+        with self.lock:
+            job = job.model_copy(update={"revision": self._jobs[job.id].revision + 1})
+            self._jobs[job.id] = job
+            self.changed.notify_all()
+            return job
+
     def held(self) -> frozenset[str]:
         """The jobs whose current state is shown but not yet recorded, because the store could not record it."""
         with self.lock:
             return frozenset(self._held)
 
-    def record_held(self) -> None:
-        """Record every held state, in submit order; raise :class:`JobStoreUnwritableError` while the store cannot."""
+    def record_held(self) -> list[Job]:
+        """Record every held state, in submit order, and return those jobs; raise :class:`JobStoreUnwritableError`
+        while the store cannot."""
         with self.lock:
-            for job in [job for job in self.jobs() if job.id in self._held]:
-                self.commit(job)
+            return [self.commit(job) for job in self.jobs() if job.id in self._held]
 
     def change(self, job_id: str, change: Callable[[Job, datetime], Job]) -> Job:
         """Apply one change to a job's current state at the clock's present time, and record it."""

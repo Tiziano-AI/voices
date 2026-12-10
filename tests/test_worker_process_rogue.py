@@ -66,8 +66,11 @@ def test_a_worker_starts_with_the_standard_descriptors_and_the_lock_alone(rogue,
     ],
 )
 def test_a_worker_is_returned_only_after_a_valid_hello_from_itself(rogue, hello, ending, status):
+    # Only silence is ended by the deadline. The others end on what the worker sends, however late a busy
+    # machine starts it, so they keep the service's own deadline.
+    deadline = {"hello_within": 0.5} if hello == "silent" else {}
     with pytest.raises(WorkerGoneError) as gone:
-        rogue({"hello": hello}, hello_within=0.5)
+        rogue({"hello": hello}, **deadline)
     assert (gone.value.ending, gone.value.status) == (ending, status)
 
 
@@ -85,7 +88,8 @@ def test_a_hello_already_waiting_when_the_service_first_reads_is_taken(rogue, mo
 
 def test_a_worker_that_ignores_terminate_before_its_hello_is_killed(rogue):
     with pytest.raises(WorkerGoneError) as gone:
-        rogue({"hello": "silent", "ignore_term": True}, hello_within=0.3)
+        # Long enough for a slow start to reach the point where the worker ignores SIGTERM.
+        rogue({"hello": "silent", "ignore_term": True}, hello_within=3)
     assert (gone.value.ending, gone.value.status) == ("overdue", -signal.SIGKILL)
 
 

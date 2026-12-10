@@ -122,6 +122,9 @@ def main() -> int:
         engine.handlers["speak"] = slow(SLOW_SPEECH_SECONDS)
 
     with ExitStack() as patches:
+        # No browser can see what a drive flush changes, and a busy disk makes each one take up to a second:
+        # skip it as `conftest.instant_flush` does. `test_publication_effects` runs the real one.
+        patches.enter_context(patch("voices.store.durable._sync", lambda _fd: None))
         patches.enter_context(patch("voices.workflow.clone_voice.normalize_upload_audio", side_effect=decoder()))
         patches.enter_context(
             patch("voices.workflow.clone_voice.convert_to_reference_audio", return_value=LONG_MOCK_AUDIO)

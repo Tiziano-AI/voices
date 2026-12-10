@@ -21,6 +21,7 @@ devtools/sync_skill.py
 docs/audio-inference.md
 docs/jobs.md
 docs/performance-identity.md
+docs/spark-slot.md
 docs/spark-worker.md
 examples/prompts/basic.jsonl
 plugin.json
@@ -113,6 +114,9 @@ src/voices/jobs/runner.py
 src/voices/jobs/stages.py
 src/voices/jobs/store.py
 src/voices/runtime_identity.py
+src/voices/spark/__init__.py
+src/voices/spark/grant.py
+src/voices/spark/slot_cli.py
 src/voices/spark_worker/__init__.py
 src/voices/spark_worker/engines.py
 src/voices/spark_worker/main.py
@@ -143,7 +147,9 @@ tests/fakes/clock.py
 tests/fakes/crashing_disk.py
 tests/fakes/engine.py
 tests/fakes/fake_engines.py
+tests/fakes/fake_gpu_slot.py
 tests/fakes/lane.py
+tests/fakes/slot_host.py
 tests/fixtures/LICENSE.Apache-2.0
 tests/fixtures/NOTICE.md
 tests/fixtures/qwen3_forced_aligner_53c8c0e_config.json
@@ -178,8 +184,10 @@ tests/test_edge_private_reads.py
 tests/test_edge_service.py
 tests/test_edge_speech_inputs.py
 tests/test_engine_seam.py
+tests/test_fake_gpu_slot.py
 tests/test_gate.py
 tests/test_free_recording.py
+tests/test_grant.py
 tests/test_home.py
 tests/test_jobs_cancel.py
 tests/test_jobs_idempotency.py
@@ -202,6 +210,8 @@ tests/test_reference_snapshot.py
 tests/test_render_provenance.py
 tests/test_runtime_identity.py
 tests/test_skill_audit_parity.py
+tests/test_slot_cli.py
+tests/test_slot_cli_replies.py
 tests/test_slug.py
 tests/test_spark_imports.py
 tests/test_studio_bundle.py

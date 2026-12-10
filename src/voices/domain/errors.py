@@ -126,6 +126,27 @@ class JobRecordError(VoicesError):
     exit_code = EXIT_INTERNAL
 
 
+class SparkStateError(VoicesError):
+    """The DGX Spark service's state folder is not a private directory of this user, so nothing is kept there."""
+
+    code = "spark_state_unsafe"
+    exit_code = EXIT_INTERNAL
+
+
+class GrantRecordError(VoicesError):
+    """The DGX Spark service's grant record cannot be read, so nobody can settle its grant; it is left as it is."""
+
+    code = "grant_record_damaged"
+    exit_code = EXIT_INTERNAL
+
+
+class GrantUnsettledError(VoicesError):
+    """A GPU-slot grant is still recorded; it must be settled before another is recorded or a worker starts."""
+
+    code = "grant_unsettled"
+    exit_code = EXIT_INTERNAL
+
+
 class GenerationError(VoicesError):
     """Voice generation failed after entering the MLX runtime boundary."""
 

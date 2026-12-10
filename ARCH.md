@@ -48,10 +48,11 @@ Python manifests/lock and `web/package.json`/`web/pnpm-lock.yaml` own dependency
 | Stores | `voices.store.{library_store,output_store,publication}` | Read and locate schema-v2 voices and renders; `publication` makes every write and delete. |
 | Workflows | `voices.workflow.{design_voice,clone_voice,synthesize_voice,align_speech,transcribe_speech}` | Own design, clone review/save (uploads via the bounded decoder), synthesis, supplied-text alignment, and independent audio-only recognition. |
 | Spark worker | `voices.spark_worker.{protocol,main,engines}` | The DGX Spark's one Torch process: stdlib-only CPython 3.14 files run by path, never importing Voices. [Protocol v1](docs/spark-worker.md) owns its barrier, frames, files and exits. |
+| Spark GPU slot | `voices.spark.{slot_cli,grant}` | One bounded `serve.py gpu-slot` call as owner `voices` gives an exact typed reply or `SlotUncertain`, never an admit or release. A grant is recorded before its first ask and removed only on `released`. [GPU slot](docs/spark-slot.md) owns the contract. |
 | Jobs | `voices.jobs.{model,stages,store,book,runner,lane}` | Each home's one FIFO queue, one stage at a time on its `Engine` (on a Spark through a `Lane`). Speech references are captured at submit; each stage publishes once as `<job>.<stage>`. [Jobs](docs/jobs.md) owns states, cancel and recovery. |
 | Operator skill | `skills/voices-local-studio` | One canonical skill for portable/Claude plugins and explicit standalone sync; dev/release proof stays in docs/devtools. |
 | Public archives | `devtools/export_public.py`, `devtools/public-source-files.txt` | Export only named regular blobs from HEAD, excluding history, local state, historical release records and unadmitted media. |
-| Codex projection | `.codex/environments/environment.toml` | Owns app top-bar setup, build, gate, and safe CLI actions only. |
+| Codex projection | `.codex/environments/environment.toml` | Owns app top-bar setup (bundle before `uv sync`), build, gate and safe zero-argument CLI actions, not another API; [Development](README.md#development) lists them and `tests/test_codex_environment.py` checks them. |
 
 ## Operator skill package
 
@@ -62,15 +63,6 @@ gate validates source independently of installed guidance; `devtools/sync_skill.
 owns explicit standalone parity/sync, including modes and metadata, ignoring
 regular `.DS_Store`. Plugin removal preserves CLI, models and user assets.
 `PLUGIN.md` and `devtools/README.md` own packaging and installation details.
-
-## Codex local environment projection
-
-`.codex/environments/environment.toml` projects safe zero-argument actions,
-not another product API. Its setup builds the web bundle before `uv sync`;
-Hatch includes it even for editable installs. `README.md` lists the exact
-actions and effects; `tests/test_codex_environment.py` checks them. Parameterized,
-destructive, audio-device and model-heavy operations remain explicit CLI work.
-The Vite license report travels with the bundle in wheel and sdist.
 
 ## Persisted contracts
 

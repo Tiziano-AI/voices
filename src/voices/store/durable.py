@@ -58,10 +58,13 @@ def make_directory(dir_fd: int, name: str, mode: int) -> None:
     os.mkdir(name, mode, dir_fd=dir_fd)
 
 
-def write_file(dir_fd: int, name: str, data: bytes) -> None:
-    """Create one new file holding exactly these bytes; an existing name fails, so nothing is overwritten."""
+def write_file(dir_fd: int, name: str, data: bytes, mode: int = 0o666) -> None:
+    """Create one new file holding exactly these bytes; an existing name fails, so nothing is overwritten.
+
+    ``mode`` is the new file's permission before the umask; a private file passes ``0o600``.
+    """
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
-    fd = os.open(name, flags, 0o666, dir_fd=dir_fd)
+    fd = os.open(name, flags, mode, dir_fd=dir_fd)
     try:
         view = memoryview(data)
         while view:

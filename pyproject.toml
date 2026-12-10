@@ -1,6 +1,6 @@
 [project]
 name = "voices"
-version = "0.4.1"
+version = "0.5.0"
 description = "Local MLX voice library CLI using Qwen3-TTS"
 readme = "README.md"
 license = "MIT"

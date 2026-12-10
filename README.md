@@ -16,11 +16,13 @@ preview you heard rather than generating it again.
 [Commands](#command-reference) · [Agent plugin](PLUGIN.md) ·
 [Development](devtools/README.md)
 
-## Release 0.4.1
+## Release 0.5.0
 
-Designs voices from who speaks and a typical line; dry runs say what a real
-run would save. Needs Python 3.15. Voice quality needs your own listening.
-0.4.1 changes only agent skill text.
+Adds native DGX Spark support alongside Apple Silicon Mac: Torch-free CPython
+3.15 `voices.service` on loopback, isolated Python 3.14 GPU worker in a
+delegated cgroup with cooperative `gpu-slot` custody, durable Studio jobs and
+crash-safe publications on both homes, and retirement of legacy `--compute dgx`.
+Needs Python 3.15. Voice quality needs your own listening.
 
 ## Requirements
 

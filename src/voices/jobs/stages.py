@@ -127,8 +127,8 @@ class DesignStageInput(Contract):
     overwrite: bool
 
 
-class DesignStageOutput(Contract):
-    """A designed voice ready to save; its reference WAV is the stage's output file."""
+class VoiceToSave(Contract):
+    """A voice ready to save, designed or cloned; its reference WAV travels beside it (a design stage's output)."""
 
     voice: VoiceRecord
     overwrite: bool
@@ -278,21 +278,22 @@ def _run_design(stage_input: JsonObject, _read: BlobReader, context: StageContex
         compute=context.compute,
     )
     wav = encode_wav(prepared.audio_data, prepared.sample_rate)
-    output = DesignStageOutput(voice=finalize_voice_record(prepared.voice_draft, wav), overwrite=row.overwrite)
+    output = VoiceToSave(voice=finalize_voice_record(prepared.voice_draft, wav), overwrite=row.overwrite)
     return StageOutput(output.model_dump(mode="json"), wav)
 
 
-def _publish_design(output: JsonObject, audio: bytes, publication_id: str, context: StageContext) -> JsonObject:
-    designed = parse_stage(DesignStageOutput, output)
+def save_voice(output: JsonObject, audio: bytes, publication_id: str, context: StageContext) -> JsonObject:
+    """Save a voice to the library, as a designed voice or as a reviewed take saved as a clone."""
+    saving = parse_stage(VoiceToSave, output)
     publication.publish_voice(
         context.library,
-        designed.voice,
+        saving.voice,
         audio,
-        overwrite=designed.overwrite,
+        overwrite=saving.overwrite,
         publication_id=publication_id,
         keep_receipt=True,
     )
-    return {"voice_id": designed.voice.id}
+    return {"voice_id": saving.voice.id}
 
 
 def publication_failure(error: Exception, publication_id: str, kind: Kind, context: StageContext) -> StageError:
@@ -319,7 +320,7 @@ KINDS: Mapping[str, Kind] = MappingProxyType(
     {
         "preview": Kind("preview", uses("base"), _run_speech),
         "render": Kind("render", uses("base"), _run_speech, publish_speech, _outputs),
-        "design": Kind("design", uses("design"), _run_design, _publish_design, _library),
+        "design": Kind("design", uses("design"), _run_design, save_voice, _library),
         "review": REVIEW,
     }
 )

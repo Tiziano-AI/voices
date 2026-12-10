@@ -1,5 +1,6 @@
 """Submitting is idempotent by client key: a retried submit returns the job it made and never queues a second."""
 
+import shutil
 import threading
 
 import pytest
@@ -7,7 +8,7 @@ from fakes.engine import FakeEngine
 from helpers import seed_voice
 from job_scenarios import PREVIEW, RENDER, drain, runner
 
-from voices.domain.errors import InvalidInputError, JobKeyConflictError
+from voices.domain.errors import InvalidInputError, JobKeyConflictError, JobRecordError
 from voices.domain.speech_contracts import SpeechReferenceIdentity
 from voices.jobs.stages import PreviewJob, RenderJob, request_digest
 
@@ -30,6 +31,26 @@ def test_the_same_key_and_request_return_the_job_already_made_and_it_runs_once(t
     drain(jobs)
     assert [job.id for job in jobs.jobs()] == [first.id]
     assert len(engine.calls) == 1
+
+
+def test_a_key_whose_job_record_cannot_be_read_submits_nothing_until_that_folder_is_gone(tmp_path, library):
+    jobs = runner(tmp_path, FakeEngine())
+    damaged = jobs.submit(RENDER, client_key="render-1")
+    other = jobs.submit(PREVIEW, client_key="preview-1")
+    folder = tmp_path / "jobs" / damaged.id
+    (folder / "job.json").write_bytes(b"{not json")
+
+    again = runner(tmp_path, FakeEngine())
+    with pytest.raises(JobRecordError, match="Look at that folder, then remove it.") as refused:
+        again.submit(RENDER, client_key="render-1")
+    assert str(folder) in str(refused.value)
+    assert [job.id for job in again.jobs()] == [other.id]
+    assert sorted(path.name for path in (tmp_path / "jobs").iterdir()) == sorted((damaged.id, other.id))
+
+    shutil.rmtree(folder)
+    anew = again.submit(RENDER, client_key="render-1")
+    assert anew.id != damaged.id
+    assert runner(tmp_path, FakeEngine()).problems == (), "No duplicate key is left for the next load."
 
 
 def test_the_same_key_with_another_request_is_refused_and_queues_nothing(tmp_path, library):

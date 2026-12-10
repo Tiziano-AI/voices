@@ -37,6 +37,7 @@ export interface AuditionBoardState {
   currentCount: number;
   pendingCount: number;
   failedCount: number;
+  cancelledCount: number;
   unattemptedCount: number;
   nextBatchSize: number;
   generationLimit: number;
@@ -67,7 +68,6 @@ export const AUDITION_CARD_GAP = 14;
 export const AUDITION_BOARD_PADDING = 14;
 const BOARD_COLS = 4;
 const GENERATION_BATCH_LIMIT = 8;
-const CARD_CANCELLED_MESSAGE = 'Cancelled before it was generated.';
 
 function positionForIndex(index: number): ClipPosition {
   return {
@@ -79,7 +79,7 @@ function positionForIndex(index: number): ClipPosition {
 function targetStatus(
   target: PreviewInput,
   candidates: ClipCandidate[],
-): 'ready' | 'pending' | 'failed' | 'unattempted' {
+): 'ready' | 'pending' | 'failed' | 'cancelled' | 'unattempted' {
   const matching = candidates.filter(
     (candidate) =>
       samePreviewInput(candidate.requestedInput, target) &&
@@ -88,6 +88,7 @@ function targetStatus(
   if (matching.some((candidate) => candidate.generationStatus === 'ready')) return 'ready';
   if (matching.some((candidate) => candidate.generationStatus === 'pending')) return 'pending';
   if (matching.some((candidate) => candidate.generationStatus === 'failed')) return 'failed';
+  if (matching.some((candidate) => candidate.generationStatus === 'cancelled')) return 'cancelled';
   return 'unattempted';
 }
 
@@ -151,6 +152,10 @@ export function useAuditionBoard({
     const fail = async (error: unknown) => {
       runs.current.delete(attemptKey);
       if (controller.signal.aborted) return;
+      if (error instanceof JobStageError && error.code === 'cancelled') {
+        update({ job: null, generationStatus: 'cancelled', generationError: null }); // Cancelled elsewhere.
+        return;
+      }
       update({
         job: null,
         generationStatus: 'failed',
@@ -245,7 +250,8 @@ export function useAuditionBoard({
 
   const retryCandidate = async (id: string) => {
     const previous = visibleCandidates.find((candidate) => candidate.id === id);
-    if (!previous?.current || previous.generationStatus !== 'failed' || runs.current.size > 0) return;
+    const ended = previous?.generationStatus === 'failed' || previous?.generationStatus === 'cancelled';
+    if (!previous?.current || !ended || runs.current.size > 0) return;
     const next: ClipCandidate = {
       ...previous,
       attempt: previous.attempt + 1,
@@ -261,13 +267,13 @@ export function useAuditionBoard({
     }
   };
 
-  /** Stop following a card's job and cancel it; the card keeps its place, failed, so it can be retried. */
+  /** Stop following a card's job and cancel it; the card keeps its place, cancelled, so it can be retried. */
   const cancelCandidate = (id: string) => {
     abandonRuns(id);
     setCandidates((current) =>
       current.map((candidate) =>
         candidate.id === id && candidate.generationStatus === 'pending'
-          ? { ...candidate, job: null, generationStatus: 'failed', generationError: CARD_CANCELLED_MESSAGE }
+          ? { ...candidate, job: null, generationStatus: 'cancelled', generationError: null }
           : candidate,
       ),
     );
@@ -340,6 +346,7 @@ export function useAuditionBoard({
       currentCount: targetStates.filter((target) => target.status === 'ready').length,
       pendingCount: targetStates.filter((target) => target.status === 'pending').length,
       failedCount: targetStates.filter((target) => target.status === 'failed').length,
+      cancelledCount: targetStates.filter((target) => target.status === 'cancelled').length,
       unattemptedCount: unattempted.length,
       nextBatchSize: Math.min(GENERATION_BATCH_LIMIT, unattempted.length),
       generationLimit: GENERATION_BATCH_LIMIT,

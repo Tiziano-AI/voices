@@ -6,7 +6,8 @@
 - ``GET /api/jobs/{id}`` returns a job's view; with ``wait`` (at most 25 seconds) it answers once the job ends or
   its ``revision`` differs from the one given. ``GET /api/jobs`` lists kept jobs (``active=true``: those not
   ended); with ``watch=<id>:<revision>,...`` and ``wait`` it answers once any watched job changed, so one request
-  watches all of a page's jobs.
+  watches all of a page's jobs. Either wait also answers once the queue's pause differs from ``stalled``, whether
+  the caller last saw it paused: a pause records nothing, so no revision shows it.
 - ``POST /api/jobs/{id}/cancel`` cancels a job; ``GET .../stages/{i}/audio`` plays a stage's WAV;
   ``POST .../stages/{i}/export`` saves a preview take to the outputs once; ``POST /api/clone/save`` saves a
   finished review's take as a voice once.
@@ -26,7 +27,15 @@ from starlette.concurrency import run_in_threadpool
 
 from voices import __version__, config
 from voices.domain.errors import InvalidInputError
-from voices.edge.contracts import CloneReviewForm, CloneSaveRequest, QueueView, RenderArtifact, ServiceView, VoiceDetail
+from voices.edge.contracts import (
+    CloneReviewForm,
+    CloneSaveRequest,
+    QueueStallView,
+    QueueView,
+    RenderArtifact,
+    ServiceView,
+    VoiceDetail,
+)
 from voices.edge.job_views import JobSubmission, JobView, job_views
 from voices.edge.service import StudioContext, decode_review_upload, export_preview_take, save_reviewed_take
 from voices.home import current_home
@@ -48,7 +57,11 @@ def job_router(context: StudioContext, source_sha256: str) -> APIRouter:
     runner = context.runner
 
     def views(selected: list[Job]) -> list[JobView]:
-        return job_views(runner.jobs(), selected, context.out_dir, utc_clock())
+        return job_views(runner.jobs(), selected, context.out_dir, utc_clock(), runner.stall)
+
+    def paused_otherwise(stalled: bool | None) -> bool:
+        """Whether the queue's pause is no longer what the caller last saw."""
+        return stalled is not None and (runner.stall is not None) != stalled
 
     @router.post(
         REVIEW_JOB_PATH,
@@ -87,7 +100,11 @@ def job_router(context: StudioContext, source_sha256: str) -> APIRouter:
 
     @router.get("/api/jobs")
     async def jobs(
-        request: Request, active: bool = False, watch: str | None = None, wait: float = 0.0
+        request: Request,
+        active: bool = False,
+        watch: str | None = None,
+        wait: float = 0.0,
+        stalled: bool | None = None,
     ) -> list[JobView]:
         if watch is None:
             return views(runner.jobs(active=active))
@@ -96,16 +113,18 @@ def job_router(context: StudioContext, source_sha256: str) -> APIRouter:
         while True:
             kept = {job.id: job for job in runner.jobs() if job.id in watched}
             changed = len(kept) < len(watched) or any(kept[id_].revision != rev for id_, rev in watched.items())
-            if changed or not await _keep_waiting(request, deadline):
+            if changed or paused_otherwise(stalled) or not await _keep_waiting(request, deadline):
                 return views(list(kept.values()))
 
     @router.get("/api/jobs/{job_id}")
-    async def job(request: Request, job_id: str, wait: float = 0.0, revision: int | None = None) -> JobView:
+    async def job(
+        request: Request, job_id: str, wait: float = 0.0, revision: int | None = None, stalled: bool | None = None
+    ) -> JobView:
         deadline = asyncio.get_running_loop().time() + _wait_seconds(wait)
         while True:
             current = runner.get(job_id)
             moved = current.ended or (revision is not None and current.revision != revision)
-            if moved or not await _keep_waiting(request, deadline):
+            if moved or paused_otherwise(stalled) or not await _keep_waiting(request, deadline):
                 return views([current])[0]
 
     @router.post("/api/jobs/{job_id}/cancel")
@@ -126,7 +145,7 @@ def job_router(context: StudioContext, source_sha256: str) -> APIRouter:
         return await run_in_threadpool(save_reviewed_take, context, request)
 
     def service() -> ServiceView:
-        kept = runner.jobs()
+        kept, stall = runner.jobs(), runner.stall
         return ServiceView(
             home=current_home(),
             version=__version__,
@@ -137,6 +156,7 @@ def job_router(context: StudioContext, source_sha256: str) -> APIRouter:
                 waiting=sum(job.state == "queued" for job in kept),
                 running=sum(job.state in ("running", "publishing") for job in kept),
                 ended=sum(job.ended for job in kept),
+                stalled=None if stall is None else QueueStallView(since=stall.since, text=stall.text),
             ),
         )
 

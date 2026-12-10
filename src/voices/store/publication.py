@@ -52,6 +52,7 @@ __all__ = [
     "new_publication_id",
     "publish_render",
     "publish_voice",
+    "published",
     "recover",
 ]
 
@@ -171,6 +172,18 @@ def recover(root: Path) -> list[RecoveredPublication]:
     """
     with existing_journal(root.expanduser().resolve(strict=False)) as journal:
         return [] if journal is None else _recover_all(journal)
+
+
+def published(root: Path, publication_id: str) -> bool:
+    """Say whether a publication made with ``keep_receipt`` happened, settling it first if a crash left it unfinished.
+
+    Committed work is finished and uncommitted work undone, as at any start; True means it is in place and its
+    receipt still kept, False that nothing of it was published.
+    """
+    publication_id = require_publication_id(publication_id)
+    with existing_journal(root.expanduser().resolve(strict=False)) as journal:
+        entry = None if journal is None else journal.read(publication_id)
+        return journal is not None and entry is not None and _recover_entry(journal, entry).finished
 
 
 def forget(root: Path, publication_id: str) -> None:

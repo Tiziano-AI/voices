@@ -142,7 +142,7 @@ export type JobKind = 'preview' | 'render' | 'design' | 'review';
 export type JobState = 'queued' | 'running' | 'publishing' | 'done' | 'failed' | 'cancelled';
 export type StageState = 'pending' | 'running' | 'publishing' | 'done' | 'failed' | 'cancelled';
 
-/** Why a queued job waits, and since when (the Studio's clock). */
+/** Why a job waits, and since when (the Studio's clock); `queue_stalled` while the queue is paused. */
 export interface JobWaitReason {
   code: string;
   text: string;
@@ -163,8 +163,9 @@ export interface StageView {
 }
 
 /**
- * A job as the Studio reported it. `reason` and `ahead` (open jobs submitted before it) are set while it is
- * queued; `observed_at` is the Studio's clock at that report and `received_at` this page's clock on receiving it.
+ * A job as the Studio reported it. `ahead` (open jobs submitted before it) is set while it is queued, and `reason`
+ * then too, or on any job not ended while the queue is paused; `observed_at` is the Studio's clock at that report
+ * and `received_at` this page's clock on receiving it.
  */
 export interface JobView {
   id: string;
@@ -211,7 +212,7 @@ export interface ClipCandidate {
   voiceName: string;
   requestedInput: PreviewInput;
   attempt: number;
-  generationStatus: 'pending' | 'ready' | 'failed';
+  generationStatus: 'pending' | 'ready' | 'failed' | 'cancelled';
   /** The card's preview job while it has not ended. */
   job: JobView | null;
   clip: PreviewClip | null;

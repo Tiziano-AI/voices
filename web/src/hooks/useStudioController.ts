@@ -8,7 +8,7 @@ import {
   resolveInitialTheme,
   THEME_STORAGE_KEY,
 } from '../lib/appState';
-import { jobConnectionLost, subscribeJobConnection } from '../lib/jobs';
+import { jobConnectionLost, jobQueuePause, subscribeJobWatch } from '../lib/jobs';
 import type { StudioThemeId } from '../lib/themes';
 import type { CreationMode, UiConfig, VoiceDetail, VoiceSummary } from '../lib/types';
 import type { StudioController } from './studioControllerTypes';
@@ -35,7 +35,8 @@ export function useStudioController(): StudioController {
   const [appLoading, setAppLoading] = useState(true);
   const [overrideLanguage, setOverrideLanguage] = useState<string | null>(null);
   const detailRequestIdRef = useRef(0);
-  const connectionLost = useSyncExternalStore(subscribeJobConnection, jobConnectionLost);
+  const connectionLost = useSyncExternalStore(subscribeJobWatch, jobConnectionLost);
+  const queuePause = useSyncExternalStore(subscribeJobWatch, jobQueuePause);
   const selectedVoice = voices.find((voice) => voice.id === selectedVoiceId);
   const activeVoiceDetail = selectedVoiceDetail?.summary.id === selectedVoiceId ? selectedVoiceDetail : null;
 
@@ -191,6 +192,7 @@ export function useStudioController(): StudioController {
       renderArtifact: performance.renderArtifact,
       deckJobs: performance.jobs,
       jobConnectionLost: connectionLost,
+      jobQueuePause: queuePause,
       previewBusy: performance.previewBusy,
       compareBusy: performance.compareBusy,
       renderBusy: performance.renderBusy,

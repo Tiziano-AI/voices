@@ -316,7 +316,7 @@ def test_the_background_runner_works_the_queue_and_wakes_whoever_waits(tmp_path,
     finally:
         release.set()
         jobs.close()
-    assert jobs.fault is None
+    assert jobs.stall is None
 
 
 def test_the_job_store_flushes_every_step_on_both_homes(tmp_path, library):

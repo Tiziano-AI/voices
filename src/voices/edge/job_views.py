@@ -2,13 +2,16 @@
 
 A view carries ``observed_at`` (the Studio's clock when it was read) beside each ``since``, so a client shows how
 long a job has waited without trusting its own clock, and ``ahead``, the jobs submitted before it that have not
-ended. A stage shows what its kind produced once there is something to show: a preview's take (and the outputs
-pair it was exported to), a render's outputs pair, a designed voice's id, or a review's draft (and the voice its
-take was saved as).
+ended. ``reason`` says why a queued job waits; while the queue is paused because its store cannot record progress,
+every job that has not ended shows that instead (``queue_stalled``), whatever state it last recorded. A stage
+shows what its kind produced once there is something to show: a preview's take (and the outputs pair it was
+exported to), a render's outputs pair, a designed voice's id, or a review's draft (and the voice its take was saved
+as).
 """
 
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
@@ -16,9 +19,12 @@ from voices.domain.contracts import OutputRecord
 from voices.domain.speech_contracts import SpeechInput
 from voices.edge.contracts import CloneReviewDraft, PreviewClip, RenderArtifact
 from voices.jobs.kind import parse_stage
+from voices.jobs.loop import Stall
 from voices.jobs.model import Job, JobState, JsonObject, Stage, StageState, WaitCode
 from voices.jobs.review import ReviewStageOutput
 from voices.jobs.stages import SpeechStageOutput
+
+QUEUE_STALLED = "queue_stalled"
 
 
 class _View(BaseModel):
@@ -35,9 +41,9 @@ class JobSubmission(BaseModel):
 
 
 class WaitView(_View):
-    """Why a queued job waits, who holds what it waits for when known, and since when."""
+    """Why a job waits, who holds what it waits for when known, and since when."""
 
-    code: WaitCode
+    code: WaitCode | Literal["queue_stalled"]
     text: str
     holder: str | None
     since: datetime
@@ -79,11 +85,18 @@ class JobView(_View):
     stages: list[StageView]
 
 
-def job_views(jobs: list[Job], selected: list[Job], out_dir: Path, now: datetime) -> list[JobView]:
-    """Project ``selected`` jobs; ``jobs`` is every kept job, in submit order, to count what is ahead of each."""
+def job_views(
+    jobs: list[Job], selected: list[Job], out_dir: Path, now: datetime, stall: Stall | None = None
+) -> list[JobView]:
+    """Project ``selected`` jobs; ``jobs`` is every kept job, in submit order, to count what is ahead of each.
+
+    ``stall`` is why the queue is paused, if it is.
+    """
     open_sequences = [job.sequence for job in jobs if not job.ended]
+    stalled = None if stall is None else WaitView(code=QUEUE_STALLED, text=stall.text, holder=None, since=stall.since)
     return [
-        _job_view(job, sum(sequence < job.sequence for sequence in open_sequences), out_dir, now) for job in selected
+        _job_view(job, sum(sequence < job.sequence for sequence in open_sequences), out_dir, now, stalled)
+        for job in selected
     ]
 
 
@@ -105,8 +118,8 @@ def output_artifact(out_dir: Path, published: JsonValue) -> RenderArtifact | Non
     )
 
 
-def _job_view(job: Job, ahead: int, out_dir: Path, now: datetime) -> JobView:
-    reason = None if job.reason is None else WaitView(**job.reason.model_dump())
+def _job_view(job: Job, ahead: int, out_dir: Path, now: datetime, stalled: WaitView | None) -> JobView:
+    reason = None if job.reason is None or job.state != "queued" else WaitView(**job.reason.model_dump())
     return JobView(
         id=job.id,
         kind=job.kind,
@@ -115,7 +128,7 @@ def _job_view(job: Job, ahead: int, out_dir: Path, now: datetime) -> JobView:
         submitted_at=job.submitted_at,
         revision=job.revision,
         cancel_requested=job.cancel_requested,
-        reason=reason if job.state == "queued" else None,
+        reason=reason if stalled is None or job.ended else stalled,
         ahead=ahead if job.state == "queued" else 0,
         observed_at=now,
         stages=[_stage_view(job, stage, out_dir) for stage in job.stages],

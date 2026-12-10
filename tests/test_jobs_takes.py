@@ -9,7 +9,7 @@ from job_scenarios import PREVIEW, RENDER, drain, runner, take
 from voices.domain.errors import InputConflictError, InvalidInputError, JobNotFoundError, JobQueueFullError
 from voices.jobs.review import ReviewJob
 from voices.jobs.store import sha256
-from voices.jobs.takes import JobLimits
+from voices.jobs.takes import JobLimits, Purpose, TakeIntent
 
 TAKE = take(0.25)
 
@@ -113,15 +113,46 @@ def test_a_take_publishes_once_and_a_different_ask_is_refused(tmp_path, library)
     drain(jobs)
     published: list[str] = []
 
-    def publish(_output, audio, publication_id):
+    def publish(intent: TakeIntent, publication_id: str):
         published.append(publication_id)
-        return {"bytes": len(audio)}
+        return {"bytes": len(intent.audio)}
 
-    first = jobs.takes.publish(job.id, 1, "export", "asked", publish, tmp_path / "outputs", "Spent.")
-    again = jobs.takes.publish(job.id, 1, "export", "asked", publish, tmp_path / "outputs", "Spent.")
+    export = Purpose("export", tmp_path / "outputs", TakeIntent, publish, "Spent.")
+    first = jobs.takes.publish(job.id, 1, "asked", export)
+    again = jobs.takes.publish(job.id, 1, "asked", export)
     with pytest.raises(InputConflictError, match="Spent."):
-        jobs.takes.publish(job.id, 1, "export", "something else", publish, tmp_path / "outputs", "Spent.")
+        jobs.takes.publish(job.id, 1, "something else", export)
 
     assert first == again == {"bytes": len(jobs.stage_audio(job.id, 1)), "request_sha256": "asked"}
     assert published == [f"{job.id}.1.export"]
     assert jobs.get(job.id).stages[1].result == {"export": first}
+
+
+def test_a_take_publication_keeps_its_intent_until_it_is_recorded_and_publishes_exactly_that_again(tmp_path, library):
+    jobs = runner(tmp_path, FakeEngine())
+    job = jobs.submit(PREVIEW, client_key="preview")
+    drain(jobs)
+    prepared: list[int] = []
+    seen: list[TakeIntent] = []
+
+    def prepare(output, audio: bytes) -> TakeIntent:  # Content that differs each time it is made, as a timestamp does.
+        prepared.append(len(prepared))
+        return TakeIntent({"made": len(prepared), "draft": output}, audio + bytes(len(prepared)))
+
+    def failing_once(intent: TakeIntent, _publication_id: str):
+        seen.append(intent)
+        if len(seen) == 1:
+            raise OSError("disk went away")
+        return {"made": intent.record["made"]}
+
+    keep = Purpose("keep", tmp_path / "outputs", prepare, failing_once, "Spent.")
+    with pytest.raises(OSError, match="disk went away"):
+        jobs.takes.publish(job.id, 0, "asked", keep)
+    pending = jobs.get(job.id).stages[0].result
+    assert pending is not None and "intent" in pending["keep"]
+    kept = jobs.takes.publish(job.id, 0, "asked", keep)
+
+    assert prepared == [0], "The intent was made once and repeated, not made again."
+    assert seen[0] == seen[1]
+    assert kept == {"made": 1, "request_sha256": "asked"} == jobs.get(job.id).stages[0].result["keep"]
+    assert sorted(path.name for path in (tmp_path / "jobs" / job.id).glob("keep-*")) == []

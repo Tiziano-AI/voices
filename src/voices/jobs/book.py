@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 
 from voices.domain.errors import JobNotFoundError
 from voices.jobs.model import Job
-from voices.jobs.store import JobStore
+from voices.jobs.store import JobStore, key_mark
 
 Clock = Callable[[], datetime]
 
@@ -31,13 +31,15 @@ class JobBook:
         self.changed = threading.Condition(self.lock)
         self._jobs: dict[str, Job] = {}
         self._keys: dict[str, str] = {}
+        self._damaged: dict[str, str] = {}
         self._sequence = 0
 
     def load(self) -> tuple[str, ...]:
         """Read every job from the store; return a sentence for each record that cannot be read or is a duplicate."""
         loaded = self.store.load()
-        problems = list(loaded.problems)
+        problems = list(loaded.damaged.values())
         with self.lock:
+            self._damaged = dict(loaded.damaged)
             for job in sorted(loaded.jobs, key=lambda job: job.sequence):
                 if job.client_key in self._keys:
                     problems.append(f"Job {job.id} repeats the client key of job {self._keys[job.client_key]}.")
@@ -57,6 +59,16 @@ class JobBook:
         """Return the job a client key submitted, if it is still kept."""
         with self.lock:
             return self._jobs.get(self._keys.get(client_key, ""))
+
+    def damaged(self, client_key: str) -> str | None:
+        """Name the folder of a job this key may have made whose record could not be read, while it is still there."""
+        mark = key_mark(client_key)
+        with self.lock:
+            for job_id in [job_id for job_id in self._damaged if job_id.startswith(mark)]:
+                if self.store.exists(job_id):
+                    return str(self.store.root / job_id)
+                del self._damaged[job_id]  # Removed since, as its problem asked: the key is free again.
+        return None
 
     def jobs(self) -> list[Job]:
         """Every kept job, in submit order."""

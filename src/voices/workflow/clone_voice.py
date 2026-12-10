@@ -66,6 +66,14 @@ def _require_decoded_audio(audio: np.ndarray) -> np.ndarray:
     return audio
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedVoice:
+    """A clone voice ready to save: its record, stamped when it was prepared, and the reference WAV it describes."""
+
+    record: VoiceRecord
+    reference_wav: bytes
+
+
 def clone_reference_voice(
     *,
     voice_id: str,
@@ -76,13 +84,42 @@ def clone_reference_voice(
     library: Path,
     overwrite: bool,
     engine: Engine,
-    publication_id: str | None = None,
-    keep_receipt: bool = False,
 ) -> VoiceRecord:
-    """Create and persist one cloned reference voice from imported or recorded audio, for this home's Base.
+    """Create and persist one cloned reference voice from imported or recorded audio, for this home's Base."""
+    prepared = prepare_clone_voice(
+        voice_id=voice_id,
+        name=name,
+        audio_path=audio_path,
+        transcript=transcript,
+        language=language,
+        library=library,
+        overwrite=overwrite,
+        engine=engine,
+    )
+    return publication.publish_voice(
+        library,
+        prepared.record,
+        prepared.reference_wav,
+        overwrite=overwrite,
+        publication_id=publication.new_publication_id(),
+    )
 
-    ``publication_id`` names the save (a new name when omitted): repeating it with the same voice returns the first
-    save (see ``voices.store.publication``); ``keep_receipt`` keeps that answer until the caller recorded the result.
+
+def prepare_clone_voice(
+    *,
+    voice_id: str,
+    name: str | None,
+    audio_path: Path,
+    transcript: str,
+    language: str,
+    library: Path,
+    overwrite: bool,
+    engine: Engine,
+) -> PreparedVoice:
+    """Build, without saving it, one cloned reference voice from imported or recorded audio for this home's Base.
+
+    An id the library would refuse is refused before any audio is converted. A caller that may have to repeat the
+    save keeps what this returns and publishes exactly that again, so a repeat never makes a different voice.
     """
     voice_id = require_voice_id(voice_id)
     language = require_supported_language(language)
@@ -99,14 +136,7 @@ def clone_reference_voice(
     )
     audio = _require_decoded_audio(convert_to_reference_audio(audio_path, config.FALLBACK_SAMPLE_RATE))
     reference_wav = encode_wav(audio, config.FALLBACK_SAMPLE_RATE)
-    return publication.publish_voice(
-        library,
-        finalize_voice_record(voice_draft, reference_wav),
-        reference_wav,
-        overwrite=overwrite,
-        publication_id=publication_id or publication.new_publication_id(),
-        keep_receipt=keep_receipt,
-    )
+    return PreparedVoice(finalize_voice_record(voice_draft, reference_wav), reference_wav)
 
 
 def transcribe_clone_audio(

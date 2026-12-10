@@ -4,7 +4,8 @@
 and each stage's output (``stage-<index>.wav``), each read back only when its bytes still match the digest the
 record holds. A new job is written under a hidden name and appears in one rename; a record is replaced by renaming
 a hidden temporary over it; a removed job is renamed hidden before its files go. Loading clears what an interrupted
-step left hidden and reports each record it cannot read, leaving that folder as it is.
+step left hidden and reports each record it cannot read, leaving that folder as it is. A job's id, its folder's
+name, begins with a mark of its client key, so a folder whose record cannot be read still says which key it holds.
 
 Both homes keep their jobs across restarts, so each step is flushed before the next, and both change the disk only
 through ``voices.store.durable``'s effects: one code path.
@@ -17,6 +18,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
 from pydantic import ValidationError
 
@@ -26,6 +28,7 @@ from voices.store import durable
 
 RECORD = "job.json"
 RECORD_TEMPORARY = ".job.json.tmp"
+PROBE = ".probe"
 _JOB_ID = re.compile(r"[0-9a-f]{32}")
 _HIDDEN_JOB = re.compile(r"\.(?:new|gone)-[0-9a-f]{32}")
 _BLOB_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*\.wav")
@@ -41,12 +44,25 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def new_job_id(client_key: str) -> str:
+    """Name a new job: 16 hex digits of its client key's digest, then 16 random ones.
+
+    The folder's name therefore still says which key made it when its record cannot be read (see ``key_mark``).
+    """
+    return key_mark(client_key) + uuid4().hex[:16]
+
+
+def key_mark(client_key: str) -> str:
+    """The part of a job's id its client key decides."""
+    return sha256(client_key.encode("utf-8"))[:16]
+
+
 @dataclass(frozen=True, slots=True)
 class LoadedJobs:
-    """Every job record found, and a sentence for each job folder whose record cannot be read."""
+    """Every job record found and, by job id, a sentence for each job folder whose record cannot be read."""
 
     jobs: tuple[Job, ...]
-    problems: tuple[str, ...]
+    damaged: Mapping[str, str]
 
 
 class JobStore:
@@ -59,7 +75,7 @@ class JobStore:
         """Read every job, creating the root when missing; clear hidden leftovers of interrupted steps."""
         durable.make_directories(self.root, 0o700)
         jobs: list[Job] = []
-        problems: list[str] = []
+        damaged: dict[str, str] = {}
         with self._root() as root_fd:
             for name in sorted(os.listdir(root_fd)):
                 if _HIDDEN_JOB.fullmatch(name) and durable.is_directory(durable.entry(root_fd, name)):
@@ -69,8 +85,22 @@ class JobStore:
                     try:
                         jobs.append(self._load(root_fd, name))
                     except JobRecordError as exc:
-                        problems.append(str(exc))
-        return LoadedJobs(tuple(jobs), tuple(problems))
+                        damaged[name] = str(exc)
+        return LoadedJobs(tuple(jobs), damaged)
+
+    def exists(self, job_id: str) -> bool:
+        """Whether a job's folder is still there, readable or not."""
+        with self._root() as root_fd:
+            return durable.entry(root_fd, job_id) is not None
+
+    def probe(self) -> None:
+        """Prove the store can record again: write, flush and remove one small hidden file in its root."""
+        with self._root() as root_fd:
+            if durable.entry(root_fd, PROBE) is not None:
+                durable.unlink(root_fd, PROBE)
+            self._write(root_fd, PROBE, b"voices\n")
+            durable.unlink(root_fd, PROBE)
+            self._flush_directory(root_fd)
 
     def create(self, job: Job, blobs: Mapping[str, bytes]) -> None:
         """Write a new job with its captured input files; it appears whole or not at all."""

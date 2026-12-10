@@ -12,7 +12,9 @@ published. A cancel that arrives while a stage publishes lets that publication f
 
 Constructing a runner recovers its store: a publication a crash interrupted is finished; a stage that was running
 never reached ``publishing``, so it is proven unpublished and goes back to the queue unless its job was cancelled;
-a record that cannot be read is reported in ``problems`` and left as it is.
+a record that cannot be read is reported in ``problems`` and left as it is, and its client key submits nothing
+until that folder is gone. ``voices.jobs.loop`` runs the queue in the background and pauses it (``stall``) while
+the store cannot record progress.
 """
 
 import re
@@ -27,6 +29,7 @@ from voices.domain.errors import InvalidInputError, JobKeyConflictError, JobNotF
 from voices.jobs.book import Clock, JobBook, utc_clock
 from voices.jobs.kind import Kind, StageContext, StageOutput
 from voices.jobs.lane import Attempt, Lane, LaneInterruption
+from voices.jobs.loop import STALL_RETRY_SECONDS, QueueLoop, Stall
 from voices.jobs.model import (
     RESTARTED_TEXT,
     Job,
@@ -43,7 +46,7 @@ from voices.jobs.model import (
     with_stage,
 )
 from voices.jobs.stages import KINDS, JobRequest, capture, publication_failure, request_digest
-from voices.jobs.store import JobStore, stage_output_name
+from voices.jobs.store import JobStore, new_job_id, stage_output_name
 from voices.jobs.takes import JobLimits, TakeShelf
 from voices.store import publication
 
@@ -67,6 +70,7 @@ class JobRunner:
         *,
         keep: timedelta = KEEP_ENDED,
         limits: JobLimits = JobLimits(),
+        retry: float = STALL_RETRY_SECONDS,
     ) -> None:
         self._book = JobBook(store, clock)
         self._lane = lane
@@ -76,11 +80,14 @@ class JobRunner:
         self._submitting = threading.Lock()
         self._active: Attempt | None = None
         self._idle = True
-        self._stopping = False
-        self._thread: threading.Thread | None = None
-        self.fault: Exception | None = None
+        self._queue = QueueLoop(self._book, self.step, lane, retry)
         self.problems = self._book.load()
         self._recover()
+
+    @property
+    def stall(self) -> Stall | None:
+        """Why the background queue is paused, and since when; None while it runs or rests idle."""
+        return self._queue.stall
 
     def submit(self, request: JobRequest, *, client_key: str, attachment: bytes | None = None) -> Job:
         """Queue a request once per client key: the same key and request return the job it already made.
@@ -96,11 +103,17 @@ class JobRunner:
                 if known.request_sha256 != digest:
                     raise JobKeyConflictError(f"Client key '{client_key}' already submitted a different request.")
                 return known
+            damaged = self._book.damaged(client_key)
+            if damaged is not None:
+                raise JobRecordError(
+                    f"Client key '{client_key}' already made the job in {damaged}, whose record cannot be read, so "
+                    "Voices cannot tell whether this request already ran. Look at that folder, then remove it."
+                )
             captured = capture(request, self.context, attachment)
             self.takes.admit(request.kind, sum(len(blob) for blob in captured.blobs.values()))
             stages = [StageError.of(stage.error) if stage.error else stage.input or {} for stage in captured.stages]
             job = new_job(
-                job_id=uuid4().hex,
+                job_id=new_job_id(client_key),
                 kind=request.kind,
                 client_key=client_key,
                 request_sha256=digest,
@@ -151,20 +164,11 @@ class JobRunner:
 
     def start(self) -> None:
         """Run the queue on a background thread until :meth:`close`."""
-        with self._book.lock:
-            if self._thread is not None:
-                return
-            self._thread = threading.Thread(target=self._loop, name="voices-jobs", daemon=True)
-        self._thread.start()
+        self._queue.start()
 
     def close(self) -> None:
         """Stop the background thread once its current stage has ended."""
-        with self._book.lock:
-            self._stopping = True
-            self._book.changed.notify_all()
-            thread = self._thread
-        if thread is not None:
-            thread.join()
+        self._queue.close()
 
     def step(self) -> bool:
         """Run the next stage of the oldest job that has not ended; False when no job waits."""
@@ -193,23 +197,6 @@ class JobRunner:
                 self._active = None
                 self._book.changed.notify_all()
         return True
-
-    def _loop(self) -> None:
-        while True:
-            with self._book.lock:
-                if self._stopping:
-                    return
-            try:
-                worked = self.step()
-            except Exception as fault:  # The store cannot record progress: stop rather than guess.
-                with self._book.lock:
-                    self.fault = fault
-                    self._book.changed.notify_all()
-                return
-            if not worked:  # Idle, and the lane was told: sleep until a submit or close.
-                with self._book.lock:
-                    while not self._stopping and self._book.head() is None:
-                        self._book.changed.wait()
 
     def _run(self, attempt: Attempt) -> None:
         job = self._book.get(attempt.job_id)

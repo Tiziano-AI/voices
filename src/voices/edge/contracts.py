@@ -1,5 +1,6 @@
 """Typed HTTP contracts for the local bundled voices studio."""
 
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, field_validator
@@ -246,14 +247,24 @@ class OutputDownloadTarget(BaseModel):
         return validate_output_artifact_name(value)
 
 
+class QueueStallView(BaseModel):
+    """Why the queue is paused (its job store cannot record progress), since when, and what makes it run again."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    since: datetime
+    text: str
+
+
 class QueueView(BaseModel):
-    """How many of this home's kept jobs wait, run or have ended."""
+    """How many of this home's kept jobs wait, run or have ended, and why the queue is paused, if it is."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     waiting: int
     running: int
     ended: int
+    stalled: QueueStallView | None
 
 
 class ServiceView(BaseModel):

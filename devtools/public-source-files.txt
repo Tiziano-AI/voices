@@ -113,6 +113,7 @@ src/voices/jobs/__init__.py
 src/voices/jobs/book.py
 src/voices/jobs/kind.py
 src/voices/jobs/lane.py
+src/voices/jobs/loop.py
 src/voices/jobs/model.py
 src/voices/jobs/review.py
 src/voices/jobs/runner.py
@@ -201,6 +202,7 @@ tests/test_jobs_cancel.py
 tests/test_jobs_idempotency.py
 tests/test_jobs_recovery.py
 tests/test_jobs_runner.py
+tests/test_jobs_stall.py
 tests/test_jobs_takes.py
 tests/test_library_store.py
 tests/test_mlx_qwen.py
@@ -302,6 +304,7 @@ web/tests/studio-preview-export.spec.ts
 web/tests/studio-record-recovery.spec.ts
 web/tests/studio-record.spec.ts
 web/tests/studio-retained-empty.spec.ts
+web/tests/studio-stalled.spec.ts
 web/tests/studio.spec.ts
 web/tests/support.ts
 web/tsconfig.app.json

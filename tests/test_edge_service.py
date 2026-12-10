@@ -1,40 +1,54 @@
-"""Saving a reviewed take as a voice happens once, whatever races it, and a failed save can be retried."""
+"""Saving a reviewed take as a voice happens once, whatever races it, survives a crash, and a failed save can be
+retried."""
 
+import itertools
+import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from helpers import MOCK_AUDIO
 from studio_app import decoder, finished, review, studio_client
 
 from voices.edge import service
+from voices.edge.contracts import CloneSaveRequest
+from voices.store import publication
 from voices.workflow import clone_voice
 
 SAVE = {"voice_id": "stage_voice", "name": "Stage Voice", "transcript": "Approved.", "overwrite": False}
+
+
+class Killed(BaseException):
+    """The Studio process died here; no handler of the save sees it."""
 
 
 def _saved_voices(library: Path) -> list[str]:
     return sorted(entry.name for entry in library.iterdir() if not entry.name.startswith("."))
 
 
+def _created_at(library: Path, voice_id: str) -> str:
+    return json.loads((library / voice_id / "voice.json").read_bytes())["created_at"]
+
+
 def test_concurrent_saves_of_one_take_publish_one_voice(tmp_path):
     client = studio_client(tmp_path)
     entered, release = threading.Event(), threading.Event()
-    real_clone = clone_voice.clone_reference_voice
+    real_prepare = clone_voice.prepare_clone_voice
     calls = 0
 
-    def held_clone(**arguments):
+    def held_prepare(**arguments):
         nonlocal calls
         calls += 1
         entered.set()
         release.wait(5)
-        return real_clone(**arguments)
+        return real_prepare(**arguments)
 
     with (
         patch("voices.workflow.clone_voice.normalize_upload_audio", side_effect=decoder()),
         patch("voices.workflow.clone_voice.convert_to_reference_audio", return_value=MOCK_AUDIO),
-        patch.object(service, "clone_reference_voice", side_effect=held_clone),
+        patch.object(service, "prepare_clone_voice", side_effect=held_prepare),
         client,
     ):
         view = finished(client, review(client))
@@ -54,20 +68,20 @@ def test_concurrent_saves_of_one_take_publish_one_voice(tmp_path):
 
 def test_a_failed_save_leaves_the_take_to_save_again(tmp_path):
     client = studio_client(tmp_path, raise_server_exceptions=False)
-    real_clone = clone_voice.clone_reference_voice
+    real_publish = publication.publish_voice
     attempts = 0
 
-    def flaky_clone(**arguments):
+    def flaky_publish(*arguments, **options):
         nonlocal attempts
         attempts += 1
         if attempts == 1:
             raise OSError("disk went away")
-        return real_clone(**arguments)
+        return real_publish(*arguments, **options)
 
     with (
         patch("voices.workflow.clone_voice.normalize_upload_audio", side_effect=decoder()),
         patch("voices.workflow.clone_voice.convert_to_reference_audio", return_value=MOCK_AUDIO),
-        patch.object(service, "clone_reference_voice", side_effect=flaky_clone),
+        patch.object(publication, "publish_voice", side_effect=flaky_publish),
         client,
     ):
         view = finished(client, review(client))
@@ -79,6 +93,83 @@ def test_a_failed_save_leaves_the_take_to_save_again(tmp_path):
     assert saved.status_code == 200
     assert saved.json()["record"]["id"] == "stage_voice"
     assert _saved_voices(tmp_path / "voices") == ["stage_voice"]
+
+
+def _crashed_save(tmp_path: Path, *, published: bool, **save: object) -> str:
+    """Review a take, then kill the Studio inside its save, just after (or before) the voice was published.
+
+    Each voice record made gets a later ``created_at``, as a save a second later would. Returns the review job's id.
+    """
+    real_publish = publication.publish_voice
+
+    def killed(*arguments, **options):
+        if published:
+            real_publish(*arguments, **options)
+        raise Killed
+
+    client = studio_client(tmp_path)
+    with client:
+        view = finished(client, review(client))
+        context = client.app.state.context
+        request = CloneSaveRequest(review_job_id=view["id"], **{**SAVE, **save})
+        with patch.object(publication, "publish_voice", side_effect=killed), pytest.raises(Killed):
+            service.save_reviewed_take(context, request)
+    return view["id"]
+
+
+@pytest.fixture
+def ticking_clock():
+    """Stamp each new voice record one second after the last, so a record made again is told apart."""
+    seconds = itertools.count()
+    stamps = (f"2026-12-10T12:00:{next(seconds):02d}Z" for _ in itertools.count())
+    with (
+        patch("voices.workflow.clone_voice.normalize_upload_audio", side_effect=decoder()),
+        patch("voices.workflow.clone_voice.convert_to_reference_audio", return_value=MOCK_AUDIO),
+        patch.object(clone_voice, "utc_now", side_effect=lambda: next(stamps)),
+    ):
+        yield
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_a_save_the_studio_died_after_publishing_ends_as_that_one_save_when_repeated(
+    tmp_path, ticking_clock, overwrite
+):
+    job_id = _crashed_save(tmp_path, published=True, overwrite=overwrite)
+    library = tmp_path / "voices"
+    first = _created_at(library, "stage_voice")
+
+    with studio_client(tmp_path) as restarted:
+        repeated = restarted.post("/api/clone/save", json={"review_job_id": job_id, **SAVE, "overwrite": overwrite})
+        view = restarted.get(f"/api/jobs/{job_id}").json()
+
+    assert repeated.status_code == 200, repeated.text
+    assert repeated.json()["record"]["created_at"] == first == "2026-12-10T12:00:00Z"
+    assert _saved_voices(library) == ["stage_voice"]
+    assert view["stages"][0]["voice_id"] == "stage_voice"
+    assert not (library / ".publications" / f"{job_id}.0.save.json").exists(), "Its receipt went once recorded."
+
+
+def test_after_such_a_crash_a_different_save_is_refused_and_the_take_shows_the_voice_it_became(tmp_path, ticking_clock):
+    job_id = _crashed_save(tmp_path, published=True)
+
+    with studio_client(tmp_path) as restarted:
+        renamed = restarted.post("/api/clone/save", json={"review_job_id": job_id, **SAVE, "voice_id": "other"})
+        view = restarted.get(f"/api/jobs/{job_id}").json()
+
+    assert renamed.status_code == 409
+    assert renamed.json()["detail"] == service.SAVED_DIFFERENTLY
+    assert view["stages"][0]["voice_id"] == "stage_voice"
+    assert _saved_voices(tmp_path / "voices") == ["stage_voice"]
+
+
+def test_a_save_the_studio_died_before_publishing_leaves_the_take_free_for_another_id(tmp_path, ticking_clock):
+    job_id = _crashed_save(tmp_path, published=False)
+
+    with studio_client(tmp_path) as restarted:
+        renamed = restarted.post("/api/clone/save", json={"review_job_id": job_id, **SAVE, "voice_id": "other"})
+
+    assert renamed.status_code == 200, renamed.text
+    assert _saved_voices(tmp_path / "voices") == ["other"]
 
 
 def test_a_take_still_under_review_cannot_be_saved(tmp_path):

@@ -2,6 +2,7 @@ import path from 'node:path';
 import { expect, test } from '@playwright/test';
 
 import { STUDIO_CONNECTION_LOST_MESSAGE } from '../src/lib/api';
+import { endedJob, fulfillJob, type PreviewJobRequest, type StudioJob, stage, submittedRequest } from './jobs';
 import { installStudioBrowserMocks } from './support';
 
 const baseUrl = process.env.PLAYWRIGHT_BASE_URL;
@@ -14,7 +15,9 @@ test.beforeEach(async ({ page }) => {
   await installStudioBrowserMocks(page);
 });
 
-test('a job waiting its turn says why and for how long, and Cancel ends it before it runs', async ({ page }) => {
+test('a job waiting its turn says why, and Cancel ends it before it runs as cancelled, not failed', async ({
+  page,
+}) => {
   await page.goto(baseUrl);
   const board = page.getByRole('region', { name: 'Audition Board', exact: true });
   await board.getByLabel('Audition text', { exact: true }).fill('Queue these takes one after another.');
@@ -23,13 +26,13 @@ test('a job waiting its turn says why and for how long, and Cancel ends it befor
   const last = cards.nth(2);
   await expect(last).toHaveAttribute('data-status', 'waiting');
   await expect(last.getByRole('status')).toContainText(/Waiting for [12] earlier jobs? to finish\./);
-  await expect(last.getByRole('status')).toContainText(/Waited \d+ s so far\./);
+  await expect(last.getByRole('status')).not.toContainText('Waited'); // Its first seconds of waiting say nothing.
 
   await page.getByLabel('Line', { exact: true }).fill('Speak once the board is done.');
   await page.getByRole('button', { name: 'Play preview', exact: true }).click();
   const notice = page.locator('.performance-deck .job-notice');
   await expect(notice).toContainText(/^Preview: Waiting for [1-3] earlier jobs? to finish\./);
-  await expect(notice).toContainText(/Waited \d+ s so far\./);
+  await expect(notice).not.toContainText('Waited');
   await expect(page.getByRole('button', { name: 'Generating…', exact: true }).first()).toBeDisabled();
   await page.screenshot({ path: path.join(screenshotDir, 'story-job-waiting.png'), fullPage: true });
 
@@ -40,12 +43,22 @@ test('a job waiting its turn says why and for how long, and Cancel ends it befor
   await expect(page.getByRole('button', { name: 'Play preview', exact: true })).toBeEnabled();
 
   await last.getByRole('button', { name: /^Cancel the preview of / }).click();
-  await expect(last).toHaveAttribute('data-generation', 'failed');
+  await expect(last).toHaveAttribute('data-generation', 'cancelled');
+  await expect(last).toHaveAttribute('data-status', 'cancelled');
+  await expect(last.locator('.candidate-meta')).toContainText('Cancelled');
+  await expect(last.locator('.candidate-meta')).not.toContainText('Failed');
   await expect(last.getByText('Cancelled before it was generated.', { exact: true })).toBeVisible();
   await expect(board.locator('.audition-card[data-generation="ready"]')).toHaveCount(2);
+  await expect(board.locator('.board-progress')).toHaveText(
+    '2 ready. 0 pending. 0 failed. 1 cancelled. 0 unattempted.',
+  );
   await expect(last.getByRole('button', { name: 'Retry', exact: true })).toBeEnabled();
   await expect(page.getByRole('button', { name: 'Replay preview', exact: true })).toHaveCount(0);
   await page.screenshot({ path: path.join(screenshotDir, 'story-job-cancelled.png'), fullPage: true });
+
+  await last.getByRole('button', { name: 'Retry', exact: true }).click();
+  await expect(last).toHaveAttribute('data-generation', 'ready');
+  await expect(board.locator('.board-progress')).toHaveText('3 ready. 0 pending. 0 failed. 0 unattempted.');
 
   const jobs = (await (await page.request.get(`${baseUrl}/api/jobs`)).json()) as Array<{ kind: string; state: string }>;
   expect(jobs.map((job) => `${job.kind}:${job.state}`).sort()).toEqual([
@@ -53,7 +66,48 @@ test('a job waiting its turn says why and for how long, and Cancel ends it befor
     'preview:cancelled',
     'preview:done',
     'preview:done',
+    'preview:done',
   ]);
+});
+
+test('a wait says how long it has lasted only once that is a few seconds', async ({ page }) => {
+  // The Studio reports the deck's preview as waiting for 12 s and each board card for 1 s; nothing moves on.
+  const observedAt = Date.parse('2026-12-10T12:00:00Z');
+  const queued = (request: PreviewJobRequest, waitedSeconds: number): StudioJob => ({
+    ...endedJob('preview', [stage(0, { state: 'pending' })]),
+    state: 'queued',
+    revision: 1,
+    reason: {
+      code: 'behind_job',
+      text: 'Waiting for the jobs submitted before it.',
+      holder: null,
+      since: new Date(observedAt - waitedSeconds * 1000).toISOString(),
+    },
+    ahead: request.voice_ids.length,
+    observed_at: new Date(observedAt).toISOString(),
+  });
+  await page.route('**/api/jobs/preview', async (route) => {
+    const request = submittedRequest<PreviewJobRequest>(route.request());
+    await fulfillJob(route, queued(request, request.text.startsWith('Deck') ? 12 : 1));
+  });
+  await page.route(
+    (url) => url.pathname === '/api/jobs' && url.searchParams.has('watch'),
+    () => undefined, // The watch stays open: these jobs never change.
+  );
+
+  await page.goto(baseUrl);
+  await page.getByLabel('Line', { exact: true }).fill('Deck line that waits.');
+  await page.getByRole('button', { name: 'Play preview', exact: true }).click();
+  const deck = page.locator('.performance-deck .job-notice');
+  await expect(deck).toContainText('Preview: Waiting for 1 earlier job to finish. Waited 12 s so far.');
+
+  const board = page.getByRole('region', { name: 'Audition Board', exact: true });
+  await board.getByLabel('Audition text', { exact: true }).fill('Board line that waits.');
+  await board.getByRole('button', { name: 'Generate 3', exact: true }).click();
+  const card = board.locator('.audition-card').first().getByRole('status');
+  await expect(card).toHaveText(/^Waiting for 1 earlier job to finish\.\s*Cancel$/);
+  await page.screenshot({ path: path.join(screenshotDir, 'story-job-waited.png'), fullPage: true });
+  await expect(card).toContainText(/Waited [5-9] s so far\./, { timeout: 10_000 });
 });
 
 test('a lost Studio connection is shown while jobs are followed, and following resumes', async ({ page }) => {

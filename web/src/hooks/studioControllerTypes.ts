@@ -32,6 +32,8 @@ export interface StudioControllerState {
   deckJobs: DeckJobs;
   /** The Studio stopped answering while this page follows jobs; following resumes once it is back. */
   jobConnectionLost: boolean;
+  /** Why the queue is paused, while the jobs this page follows show it paused; they carry on by themselves. */
+  jobQueuePause: string | null;
   searchQuery: string;
   creationMode: CreationMode;
   creationOpen: boolean;

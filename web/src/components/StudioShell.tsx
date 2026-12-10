@@ -34,6 +34,11 @@ export function StudioShell({ controller }: StudioShellProps) {
           {STUDIO_CONNECTION_LOST_MESSAGE} Queued and running work carries on once it is back.
         </p>
       ) : null}
+      {state.jobQueuePause ? (
+        <p className="connection-banner queue-pause-banner" role="alert">
+          {state.jobQueuePause}
+        </p>
+      ) : null}
       {state.uiConfig.compute_backend === 'dgx' ? (
         <div role="status">DGX compute · reference library, review and exports stay on this Mac</div>
       ) : null}

@@ -34,13 +34,14 @@ from voices.jobs.kind import parse_stage
 from voices.jobs.model import Job, JsonObject
 from voices.jobs.review import ReviewJob, ReviewStageOutput
 from voices.jobs.runner import JobRunner
-from voices.jobs.stages import publish_speech
+from voices.jobs.stages import VoiceToSave, publish_speech, save_voice
 from voices.jobs.store import sha256
+from voices.jobs.takes import Purpose, TakeIntent
 from voices.store import publication
 from voices.store.library_store import list_voice_records, load_voice_record, load_voice_snapshot, voice_save_outcome
 from voices.util.prompt_loader import load_prompts
 from voices.util.slug import display_name_from_voice_id
-from voices.workflow.clone_voice import clone_reference_voice, decode_upload_take
+from voices.workflow.clone_voice import decode_upload_take, prepare_clone_voice
 
 MISSING_TXT_SHARED_TEXT = "A .txt prompt pack needs Shared text: every row uses it as its reference text."
 EXPORTED_ELSEWHERE = "This take was already exported."
@@ -161,30 +162,36 @@ def export_preview_take(context: StudioContext, job_id: str, index: int) -> Rend
     """Save one preview take to the outputs exactly as it was generated, once; a repeat returns that pair."""
     if context.runner.get(job_id).kind != "preview":
         raise JobNotFoundError(f"Job {job_id} is not a preview, so it has no take to export.")
-
-    def publish(output: JsonObject, audio: bytes, publication_id: str) -> JsonObject:
-        return publish_speech(output, audio, publication_id, context.runner.context)
-
-    published = context.runner.takes.publish(
-        job_id, index, "export", "export", publish, context.out_dir, EXPORTED_ELSEWHERE
+    stages = context.runner.context
+    export = Purpose(
+        name="export",
+        root=context.out_dir,
+        prepare=TakeIntent,  # The take and its generation-time draft are already fixed.
+        publish=lambda intent, publication_id: publish_speech(intent.record, intent.audio, publication_id, stages),
+        spent=EXPORTED_ELSEWHERE,
     )
-    artifact = output_artifact(context.out_dir, published)
+    artifact = output_artifact(context.out_dir, context.runner.takes.publish(job_id, index, "export", export))
     if artifact is None:
         raise InvalidOutputEntryError("The exported take is no longer in the outputs folder.")
     return artifact
 
 
 def save_reviewed_take(context: StudioContext, request: CloneSaveRequest) -> VoiceDetail:
-    """Save a reviewed take as a clone voice, once; repeating the same save returns that voice."""
+    """Save a reviewed take as a clone voice, once; repeating the same save returns that voice.
+
+    The voice (its record with its creation time, and its reference WAV) is fixed and kept with the take before it
+    is saved, so a save repeated after a crash saves that same voice again rather than a new one.
+    """
     job = _finished_review(context.runner.get(request.review_job_id))
     asked = json.dumps(request.model_dump(mode="json", exclude={"review_job_id"}), sort_keys=True)
+    stages = context.runner.context
 
-    def publish(output: JsonObject, audio: bytes, publication_id: str) -> JsonObject:
+    def prepare(output: JsonObject, audio: bytes) -> TakeIntent:
         reviewed = parse_stage(ReviewStageOutput, output)
         with context.spool.attempt() as attempt:
             take = attempt / "take.wav"
             take.write_bytes(audio)
-            record = clone_reference_voice(
+            voice = prepare_clone_voice(
                 voice_id=request.voice_id,
                 name=request.name,
                 audio_path=take,
@@ -192,15 +199,19 @@ def save_reviewed_take(context: StudioContext, request: CloneSaveRequest) -> Voi
                 language=reviewed.draft.language,
                 library=context.library,
                 overwrite=request.overwrite,
-                engine=context.runner.context.engine,
-                publication_id=publication_id,
-                keep_receipt=True,
+                engine=stages.engine,
             )
-        return {"voice_id": record.id}
+        saving = VoiceToSave(voice=voice.record, overwrite=request.overwrite)
+        return TakeIntent(saving.model_dump(mode="json"), voice.reference_wav)
 
-    saved = context.runner.takes.publish(
-        job.id, 0, "save", hashlib.sha256(asked.encode()).hexdigest(), publish, context.library, SAVED_DIFFERENTLY
+    save = Purpose(
+        name="save",
+        root=context.library,
+        prepare=prepare,
+        publish=lambda intent, publication_id: save_voice(intent.record, intent.audio, publication_id, stages),
+        spent=SAVED_DIFFERENTLY,
     )
+    saved = context.runner.takes.publish(job.id, 0, hashlib.sha256(asked.encode()).hexdigest(), save)
     return load_voice_detail(context.library, str(saved["voice_id"]))
 
 

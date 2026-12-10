@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 
-import { jobWait } from '../lib/jobs';
+import { jobWait, QUEUE_STALLED } from '../lib/jobs';
 import type { JobView } from '../lib/types';
 
 interface JobNoticeProps {
@@ -14,7 +14,11 @@ interface JobNoticeProps {
   compact?: boolean;
 }
 
-/** While a job waits its turn, say why and for how long, and offer to cancel it. Shows nothing otherwise. */
+/**
+ * While a job waits its turn, or the queue is paused, say why (and for how long once that is a few seconds), and
+ * offer to cancel it. A paused queue cannot record a cancel, so none is offered until it carries on. Shows nothing
+ * otherwise.
+ */
 export function JobNotice({ job, label, onCancel, heading, compact = false }: JobNoticeProps) {
   const [now, setNow] = useState(() => Date.now());
   const waiting = jobWait(job, now) !== null;
@@ -31,17 +35,19 @@ export function JobNotice({ job, label, onCancel, heading, compact = false }: Jo
   return (
     <div className={compact ? 'job-notice is-compact' : 'job-notice'} role="status" data-wait-code={wait.code}>
       <p>
-        <strong>{heading ? `${heading}: ${wait.text}` : wait.text}</strong>{' '}
-        <span className="job-notice-waited">{wait.waited}</span>
+        <strong>{heading ? `${heading}: ${wait.text}` : wait.text}</strong>
+        {wait.waited ? <span className="job-notice-waited"> {wait.waited}</span> : null}
       </p>
-      <button
-        type="button"
-        className={compact ? 'micro-button' : 'ghost-button'}
-        aria-label={`Cancel ${label}`}
-        onClick={onCancel}
-      >
-        Cancel
-      </button>
+      {wait.code === QUEUE_STALLED ? null : (
+        <button
+          type="button"
+          className={compact ? 'micro-button' : 'ghost-button'}
+          aria-label={`Cancel ${label}`}
+          onClick={onCancel}
+        >
+          Cancel
+        </button>
+      )}
     </div>
   );
 }

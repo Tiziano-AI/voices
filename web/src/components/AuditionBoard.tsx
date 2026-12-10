@@ -19,6 +19,8 @@ interface AuditionBoardProps {
   audioSession: AudioSessionState;
 }
 
+const CARD_CANCELLED_NOTE = 'Cancelled before it was generated.';
+
 interface DragState {
   id: string;
   startX: number;
@@ -31,6 +33,7 @@ function displayStatus(candidate: BoardCandidate, audioSession: AudioSessionStat
   if (candidate.saveStatus === 'saving') return 'saving';
   if (candidate.generationStatus === 'pending') return jobWait(candidate.job, 0) ? 'waiting' : 'generating';
   if (candidate.generationStatus === 'failed') return 'error';
+  if (candidate.generationStatus === 'cancelled') return 'cancelled';
   if (!candidate.current) return 'stale';
   if (audioSession.source?.kind === 'board' && audioSession.source.id === candidate.id) {
     if (audioSession.status === 'playing' || audioSession.status === 'blocked') return audioSession.status;
@@ -47,15 +50,30 @@ export function AuditionBoard({ state, actions, languageOptions, audioSession }:
       return 'Generating…';
     }
     if (state.nextBatchSize === 0) {
-      return state.failedCount > 0 ? 'All attempted' : 'Complete';
+      return state.failedCount + state.cancelledCount > 0 ? 'All attempted' : 'Complete';
     }
     if (candidateCount > state.generationLimit) {
-      return state.currentCount > 0 || state.failedCount > 0
+      return state.currentCount + state.failedCount + state.cancelledCount > 0
         ? `Generate next ${state.nextBatchSize}`
         : `Generate ${state.nextBatchSize} of ${candidateCount}`;
     }
     return `Generate ${state.nextBatchSize}`;
-  }, [candidateCount, state.busy, state.currentCount, state.failedCount, state.generationLimit, state.nextBatchSize]);
+  }, [
+    candidateCount,
+    state.busy,
+    state.currentCount,
+    state.failedCount,
+    state.cancelledCount,
+    state.generationLimit,
+    state.nextBatchSize,
+  ]);
+  const progress = [
+    `${state.currentCount} ready.`,
+    `${state.pendingCount} pending.`,
+    `${state.failedCount} failed.`,
+    ...(state.cancelledCount > 0 ? [`${state.cancelledCount} cancelled.`] : []),
+    `${state.unattemptedCount} unattempted.`,
+  ].join(' ');
   const boardHeight = Math.max(
     360,
     ...state.candidates.map((candidate) => candidate.position.y + AUDITION_CARD_HEIGHT + AUDITION_BOARD_PADDING),
@@ -173,8 +191,7 @@ export function AuditionBoard({ state, actions, languageOptions, audioSession }:
       </fieldset>
 
       <p className="board-progress" role="status">
-        {state.currentCount} ready. {state.pendingCount} pending. {state.failedCount} failed. {state.unattemptedCount}{' '}
-        unattempted.
+        {progress}
       </p>
       <p className="edge-message" role="alert">
         {state.message}
@@ -252,7 +269,9 @@ export function AuditionBoard({ state, actions, languageOptions, audioSession }:
                       ? 'Generating'
                       : candidate.generationStatus === 'failed'
                         ? 'Failed'
-                        : 'Ready'}
+                        : candidate.generationStatus === 'cancelled'
+                          ? 'Cancelled'
+                          : 'Ready'}
                   {candidate.saveStatus === 'saving' ? ' · Saving' : candidate.saveStatus === 'saved' ? ' · Saved' : ''}
                 </span>
               </div>
@@ -264,6 +283,9 @@ export function AuditionBoard({ state, actions, languageOptions, audioSession }:
               ) : null}
               {candidate.generationError || candidate.saveError ? (
                 <p className="candidate-error">{candidate.generationError ?? candidate.saveError}</p>
+              ) : null}
+              {candidate.generationStatus === 'cancelled' ? (
+                <p className="candidate-note">{CARD_CANCELLED_NOTE}</p>
               ) : null}
               <JobNotice
                 job={candidate.job}
@@ -293,7 +315,8 @@ export function AuditionBoard({ state, actions, languageOptions, audioSession }:
                       ? 'Save clip'
                       : 'Save original clip'}
                 </button>
-                {candidate.generationStatus === 'failed' && candidate.current ? (
+                {(candidate.generationStatus === 'failed' || candidate.generationStatus === 'cancelled') &&
+                candidate.current ? (
                   <button
                     type="button"
                     className="micro-button"

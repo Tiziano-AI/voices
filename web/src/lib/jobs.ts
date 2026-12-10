@@ -4,10 +4,16 @@ import type { JobView, StageView } from './types';
 /**
  * The Studio runs its engine work as jobs: a page submits one, then follows it until it ends. Every job this page
  * follows is watched through one long-poll (`GET /api/jobs?watch=`), so many waiting cards hold one connection. A
- * lost connection is retried while anything is followed: jobs outlive a Studio restart, so following resumes.
+ * lost connection is retried while anything is followed: jobs outlive a Studio restart, so following resumes. The
+ * watch also says whether it last saw the queue paused (`stalled`): a pause records nothing, so only that wakes it.
  */
 
 const WATCH_WAIT_SECONDS = 25;
+/** The wait of every job not ended while the queue is paused, because the Studio cannot record their progress. */
+export const QUEUE_STALLED = 'queue_stalled';
+const QUEUE_STALLED_NOTICE = 'Paused until Voices can save its work again.';
+/** A wait says how long it has lasted only from this many seconds on: a moment's wait is not worth a number. */
+const SHOW_WAITED_FROM_SECONDS = 5;
 const RETRY_DELAYS_MS = [1000, 2000, 5000];
 const ENDED = new Set(['done', 'failed', 'cancelled']);
 
@@ -81,16 +87,24 @@ interface Follower {
   settle: (outcome: JobView | Error) => void;
 }
 
-const watched = new Map<string, { revision: number; followers: Set<Follower> }>();
-const connectionListeners = new Set<() => void>();
+/** A followed job: the revision and the wait (`waitShown`) this page last showed of it, and who follows it. */
+const watched = new Map<string, { revision: number; waitShown: string; followers: Set<Follower> }>();
+const watchListeners = new Set<() => void>();
 let watch: AbortController | null = null;
 let restartQueued = false;
 let connectionLost = false;
+let queuePause: string | null = null;
 
 function setConnectionLost(lost: boolean) {
   if (lost === connectionLost) return;
   connectionLost = lost;
-  for (const listener of connectionListeners) listener();
+  for (const listener of watchListeners) listener();
+}
+
+function setQueuePause(text: string | null) {
+  if (text === queuePause) return;
+  queuePause = text;
+  for (const listener of watchListeners) listener();
 }
 
 /** Whether the watch lost the Studio while jobs are followed (for `useSyncExternalStore`). */
@@ -98,9 +112,15 @@ export function jobConnectionLost(): boolean {
   return connectionLost;
 }
 
-export function subscribeJobConnection(listener: () => void): () => void {
-  connectionListeners.add(listener);
-  return () => connectionListeners.delete(listener);
+/** Why the queue is paused, in the Studio's words, while the jobs followed show it paused; null otherwise. */
+export function jobQueuePause(): string | null {
+  return queuePause;
+}
+
+/** Hear the watch lose or find the Studio, or see the queue pause or carry on. */
+export function subscribeJobWatch(listener: () => void): () => void {
+  watchListeners.add(listener);
+  return () => watchListeners.delete(listener);
 }
 
 function settleAll(jobId: string, outcome: JobView | Error) {
@@ -109,8 +129,14 @@ function settleAll(jobId: string, outcome: JobView | Error) {
   for (const follower of entry?.followers ?? []) follower.settle(outcome);
 }
 
+/** What a view says about its wait that can change without a new revision: the queue's pause, or the jobs ahead. */
+function waitShown(view: JobView): string {
+  return `${view.reason?.code ?? ''} ${view.reason?.since ?? ''} ${view.ahead}`;
+}
+
 function deliver(asked: Map<string, number>, views: JobView[]) {
   const byId = new Map(views.map((view) => [view.id, received(view)]));
+  setQueuePause(views.find((view) => view.reason?.code === QUEUE_STALLED)?.reason?.text ?? null);
   for (const jobId of asked.keys()) {
     const entry = watched.get(jobId);
     const view = byId.get(jobId);
@@ -119,8 +145,9 @@ function deliver(asked: Map<string, number>, views: JobView[]) {
       settleAll(jobId, new Error(JOB_GONE_MESSAGE));
       continue;
     }
-    if (view.revision === entry.revision && !jobEnded(view)) continue;
+    if (view.revision === entry.revision && waitShown(view) === entry.waitShown && !jobEnded(view)) continue;
     entry.revision = view.revision;
+    entry.waitShown = waitShown(view);
     for (const follower of entry.followers) follower.onUpdate?.(view);
     if (jobEnded(view)) settleAll(jobId, view);
   }
@@ -146,7 +173,8 @@ async function watchLoop(signal: AbortSignal) {
     const asked = new Map([...watched].map(([jobId, entry]) => [jobId, entry.revision]));
     const pairs = [...asked].map(([jobId, revision]) => `${jobId}:${revision}`).join(',');
     try {
-      const views = await requestJson<JobView[]>(`/api/jobs?watch=${pairs}&wait=${WATCH_WAIT_SECONDS}`, { signal });
+      const query = `watch=${pairs}&wait=${WATCH_WAIT_SECONDS}&stalled=${queuePause !== null}`;
+      const views = await requestJson<JobView[]>(`/api/jobs?${query}`, { signal });
       failures = 0;
       setConnectionLost(false);
       deliver(asked, views);
@@ -173,6 +201,7 @@ function restartWatch() {
     watch = null;
     if (watched.size === 0) {
       setConnectionLost(false);
+      setQueuePause(null);
       return;
     }
     const controller = new AbortController();
@@ -207,7 +236,11 @@ export function followJob(
       follower.settle(new JobAbandonedError());
     }
     signal?.addEventListener('abort', abandon, { once: true });
-    const entry = watched.get(view.id) ?? { revision: view.revision, followers: new Set<Follower>() };
+    const entry = watched.get(view.id) ?? {
+      revision: view.revision,
+      waitShown: waitShown(view),
+      followers: new Set<Follower>(),
+    };
     entry.followers.add(follower);
     watched.set(view.id, entry);
     restartWatch();
@@ -249,9 +282,15 @@ export function finishedStage(view: JobView, index = 0): StageView {
   throw new JobStageError('cancelled', STAGE_CANCELLED_MESSAGE);
 }
 
-/** Why a queued job waits, in words for the person at the Studio, and how long it has waited; null if it does not. */
-export function jobWait(view: JobView | null, now: number): { code: string; text: string; waited: string } | null {
-  if (view?.state !== 'queued' || !view.reason) return null;
+/**
+ * Why a job waits, in words for the person at the Studio, and how long it has waited once that is a few seconds;
+ * null if it does not wait. A queued job waits its turn; any job not ended waits while the queue is paused.
+ */
+export function jobWait(
+  view: JobView | null,
+  now: number,
+): { code: string; text: string; waited: string | null } | null {
+  if (!view?.reason || jobEnded(view)) return null;
   const { code, since, text } = view.reason;
   if (code === 'behind_job' && view.ahead === 0) return null;
   const waitedMs = Date.parse(view.observed_at) - Date.parse(since) + (now - view.received_at);
@@ -260,13 +299,16 @@ export function jobWait(view: JobView | null, now: number): { code: string; text
     text:
       code === 'behind_job'
         ? `Waiting for ${view.ahead} earlier ${view.ahead === 1 ? 'job' : 'jobs'} to finish.`
-        : text,
+        : code === QUEUE_STALLED
+          ? QUEUE_STALLED_NOTICE // The page says why once, above everything (`jobQueuePause`).
+          : text,
     waited: waitedLabel(waitedMs),
   };
 }
 
-function waitedLabel(milliseconds: number): string {
-  const seconds = Math.max(0, Math.floor(milliseconds / 1000));
+function waitedLabel(milliseconds: number): string | null {
+  const seconds = Math.floor(milliseconds / 1000);
+  if (seconds < SHOW_WAITED_FROM_SECONDS) return null;
   if (seconds < 60) return `Waited ${seconds} s so far.`;
   const rest = seconds % 60;
   return `Waited ${Math.floor(seconds / 60)} min${rest > 0 ? ` ${rest} s` : ''} so far.`;

@@ -15,6 +15,7 @@ CLI does not yet.
 | `voices.jobs.store` | One folder per job, written so that a crash never leaves half a record. |
 | `voices.jobs.book` | The runner's jobs in memory and on disk under one lock; every change wakes waiters. |
 | `voices.jobs.runner` | `JobRunner`: submit, cancel, the queue and recovery. |
+| `voices.jobs.loop` | The queue's background thread, and its pause while the store cannot record progress. |
 | `voices.jobs.lane` | The `Lane` protocol a DGX Spark service implements; the Mac passes none. |
 
 ## Submitting
@@ -60,8 +61,14 @@ and draft stay in the job (`stage_audio`) until a person [publishes it once](#ke
 needs no model (a review given its transcript) skips the lane.
 
 `step()` runs one stage on the caller's thread and returns False once nothing waits; `start()` and `close()` run
-the queue on one background thread. A failure to record progress stops that thread and is kept in `fault`. A
-failed engine call fails its stage and the job's later stages still run.
+the queue on one background thread. A failed engine call fails its stage and the job's later stages still run.
+
+A failure to record progress (a full disk, a folder made unwritable) pauses the queue instead of ending that thread.
+`stall` then keeps since when and why, in words for a person, every job not ended shows it, and the lane hears
+`idle()`. Every 5 seconds the thread proves the store writes again (`JobStore.probe()`) before any lane or engine
+work, then carries on from what each job last recorded, as a restart would: a stage recorded `publishing` publishes
+again under its id and gets the first publication back, a stage whose result was never recorded runs its engine
+call again, and a published stage never runs twice. Nothing restarts the thread; it never stops before `close()`.
 
 ## The lane
 
@@ -69,7 +76,7 @@ failed engine call fails its stage and the job's later stages still run.
 | --- | --- | --- |
 | `ensure_worker(attempt)` | before each stage | Return once a worker serving `attempt.roles` is ready, reporting each wait through `attempt.wait(code, text, holder)`. Any other error fails the job's remaining stages. |
 | `call(attempt, fn)` | once per stage | Run the engine call on that worker; end it and raise once `attempt.cancelled` is set. |
-| `idle()` | when the queue empties | Start the quiet period after which an idle worker is let go. |
+| `idle()` | when the queue empties or pauses | Start the quiet period after which an idle worker is let go. |
 | `release_now()` | on request | Let an idle worker go at once; while a job runs, once the queue empties. |
 
 Either blocking method may raise `LaneInterruption(code, text, holder)`: the stage never produced output, so it
@@ -88,7 +95,8 @@ reach the job only before its engine call starts.
 
 ## Store
 
-`<root>/<job_id>/job.json` is the record; beside it are the captured references and stage outputs, each read back
+`<root>/<job_id>/job.json` is the record, where a job id is the first 16 hex digits of its client key's SHA-256
+(its mark) and 16 random ones; beside it are the captured references and stage outputs, each read back
 only while its bytes match the recorded digest. A new job appears in one rename of a hidden folder, a record is
 replaced by renaming a hidden temporary over it, and a removed job is renamed hidden before its files go. Every
 step is flushed, through `voices.store.durable` only, on both homes; the Mac Studio's store outlives the Studio
@@ -104,8 +112,9 @@ Constructing a runner recovers its store before anything else can reach it:
 - A `running` stage never reached `publishing`, so it is proven unpublished: its output is removed and it returns
   to `pending`. The job queues with `service_restarted` unless a cancel was requested, which cancels it.
 - Queued jobs keep their order and show `service_restarted`. Receipts left by `done` stages are dropped.
-- Ambiguous work fails closed. A record that cannot be read is listed in `problems` and its folder left untouched. A
-  staged take or captured reference whose bytes no longer match fails its stage with `job_record_damaged`; for a
+- Ambiguous work fails closed. A record that cannot be read is listed in `problems` and its folder left untouched;
+  as a job id begins with its client key's mark ([Store](#store)), that key submits nothing (`job_record_damaged`,
+  naming the folder) until the folder is removed. A staged take or captured reference whose bytes no longer match fails its stage with `job_record_damaged`; for a
   `publishing` stage the message says that whether publication happened is unknown and where to look.
 
 Ended jobs are kept for 24 hours after they end (`KEEP_ENDED`), then removed at start or when the queue empties;
@@ -121,14 +130,15 @@ their client key may then submit a new job.
 | `POST /api/jobs/{preview,render,design}` | `{client_key, request}`; 202 with the job's view. A compare is one preview job, a stage per voice; a prompt-pack run is one design job over the rows `POST /api/design/pack` parsed. |
 | `POST /api/jobs/review` | Multipart take with `client_key`, language, review policy and optional transcript, name and voice id; 202. |
 | `GET /api/jobs/{id}` | The view; with `wait` (at most 25 s) and `revision`, it answers at the next change or end. |
-| `GET /api/jobs` | Kept jobs (`active=true`: unended); with `watch=<id>:<revision>,...` and `wait`, it answers once any watched job changed or is gone. |
+| `GET /api/jobs` | Kept jobs (`active=true`: unended); with `watch=<id>:<revision>,...` and `wait`, it answers once any watched job changed or is gone. Either wait also answers once the queue's pause differs from `stalled=true` or `false`, what the caller last saw: a pause records nothing, so no revision shows it. |
 | `POST /api/jobs/{id}/cancel` | Cancels per [Cancelling](#cancelling); returns the view. |
 | `GET /api/jobs/{id}/stages/{i}/audio` | A kept take, whole or for one byte `Range` (206, or 416 past its end). |
 | `POST /api/jobs/{id}/stages/{i}/export` | Publishes a preview take to the outputs once. |
 | `POST /api/clone/save` | `{review_job_id, voice_id, name, transcript, overwrite}`: publishes a finished review's take as a voice once. |
-| `GET /api/service`, `POST /api/service/release` | Home, version, loaded source digest, library, outputs and queue counts; release gives the accelerator back once idle (the Mac has none to give). |
+| `GET /api/service`, `POST /api/service/release` | Home, version, loaded source digest, library, outputs, queue counts and the pause (`queue.stalled`: `since`, `text`, or null); release gives the accelerator back once idle (the Mac has none to give). |
 
-A view carries `state`, `revision`, `cancel_requested`, `reason`, `ahead` (unended jobs submitted before it) and
+A view carries `state`, `revision`, `cancel_requested`, `reason` (a queued job's, or `queue_stalled` with the
+pause's text on every job not ended while the queue is paused), `ahead` (unended jobs submitted before it) and
 `observed_at`, the Studio's clock, so the page shows how long a job has waited without trusting its own clock. A
 stage carries what its kind produced (`clip`, `artifact`, `voice_id` or `review`) or `error {code, message}` with
 the product error's code, such as `input_conflict`, `voice_already_exists` or `generation`. More than 64 unended
@@ -138,15 +148,19 @@ Waits poll the runner on the event loop, so watching pages hold no worker thread
 A browser opens about six connections to one host, so `web/src/lib/jobs.ts` keeps one watch for all of a page's
 jobs, shows a banner while it cannot reach the Studio and retries after 1, 2 and then every 5 seconds.
 
-The page shows a queued job's reason and how long it has waited, with **Cancel**, wherever the job was started.
-Closing a panel, choosing another voice or removing a board card cancels the jobs it started.
+The page shows a queued job's reason, and from 5 seconds on how long it has waited, with **Cancel**, wherever the
+job was started. While the queue is paused, one banner gives the pause's text and each job says it is paused,
+without **Cancel**: a paused queue cannot record one. Closing a panel, choosing another voice or removing a board card cancels the jobs it started.
 
 ### Kept takes
 
 Preview takes and review recordings stay in the store after their job ends, playable and publishable once on a
 person's word: an export (`<job>.<stage>.export`) or a clone save (`<job>.<stage>.save`). The stage records what was
 published with the request's digest, so a repeat returns that pair or voice, after a restart too, and another
-request against a spent take is refused. A cancelled job's takes are never published. At most 128 such jobs and
+request against a spent take is refused. Before publishing, the stage records the intent under that purpose: the
+exact record (a voice with its creation time) and its WAV, kept as `<purpose>-<index>.wav` when it is not the take
+itself. A repeat after a crash publishes exactly that again and the receipt answers it, so the take ends published
+once; another request replaces a waiting intent only while `publication.published` shows nothing went out. A cancelled job's takes are never published. At most 128 such jobs and
 512 MiB are kept (`JobLimits`): a new preview or review first removes the oldest ended ones past the bounds and is
 refused with `job_queue_full` while unended ones fill them. Ended jobs still go after 24 hours.
 

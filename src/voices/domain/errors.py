@@ -171,6 +171,27 @@ class GrantUnsettledError(VoicesError):
     exit_code = EXIT_INTERNAL
 
 
+class SlotRefusedError(VoicesError):
+    """The DGX host refuses Voices its GPU slot outright; asking again does not change that."""
+
+    code = "slot_refused"
+    exit_code = EXIT_GENERATION
+
+
+class InsufficientMemoryError(VoicesError):
+    """This DGX Spark has too little memory in all for the models a job needs, beside what the host keeps free."""
+
+    code = "memory_insufficient"
+    exit_code = EXIT_GENERATION
+
+
+class MemoryReadingError(VoicesError):
+    """The kernel's memory figures cannot be read, so the GPU worker is not started without them."""
+
+    code = "memory_unreadable"
+    exit_code = EXIT_INTERNAL
+
+
 WorkerEnding = Literal["not_started", "exited", "stopped", "broke_protocol", "overdue"]
 
 

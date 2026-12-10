@@ -21,6 +21,7 @@ devtools/sync_skill.py
 docs/audio-inference.md
 docs/jobs.md
 docs/performance-identity.md
+docs/spark-lane.md
 docs/spark-slot.md
 docs/spark-worker.md
 examples/prompts/basic.jsonl
@@ -123,8 +124,13 @@ src/voices/jobs/takes.py
 src/voices/runtime_identity.py
 src/voices/spark/__init__.py
 src/voices/spark/grant.py
+src/voices/spark/lane.py
+src/voices/spark/lane_setup.py
+src/voices/spark/lane_watch.py
+src/voices/spark/memory.py
 src/voices/spark/slot_cli.py
 src/voices/spark/worker_group.py
+src/voices/spark/worker_engine.py
 src/voices/spark/worker_process.py
 src/voices/spark/worker_root.py
 src/voices/spark_worker/__init__.py
@@ -168,6 +174,8 @@ tests/fixtures/qwen3_forced_aligner_53c8c0e_config.json
 tests/helpers.py
 tests/job_scenarios.py
 tests/publication_scenarios.py
+tests/spark_lane_child.py
+tests/spark_lane_rig.py
 tests/studio_app.py
 tests/test_alignment.py
 tests/test_alignment_model_selection.py
@@ -231,6 +239,12 @@ tests/test_slot_cli.py
 tests/test_slot_cli_replies.py
 tests/test_slug.py
 tests/test_spark_imports.py
+tests/test_spark_lane_bind.py
+tests/test_spark_lane_cadence.py
+tests/test_spark_lane_crash.py
+tests/test_spark_lane_flow.py
+tests/test_spark_lane_replies.py
+tests/test_spark_memory.py
 tests/test_studio_bundle.py
 tests/test_timestamps.py
 tests/test_transcription.py

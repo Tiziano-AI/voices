@@ -81,7 +81,7 @@ call again, and a published stage never runs twice. Nothing restarts the thread;
 
 Either blocking method may raise `LaneInterruption(code, text, holder)`: the stage never produced output, so it
 returns to `pending`, the job queues with that reason, and the next attempt runs the engine call again. Reports
-reach the job only before its engine call starts.
+reach the job only before its engine call starts. The DGX Spark's lane is [`SlotLane`](spark-lane.md).
 
 ## Cancelling
 

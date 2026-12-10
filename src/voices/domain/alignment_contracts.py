@@ -7,6 +7,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from voices.domain.audio_contracts import AudioIdentity
 from voices.runtime_identity import RuntimeIdentity
 
+# The forced aligner splits these languages into words with optional tokenizers Voices does not install.
+OPTIONAL_ALIGNMENT_TOKENIZERS = {"Japanese": "nagisa", "Korean": "soynlp"}
+
 
 class AlignmentWord(BaseModel):
     """One upstream token; zero-width estimates remain zero-width."""

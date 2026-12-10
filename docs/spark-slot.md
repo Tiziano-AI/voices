@@ -77,8 +77,9 @@ root to be this user's with mode exactly 0700. `SparkState.prepare()` creates mi
 
 `ServiceLock.try_take(state)` takes `model.lock` with a non-blocking exclusive `flock` and returns None while
 another process holds it. Its descriptor is close-on-exec; the service passes it to its worker explicitly, so the
-lock stays taken until every process of that service is gone. `Grants` reads, records and settles only while the
-lock is held.
+lock stays taken until every process of that service is gone. `ServiceLock.take(state, stop, every=1)` tries every
+second until it gets the lock, signalling no one, or returns None once `stop` is set. `Grants` reads, records and
+settles only while the lock is held.
 
 `grant.json` is one JSON line: `schema` 1, `grant`, `recorded_at` (ISO 8601 with offset), `boot_id` (the Linux
 boot id) and `service_pid`, for the operator; the service never signals a recorded process. `Grants.record()`
@@ -89,7 +90,7 @@ one, and the next `record()` removes a leftover temporary name. A record that is
 4 KiB or does not decode to exactly those keys and types raises `GrantRecordError` and is left for an operator.
 
 A record found when a service starts belongs to an earlier one: it is settled, never adopted, and no worker
-starts while it stays.
+starts while it stays. The [lane](spark-lane.md) owns when grants are recorded, asked, bound and settled.
 
 ## Settle
 
@@ -99,6 +100,11 @@ removes it only if it still holds that grant and flushes the folder. On any othe
 then returns the last answer with the record kept; `within=0` makes exactly one try. It needs the held lock. The
 caller reaps its worker, [whole group and all](spark-worker.md#ending-the-whole-group), first: the host answers
 wait while the recorded worker runs, a zombie counts as running, and it cannot see what the worker left behind.
+
+`settle_after_stop(state, cli, within)` is what runs once a service has stopped. While the lock is taken (the
+service, or a worker it left, still runs) it does nothing and returns `lock_held`. Otherwise it takes the lock,
+settles the recorded grant with 0.25 s retries within `within` seconds and gives the lock back, returning
+`nothing_recorded`, `released` or `kept` (the record stays) with the host's last answer.
 
 ## Test host
 

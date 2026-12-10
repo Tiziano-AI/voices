@@ -16,6 +16,7 @@ import json
 import os
 import re
 import stat
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
@@ -23,7 +24,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 
 from voices.domain.errors import GrantRecordError, GrantUnsettledError, SparkStateError
 from voices.spark.slot_cli import GRANT, MAX_PID, Released, SlotCli, SlotUncertain, Wait, json_line
@@ -36,6 +37,7 @@ RECORD_NEW: Final = ".grant.json.new"
 LOCK: Final = "model.lock"
 SCHEMA: Final = 1
 SETTLE_INTERVAL: Final = 0.25
+LOCK_EVERY: Final = 1.0
 MAX_RECORD_BYTES: Final = 4096
 BOOT_ID: Final = Path("/proc/sys/kernel/random/boot_id")
 _BOOT: Final = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -124,6 +126,15 @@ class ServiceLock:
             os.close(fd)
             raise
         return cls(fd)
+
+    @classmethod
+    def take(cls, state: SparkState, stop: threading.Event, *, every: float = LOCK_EVERY) -> "ServiceLock | None":
+        """Take the lock once every process of an earlier service, its worker included, has let it go: try every
+        ``every`` seconds and never signal anyone. None if ``stop`` is set first."""
+        while (lock := cls.try_take(state)) is None:
+            if stop.wait(every):
+                return None
+        return lock
 
     @property
     def held(self) -> bool:
@@ -231,6 +242,34 @@ class Grants:
     def _require_lock(self) -> None:
         if not self._lock.held:
             raise RuntimeError("The grant record is used and settled only while the service lock is held.")
+
+
+StopSettle = Literal["lock_held", "nothing_recorded", "released", "kept"]
+
+
+def settle_after_stop(
+    state: SparkState,
+    cli: SlotCli,
+    within: float,
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[StopSettle, Released | Wait | SlotUncertain | None]:
+    """Settle what a stopped service left: nothing while its lock is taken (the service, or a worker it left, still
+    runs); otherwise release the recorded grant every ``SETTLE_INTERVAL`` seconds until the host confirms, within
+    ``within`` seconds, and keep the record unless it does. Returns what happened and the host's last answer."""
+    lock = ServiceLock.try_take(state)
+    if lock is None:
+        return "lock_held", None
+    try:
+        grants = Grants(state, lock, cli, clock=clock, sleep=sleep)
+        record = grants.recorded()
+        if record is None:
+            return "nothing_recorded", None
+        answer = grants.settle(record, within)
+        return ("released" if isinstance(answer, Released) else "kept"), answer
+    finally:
+        lock.close()
 
 
 @contextmanager

@@ -14,12 +14,10 @@ from voices.adapter.mlx_align import align_audio
 from voices.adapter.mlx_qwen import design_reference_audio, synthesize_reference_voice
 from voices.adapter.mlx_stt import transcribe_audio
 from voices.catalog import MAC, Catalogue
+from voices.domain.alignment_contracts import OPTIONAL_ALIGNMENT_TOKENIZERS
 from voices.domain.engine_contracts import EngineAlignment, EngineAudio, EngineTranscript, ModelPin, Role
 from voices.domain.errors import MissingDependencyError
 from voices.runtime_identity import get_runtime_identity
-
-# mlx-audio's forced aligner splits these languages into words with optional tokenizers Voices does not install.
-OPTIONAL_ALIGNMENT_TOKENIZERS = {"Japanese": "nagisa", "Korean": "soynlp"}
 
 
 class MlxEngine:

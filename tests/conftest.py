@@ -1,5 +1,5 @@
 """Shared fixtures: the CLI's model commands run on a fake engine instead of MLX, publications skip the flush, and
-DGX Spark worker children never outlive their test."""
+DGX Spark worker children and lanes never outlive their test."""
 
 import sys
 import time
@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from fakes.engine import FakeEngine
+from spark_lane_rig import Rig
 from worker_child import FAKE_ENGINES, WorkerChild, make_root
 
 from voices import cli_json
@@ -93,3 +94,11 @@ def start_worker(
     for worker in started:
         with suppress(VoicesError):
             worker.stop(time.monotonic() + 5)
+
+
+@pytest.fixture
+def rig(tmp_path: Path) -> Iterator[Rig]:
+    """One DGX Spark lane's host, state, lock, memory and clock under `tmp_path` (see `spark_lane_rig.py`)."""
+    built = Rig(tmp_path)
+    yield built
+    built.close()

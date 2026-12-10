@@ -200,9 +200,9 @@ def read_status(
 
 
 def _state(installed: bool, unit: UnitState | None, stage: Stage | None, answering: bool) -> State:
-    """Serving only while the listener answers: the service's own stage says what it does otherwise."""
+    """Serving only while systemd confirms the unit active and the listener answers."""
     if unit is None:
-        return "serving" if answering else "unknown"
+        return "unknown"
     if not installed and unit.load == "not-found":
         return "not_installed"
     if unit.active == "active":

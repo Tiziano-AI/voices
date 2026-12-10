@@ -348,14 +348,14 @@ def _watch_start(unit: UserUnit, restarts: int) -> ServiceStatus:
     deadline = _monotonic() + START_WITHIN
     while True:
         status = _status(unit)
-        if status.state == "serving":
-            return status
         if status.state in _ENDED:
             raise ServiceControlError(" ".join(status.lines()[:2]))
         if status.unit is not None and status.unit.restarts > restarts:
             raise ServiceControlError(
                 f"{UNIT} ended since it was started, and systemd started it again. {status.lines()[0]} {_JOURNAL}"
             )
+        if status.state == "serving" and status.unit is not None and status.unit.active == "active":
+            return status
         if _monotonic() >= deadline:
             raise ServiceControlError(
                 f"{UNIT} started, but its Studio did not answer within {START_WITHIN:g} s. "

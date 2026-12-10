@@ -86,7 +86,7 @@ or grant kept (`given_back: false`, with `grant`, `reason` and `recover` command
 | `restarting` | Waiting for systemd `RestartSec` after a failure |
 | `failed` | Ended in failure (`78` is a refusal) |
 | `stopped` | Not running (`stopped` reports whether the GPU was given back or a grant stays kept) |
-| `unknown` | systemd could not be asked and the listener does not answer |
+| `unknown` | systemd could not be asked (listener reachability is still reported separately) |
 
 ## The unit
 

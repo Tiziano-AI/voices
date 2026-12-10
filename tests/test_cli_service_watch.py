@@ -63,13 +63,51 @@ def test_start_reports_a_port_another_program_holds_as_that_and_that_systemd_tri
     assert spark.clock.pauses == [WATCH_EVERY] * 2  # Reported as soon as it ended, not at the end of the watch.
 
 
-def test_start_reports_a_service_that_ended_and_was_started_again_between_two_looks(spark: FakeSystemd):
-    status, doc = started(spark, Shown("active", "running", STARTING, restarts=1))
+@pytest.mark.parametrize(
+    "look",
+    [
+        Shown("active", "running", STARTING, restarts=1),
+        Shown("active", "running", SAYS_SERVING, answers=True, restarts=1),
+    ],
+    ids=["starting-after-restart", "serving-after-restart"],
+)
+def test_start_reports_a_service_that_ended_and_was_started_again_between_two_looks(spark: FakeSystemd, look: Shown):
+    status, doc = started(spark, look)
 
     assert status == 5
     ended = "voices.service ended since it was started, and systemd started it again."
     assert doc["error"]["message"].startswith(ended)
     assert spark.clock.pauses == []
+
+
+def test_unreadable_unit_after_start_reports_unknown_with_listener_visible_and_never_succeeds(
+    spark: FakeSystemd, monkeypatch
+):
+    from voices.spark import systemctl
+
+    assert run("service", "install")[0] == 0
+    spark.after_start = [SERVING]
+    real_run = spark.run
+    started_once = [False]
+
+    def fail_show_after_start(arguments):
+        if arguments and arguments[0] == "start":
+            started_once[0] = True
+            return real_run(arguments)
+        if started_once[0] and arguments and arguments[0] == "show":
+            spark.now = SERVING  # Listener answers, but systemd unit state cannot be read.
+            return systemctl.Ran(1, "", "Failed to connect to bus")
+        return real_run(arguments)
+
+    monkeypatch.setattr(systemctl, "run_systemctl", fail_show_after_start)
+    status, doc = run("service", "start")
+    assert status == 5 and doc["error"]["code"] == "service_control"
+    assert "Failed to connect to bus" in doc["error"]["message"]
+
+    st_code, st_doc = run("service", "status")
+    assert st_code == 0 and st_doc["state"] == "unknown"
+    assert st_doc["listener"]["answering"] is True
+    assert "Failed to connect to bus" in (st_doc["systemd_problem"] or "")
 
 
 @pytest.mark.parametrize(

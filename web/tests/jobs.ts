@@ -66,6 +66,7 @@ export function endedJob(kind: JobKind, stages: StageView[], id = jobId()): Stud
     submitted_at: OBSERVED_AT,
     revision: 2,
     cancel_requested: false,
+    cancel_held: false,
     reason: null,
     ahead: 0,
     observed_at: OBSERVED_AT,

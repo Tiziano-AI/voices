@@ -22,7 +22,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from voices.domain.errors import InvalidInputError, JobNotFoundError, JobRecordError
+from voices.domain.errors import InvalidInputError, JobNotFoundError, JobRecordError, JobStoreUnwritableError
 from voices.jobs.model import Job
 from voices.store import durable
 
@@ -57,9 +57,19 @@ def key_mark(client_key: str) -> str:
     return sha256(client_key.encode("utf-8"))[:16]
 
 
+def unwritable(root: Path, error: OSError) -> JobStoreUnwritableError:
+    """Say, for a person, that the store refused a write so nothing changed, and what lets it write again."""
+    cause = error.strerror or str(error) or type(error).__name__
+    return JobStoreUnwritableError(
+        f"Voices cannot save its work in {root} ({cause}), so nothing changed. "
+        "Free some disk space or fix that folder, then try again.",
+        cause=cause,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class LoadedJobs:
-    """Every job record found and, by job id, a sentence for each job folder whose record cannot be read."""
+    """Every job record found and, by job id, why each job folder's record cannot be read, in a few plain words."""
 
     jobs: tuple[Job, ...]
     damaged: Mapping[str, str]
@@ -180,7 +190,7 @@ class JobStore:
             self._flush_directory(root_fd)
 
     def _load(self, root_fd: int, job_id: str) -> Job:
-        path = self.root / job_id / RECORD
+        """Read one job's record; refuse it, saying why in a few plain words, when it is not that job's whole record."""
         try:
             with _directory(root_fd, job_id, self.root / job_id) as job_fd:
                 if durable.is_regular_file(durable.entry(job_fd, RECORD_TEMPORARY)):
@@ -189,13 +199,14 @@ class JobStore:
                 fd = os.open(RECORD, _READ_FLAGS, dir_fd=job_fd)
                 with os.fdopen(fd, "rb") as handle:
                     job = Job.model_validate_json(handle.read())
-        except (OSError, ValidationError, JobNotFoundError) as exc:
-            raise JobRecordError(
-                f"Job record {path} cannot be read, so its work was not resumed: {exc}. "
-                "Look at that folder, then remove it."
-            ) from exc
+        except OSError as exc:
+            raise JobRecordError(f"its {RECORD} cannot be opened: {exc.strerror or exc}") from exc
+        except ValidationError as exc:
+            raise JobRecordError(f"its {RECORD} is not a whole job record") from exc
+        except JobNotFoundError as exc:
+            raise JobRecordError("it went away while Voices read it") from exc
         if job.id != job_id:
-            raise JobRecordError(f"Job record {path} names another job; its work was not resumed.")
+            raise JobRecordError(f"its {RECORD} names another job")
         return job
 
     @contextmanager

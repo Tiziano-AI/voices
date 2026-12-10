@@ -15,6 +15,7 @@ from voices.domain.errors import (
     JobNotFoundError,
     JobQueueFullError,
     JobRecordError,
+    JobStoreUnwritableError,
     LibraryIntegrityError,
     MissingDependencyError,
     PreviewStorageError,
@@ -57,7 +58,15 @@ def edge_status_for_error(error: VoicesError) -> int:
     ):
         return status.HTTP_409_CONFLICT
     if isinstance(
-        error, (MissingDependencyError, AudioConversionError, GenerationError, EngineStoppedError, PreviewStorageError)
+        error,
+        (
+            MissingDependencyError,
+            AudioConversionError,
+            GenerationError,
+            EngineStoppedError,
+            PreviewStorageError,
+            JobStoreUnwritableError,
+        ),
     ):
         return status.HTTP_503_SERVICE_UNAVAILABLE
     return status.HTTP_500_INTERNAL_SERVER_ERROR

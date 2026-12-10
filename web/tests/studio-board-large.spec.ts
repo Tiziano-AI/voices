@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 
-import { STUDIO_CONNECTION_LOST_MESSAGE } from '../src/lib/api';
+import { studioConnectionLostMessage } from '../src/lib/api';
 import { fulfillFailedPreview, type PreviewJobRequest, submittedRequest } from './jobs';
 import { installStudioBrowserMocks } from './support';
 
@@ -73,7 +73,7 @@ test('audition board retries connection-loss cards without overlapping the grid'
 
   await page.getByRole('button', { name: 'Generate 8 of 44' }).click();
   await expect(page.locator('.audition-card[data-status="error"]')).toHaveCount(8);
-  await expect(page.getByText(STUDIO_CONNECTION_LOST_MESSAGE)).toHaveCount(8);
+  await expect(page.getByText(studioConnectionLostMessage('mac'))).toHaveCount(8);
   await expectNoCardOverlap(page);
   await expect(page.getByRole('button', { name: 'Generate next 8' })).toBeEnabled();
 

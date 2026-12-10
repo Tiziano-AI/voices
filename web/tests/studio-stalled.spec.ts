@@ -36,15 +36,15 @@ test('a queue that pauses while the page follows its jobs says why once, and pau
     await expect(cards.nth(index).locator('.job-notice strong')).toHaveText(PAUSED_JOB);
     await expect(cards.nth(index)).toHaveAttribute('data-status', 'waiting');
   }
-  // A paused queue cannot record a cancel, so none is offered until it carries on.
-  await expect(board.getByRole('button', { name: /^Cancel the preview of / })).toHaveCount(0);
+  // A paused queue cannot save a cancel yet, but holds it, so Cancel is offered all the same.
+  await expect(board.getByRole('button', { name: /^Cancel the preview of / })).toHaveCount(3);
 
   await page.getByLabel('Line', { exact: true }).fill('Speak once the disk has room.');
   await page.getByRole('button', { name: 'Play preview', exact: true }).click();
   const deck = page.locator('.performance-deck .job-notice');
   await expect(deck).toHaveAttribute('data-wait-code', 'queue_stalled');
   await expect(deck.locator('strong')).toHaveText(`Preview: ${PAUSED_JOB}`);
-  await expect(deck.getByRole('button')).toHaveCount(0);
+  await expect(deck.getByRole('button', { name: 'Cancel preview', exact: true })).toBeVisible();
   await page.screenshot({ path: path.join(screenshotDir, 'story-job-stalled.png'), fullPage: true });
 
   const service = (await (await page.request.get(`${baseUrl}/api/service`)).json()) as {

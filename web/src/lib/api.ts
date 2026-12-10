@@ -1,8 +1,10 @@
 import type {
   EdgeErrorPayload,
+  Home,
   PreviewClip,
   PromptPackRow,
   RenderArtifact,
+  ServiceView,
   UiConfig,
   VoiceDetail,
   VoiceSummary,
@@ -20,8 +22,22 @@ export class EdgeRequestError extends Error {
   }
 }
 
-export const STUDIO_CONNECTION_LOST_MESSAGE =
-  'Studio connection lost. Relaunch uv run voices ui and keep the process running.';
+/**
+ * How a person brings each home's Studio back once it stops answering, with the installed product; null where that
+ * home has no wording yet (the DGX Spark's comes with its service).
+ */
+const RESTART_ADVICE: Record<Home, string | null> = {
+  mac: 'Run "voices ui" in Terminal again and leave it running.',
+  spark: null,
+};
+
+let studioHome: Home | null = null;
+
+/** What the page says once the Studio stops answering: the advice for its home, once the page knows that home. */
+export function studioConnectionLostMessage(home: Home | null = studioHome): string {
+  const advice = home === null ? null : RESTART_ADVICE[home];
+  return advice ? `Studio connection lost. ${advice}` : 'Studio connection lost.';
+}
 
 async function parseResponse<T>(response: Response): Promise<T> {
   if (response.ok) {
@@ -49,7 +65,7 @@ async function send(input: string, init?: RequestInit): Promise<Response> {
     if (error instanceof DOMException && error.name === 'AbortError') {
       throw new Error('Request cancelled.');
     }
-    throw new Error(STUDIO_CONNECTION_LOST_MESSAGE);
+    throw new Error(studioConnectionLostMessage());
   }
 }
 
@@ -68,8 +84,14 @@ export async function requestForm<T>(input: string, formData: FormData, init?: R
   return parseResponse<T>(await send(input, { ...init, method: 'POST', body: formData }));
 }
 
-export function fetchUiConfig(): Promise<UiConfig> {
-  return requestJson<UiConfig>('/api/ui-config');
+export async function fetchUiConfig(): Promise<UiConfig> {
+  const config = await requestJson<UiConfig>('/api/ui-config');
+  studioHome = config.home;
+  return config;
+}
+
+export function fetchService(): Promise<ServiceView> {
+  return requestJson<ServiceView>('/api/service');
 }
 
 export function fetchVoices(): Promise<VoiceSummary[]> {

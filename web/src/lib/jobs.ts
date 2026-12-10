@@ -4,13 +4,19 @@ import type { JobView, StageView } from './types';
 /**
  * The Studio runs its engine work as jobs: a page submits one, then follows it until it ends. Every job this page
  * follows is watched through one long-poll (`GET /api/jobs?watch=`), so many waiting cards hold one connection. A
- * lost connection is retried while anything is followed: jobs outlive a Studio restart, so following resumes. The
- * watch also says whether it last saw the queue paused (`stalled`): a pause records nothing, so only that wakes it.
+ * lost connection is retried while anything is followed: jobs outlive a Studio restart, so following resumes, and
+ * the first answer after it is asked for at once, so a restarted Studio's jobs show as they now are. The watch also
+ * says whether it last saw the queue paused (`stalled`): a pause records nothing, so only that wakes it.
+ *
+ * A cancel is the Studio's to keep: the page sends it and owes the person the truth about it until the Studio has
+ * recorded it (`jobCancelNotice`). The Studio may hold a cancel it cannot save yet (`cancel_held`), which a restart
+ * forgets: the watch follows each held cancel until it is recorded, and sends it again to a Studio that forgot it.
+ * A cancel that did not reach the Studio is sent again until it does.
  */
 
 const WATCH_WAIT_SECONDS = 25;
 /** The wait of every job not ended while the queue is paused, because the Studio cannot record their progress. */
-export const QUEUE_STALLED = 'queue_stalled';
+const QUEUE_STALLED = 'queue_stalled';
 const QUEUE_STALLED_NOTICE = 'Paused until Voices can save its work again.';
 /** A wait says how long it has lasted only from this many seconds on: a moment's wait is not worth a number. */
 const SHOW_WAITED_FROM_SECONDS = 5;
@@ -77,11 +83,6 @@ export async function submitReview(input: {
   return received(await requestForm<JobView>('/api/jobs/review', formData));
 }
 
-/** Ask the Studio to cancel a job; it survives the page closing. A job already ended stays as it ended. */
-export async function cancelJob(jobId: string): Promise<void> {
-  await requestJson<JobView>(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST', keepalive: true });
-}
-
 interface Follower {
   onUpdate?: (view: JobView) => void;
   settle: (outcome: JobView | Error) => void;
@@ -117,10 +118,139 @@ export function jobQueuePause(): string | null {
   return queuePause;
 }
 
-/** Hear the watch lose or find the Studio, or see the queue pause or carry on. */
+/** Hear the watch lose or find the Studio, see the queue pause or carry on, or a cancel's notice change. */
 export function subscribeJobWatch(listener: () => void): () => void {
   watchListeners.add(listener);
   return () => watchListeners.delete(listener);
+}
+
+/**
+ * Ask the Studio to cancel a job; the request survives the page closing. A job already ended stays as it ended.
+ * Until the Studio has recorded the cancel, the page says so (`jobCancelNotice`) and sends it again where that helps.
+ */
+export function cancelJob(jobId: string): void {
+  void sendCancel(jobId);
+}
+
+/**
+ * A cancel the Studio has not recorded: `held` while it cannot save it (at `revision`), `unsent` while the Studio
+ * cannot be reached (sent again after a pause; `tries` so far), `refused` with the Studio's `detail` until dismissed.
+ */
+interface OwedCancel {
+  state: 'held' | 'unsent' | 'refused';
+  revision: number;
+  detail: string | null;
+  tries: number;
+}
+
+const owedCancels = new Map<string, OwedCancel>();
+const sendingCancels = new Set<string>();
+let cancelNotice: string | null = null;
+
+async function sendCancel(jobId: string) {
+  if (sendingCancels.has(jobId)) return;
+  sendingCancels.add(jobId);
+  const tries = (owedCancels.get(jobId)?.tries ?? 0) + 1;
+  let owed: OwedCancel | null = null;
+  try {
+    const url = `/api/jobs/${encodeURIComponent(jobId)}/cancel`;
+    const view = await requestJson<JobView>(url, { method: 'POST', keepalive: true });
+    if (view.cancel_held) owed = { state: 'held', revision: view.revision, detail: null, tries: 0 };
+  } catch (error) {
+    // A 404 owes nothing: the Studio no longer keeps the job, so nothing of it can run.
+    if (!(error instanceof EdgeRequestError)) owed = { state: 'unsent', revision: 0, detail: null, tries };
+    else if (error.status !== 404) owed = { state: 'refused', revision: 0, detail: error.message, tries: 0 };
+  } finally {
+    sendingCancels.delete(jobId);
+  }
+  setOwedCancel(jobId, owed);
+  if (owed?.state === 'unsent') {
+    const unsent = owed;
+    const delay = RETRY_DELAYS_MS[Math.min(tries, RETRY_DELAYS_MS.length) - 1] ?? 5000;
+    window.setTimeout(() => {
+      if (owedCancels.get(jobId) === unsent) void sendCancel(jobId);
+    }, delay);
+  }
+}
+
+function heldRevision(owed: OwedCancel | null | undefined): number | null {
+  return owed?.state === 'held' ? owed.revision : null;
+}
+
+function setOwedCancel(jobId: string, owed: OwedCancel | null) {
+  const before = owedCancels.get(jobId);
+  if (owed) owedCancels.set(jobId, owed);
+  else owedCancels.delete(jobId);
+  const notice = describeOwedCancels();
+  if (notice !== cancelNotice) {
+    cancelNotice = notice;
+    for (const listener of watchListeners) listener();
+  }
+  if (heldRevision(before) !== heldRevision(owed)) restartWatch(); // The watch follows each held cancel.
+}
+
+function describeOwedCancels(): string | null {
+  const owed = [...owedCancels.values()];
+  const held = owed.filter((item) => item.state === 'held').length;
+  const unsent = owed.filter((item) => item.state === 'unsent').length;
+  const sentences: string[] = [];
+  if (held === 1) {
+    sentences.push(
+      'Voices stopped a job you cancelled, but cannot save that cancel until it can save its work again. Keep ' +
+        'this page open: if the Studio restarts before then, this page cancels that job again.',
+    );
+  } else if (held > 1) {
+    sentences.push(
+      `Voices stopped ${held} jobs you cancelled, but cannot save those cancels until it can save its work again. ` +
+        'Keep this page open: if the Studio restarts before then, this page cancels them again.',
+    );
+  }
+  if (unsent > 0) {
+    sentences.push(
+      `This page could not reach the Studio to cancel ${unsent === 1 ? 'a job' : `${unsent} jobs`}. It keeps ` +
+        'trying; until the Studio answers, that work may still run.',
+    );
+  }
+  for (const item of owed) {
+    if (item.state === 'refused') sentences.push(`Voices could not cancel a job: ${item.detail}`);
+  }
+  return sentences.length > 0 ? sentences.join(' ') : null;
+}
+
+/** What this page's cancels still owe the person (held, not yet sent, or refused); null once each is recorded. */
+export function jobCancelNotice(): string | null {
+  return cancelNotice;
+}
+
+/** Whether a cancel was refused: the person dismisses those (`dismissRefusedCancels`) once they have read why. */
+export function jobCancelRefused(): boolean {
+  return [...owedCancels.values()].some((item) => item.state === 'refused');
+}
+
+export function dismissRefusedCancels() {
+  for (const [jobId, item] of [...owedCancels]) {
+    if (item.state === 'refused') setOwedCancel(jobId, null);
+  }
+}
+
+/** Settle the held cancels the watch asked about: drop those recorded or gone, send again those a restart forgot. */
+function deliverCancels(asked: Map<string, number>, byId: Map<string, JobView>) {
+  for (const jobId of asked.keys()) {
+    const owed = owedCancels.get(jobId);
+    const view = byId.get(jobId);
+    if (owed?.state !== 'held') continue;
+    if (view?.cancel_held) setOwedCancel(jobId, { ...owed, revision: view.revision });
+    else if (!view || view.cancel_requested || jobEnded(view)) setOwedCancel(jobId, null);
+    else void sendCancel(jobId);
+  }
+}
+
+function heldCancels(): Map<string, number> {
+  const held = new Map<string, number>();
+  for (const [jobId, owed] of owedCancels) {
+    if (owed.state === 'held') held.set(jobId, owed.revision);
+  }
+  return held;
 }
 
 function settleAll(jobId: string, outcome: JobView | Error) {
@@ -134,9 +264,11 @@ function waitShown(view: JobView): string {
   return `${view.reason?.code ?? ''} ${view.reason?.since ?? ''} ${view.ahead}`;
 }
 
-function deliver(asked: Map<string, number>, views: JobView[]) {
+function deliver(asked: Map<string, number>, followed: boolean, views: JobView[]) {
   const byId = new Map(views.map((view) => [view.id, received(view)]));
-  setQueuePause(views.find((view) => view.reason?.code === QUEUE_STALLED)?.reason?.text ?? null);
+  // Only a job that has not ended shows the pause: cancelled jobs alone say nothing of it.
+  if (followed) setQueuePause(views.find((view) => view.reason?.code === QUEUE_STALLED)?.reason?.text ?? null);
+  deliverCancels(asked, byId);
   for (const jobId of asked.keys()) {
     const entry = watched.get(jobId);
     const view = byId.get(jobId);
@@ -169,19 +301,25 @@ function pause(milliseconds: number, signal: AbortSignal): Promise<void> {
 
 async function watchLoop(signal: AbortSignal) {
   let failures = 0;
-  while (!signal.aborted && watched.size > 0) {
-    const asked = new Map([...watched].map(([jobId, entry]) => [jobId, entry.revision]));
+  while (!signal.aborted && (watched.size > 0 || heldCancels().size > 0)) {
+    const followed = watched.size > 0;
+    const asked = heldCancels();
+    for (const [jobId, entry] of watched) asked.set(jobId, entry.revision);
     const pairs = [...asked].map(([jobId, revision]) => `${jobId}:${revision}`).join(',');
     try {
-      const query = `watch=${pairs}&wait=${WATCH_WAIT_SECONDS}&stalled=${queuePause !== null}`;
+      const wait = failures > 0 ? 0 : WATCH_WAIT_SECONDS; // After a lost connection, see what the Studio holds now.
+      const query = `watch=${pairs}&wait=${wait}${followed ? `&stalled=${queuePause !== null}` : ''}`;
       const views = await requestJson<JobView[]>(`/api/jobs?${query}`, { signal });
       failures = 0;
       setConnectionLost(false);
-      deliver(asked, views);
+      deliver(asked, followed, views);
     } catch (error) {
       if (signal.aborted) return;
       if (error instanceof EdgeRequestError) {
-        for (const jobId of asked.keys()) settleAll(jobId, error);
+        for (const jobId of asked.keys()) {
+          settleAll(jobId, error);
+          if (owedCancels.has(jobId)) setOwedCancel(jobId, null); // Asking again would be refused again.
+        }
         continue;
       }
       failures += 1;
@@ -199,7 +337,7 @@ function restartWatch() {
     restartQueued = false;
     watch?.abort();
     watch = null;
-    if (watched.size === 0) {
+    if (watched.size === 0 && heldCancels().size === 0) {
       setConnectionLost(false);
       setQueuePause(null);
       return;
@@ -249,27 +387,23 @@ export function followJob(
 
 /**
  * Submit a job and follow it to its end. Aborting `signal` stops following and cancels the job, even one the
- * submission was still carrying; `onCancelError` hears a cancel the Studio did not receive.
+ * submission was still carrying; what that cancel still owes shows in `jobCancelNotice`.
  */
 export async function runJob(
   submit: () => Promise<JobView>,
-  options: { signal: AbortSignal; onUpdate?: (view: JobView) => void; onCancelError?: (message: string) => void },
+  options: { signal: AbortSignal; onUpdate?: (view: JobView) => void },
 ): Promise<JobView> {
-  const { signal, onUpdate, onCancelError } = options;
-  const cancel = (jobId: string) =>
-    void cancelJob(jobId).catch((error: unknown) => {
-      onCancelError?.(error instanceof Error ? error.message : 'Unable to cancel the job.');
-    });
+  const { signal, onUpdate } = options;
   const view = await submit();
   if (signal.aborted) {
-    if (!jobEnded(view)) cancel(view.id);
+    if (!jobEnded(view)) cancelJob(view.id);
     throw new JobAbandonedError();
   }
   onUpdate?.(view);
   try {
     return await followJob(view, { signal, onUpdate });
   } catch (error) {
-    if (signal.aborted) cancel(view.id);
+    if (signal.aborted) cancelJob(view.id);
     throw error;
   }
 }

@@ -179,12 +179,15 @@ export function useAuditionBoard({
         previewJobRequest([candidate.requestedInput], candidate.requestedInput.language),
       );
     } catch (error) {
+      // The Studio takes no new work now (its queue is full, or it cannot save): said once, in full, above the cards.
+      if (error instanceof EdgeRequestError && (error.status === 429 || error.status === 503))
+        setMessage(error.message);
       await fail(error);
       return null;
     }
     if (controller.signal.aborted) {
       runs.current.delete(attemptKey);
-      void cancelJob(view.id).catch(() => undefined);
+      cancelJob(view.id);
       return null;
     }
     update({ job: view });
@@ -195,7 +198,7 @@ export function useAuditionBoard({
         runs.current.delete(attemptKey);
         update({ job: null, clip, generationStatus: 'ready', generationError: null });
       } catch (error) {
-        if (controller.signal.aborted) void cancelJob(view.id).catch(() => undefined);
+        if (controller.signal.aborted) cancelJob(view.id);
         await fail(error);
       }
     };

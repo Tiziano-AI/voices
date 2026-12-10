@@ -136,6 +136,20 @@ class JobRecordError(VoicesError):
     exit_code = EXIT_INTERNAL
 
 
+class JobStoreUnwritableError(VoicesError):
+    """The job store cannot record anything now (a full disk, a folder made unwritable), so nothing was changed.
+
+    ``cause`` is the disk's own reason, such as "No space left on device". Trying again once it can write is safe.
+    """
+
+    code = "job_store_unwritable"
+    exit_code = EXIT_INTERNAL
+
+    def __init__(self, message: str, *, cause: str) -> None:
+        super().__init__(message)
+        self.cause = cause
+
+
 class SparkStateError(VoicesError):
     """The DGX Spark service's state folder is not a private directory of this user, so nothing is kept there."""
 

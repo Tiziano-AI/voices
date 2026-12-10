@@ -1,6 +1,9 @@
 """Reviews as jobs, what previews and reviews keep once they end, and the bounds on jobs and kept takes."""
 
+from datetime import timedelta
+
 import pytest
+from fakes.clock import FakeClock
 from fakes.engine import FakeEngine
 from fakes.lane import FakeLane
 from helpers import MOCK_AUDIO, seed_voice
@@ -8,8 +11,10 @@ from job_scenarios import PREVIEW, RENDER, drain, runner, take
 
 from voices.domain.errors import InputConflictError, InvalidInputError, JobNotFoundError, JobQueueFullError
 from voices.jobs.review import ReviewJob
+from voices.jobs.stages import publish_speech
 from voices.jobs.store import sha256
 from voices.jobs.takes import JobLimits, Purpose, TakeIntent
+from voices.store.output_store import list_output_artifacts
 
 TAKE = take(0.25)
 
@@ -156,3 +161,28 @@ def test_a_take_publication_keeps_its_intent_until_it_is_recorded_and_publishes_
     assert seen[0] == seen[1]
     assert kept == {"made": 1, "request_sha256": "asked"} == jobs.get(job.id).stages[0].result["keep"]
     assert sorted(path.name for path in (tmp_path / "jobs" / job.id).glob("keep-*")) == []
+
+
+def test_a_job_removed_after_its_take_was_published_but_not_recorded_leaves_no_receipt_behind(tmp_path, library):
+    clock = FakeClock()
+    jobs = runner(tmp_path, FakeEngine(), clock=clock)
+    job = jobs.submit(PREVIEW, client_key="preview")
+    drain(jobs)
+
+    def published_then_died(intent: TakeIntent, publication_id: str):
+        publish_speech(intent.record, intent.audio, publication_id, jobs.context)
+        raise OSError("died after publishing")
+
+    export = Purpose("export", tmp_path / "outputs", TakeIntent, published_then_died, "Spent.")
+    with pytest.raises(OSError, match="died after publishing"):
+        jobs.takes.publish(job.id, 0, "asked", export)
+    receipt = tmp_path / "outputs" / ".publications" / f"{job.id}.0.export.json"
+    assert receipt.exists()
+
+    clock.advance(timedelta(hours=25).total_seconds())
+    jobs.takes.purge(timedelta(hours=24))
+
+    with pytest.raises(JobNotFoundError):
+        jobs.get(job.id)
+    assert not receipt.exists(), "No receipt outlives the job that could have recorded it."
+    assert len(list_output_artifacts(tmp_path / "outputs", "test_voice")) == 1, "What was published stays."

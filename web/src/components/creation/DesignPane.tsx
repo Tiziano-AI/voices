@@ -62,7 +62,6 @@ export function DesignPane({ config, onBatchCreated, onCreated, onError }: Desig
         onUpdate: (next) => {
           if (owns()) setDesignJob(next);
         },
-        onCancelError: onError,
       });
       const voiceId = finishedStage(view).voice_id;
       if (!voiceId) throw new Error('The voice was designed, but the Studio did not say its id.');

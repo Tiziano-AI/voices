@@ -5,6 +5,7 @@ import type {
   AudioSource,
   ComparedPerformance,
   CreationMode,
+  JobProblem,
   PreviewClip,
   RenderArtifact,
   UiConfig,
@@ -34,6 +35,12 @@ export interface StudioControllerState {
   jobConnectionLost: boolean;
   /** Why the queue is paused, while the jobs this page follows show it paused; they carry on by themselves. */
   jobQueuePause: string | null;
+  /** What this page's cancels still owe the person until the Studio records them (held, unsent or refused). */
+  jobCancelNotice: string | null;
+  /** Whether a cancel was refused: the notice then offers to dismiss it. */
+  jobCancelRefused: boolean;
+  /** The kept job folders the Studio's queue does not act on, as it found them when this page loaded. */
+  jobProblems: JobProblem[];
   searchQuery: string;
   creationMode: CreationMode;
   creationOpen: boolean;
@@ -56,6 +63,7 @@ export interface StudioControllerState {
 /** Browser studio actions that may perform local UI state changes or loopback API calls. */
 export interface StudioControllerActions {
   bootstrapStudio: () => Promise<void>;
+  dismissRefusedCancels: () => void;
   setTheme: (theme: StudioThemeId) => void;
   setSearchQuery: (query: string) => void;
   setScriptText: (text: string) => void;

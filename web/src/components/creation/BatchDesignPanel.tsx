@@ -215,7 +215,6 @@ export function BatchDesignPanel({ config, onBatchCreated, onError }: BatchDesig
               onUpdate: (next) => {
                 if (owns()) setJob(next);
               },
-              onCancelError: onError,
             },
           );
     const outcomes = rows.map((row) => {

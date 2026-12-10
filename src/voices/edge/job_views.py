@@ -3,7 +3,8 @@
 A view carries ``observed_at`` (the Studio's clock when it was read) beside each ``since``, so a client shows how
 long a job has waited without trusting its own clock, and ``ahead``, the jobs submitted before it that have not
 ended. ``reason`` says why a queued job waits; while the queue is paused because its store cannot record progress,
-every job that has not ended shows that instead (``queue_stalled``), whatever state it last recorded. A stage
+every job that has not ended shows that instead (``queue_stalled``), whatever state it last recorded.
+``cancel_held`` says its cancel is honoured but not yet recorded, because the store cannot record it. A stage
 shows what its kind produced once there is something to show: a preview's take (and the outputs pair it was
 exported to), a render's outputs pair, a designed voice's id, or a review's draft (and the voice its take was saved
 as).
@@ -79,6 +80,7 @@ class JobView(_View):
     submitted_at: datetime
     revision: int
     cancel_requested: bool
+    cancel_held: bool
     reason: WaitView | None
     ahead: int
     observed_at: datetime
@@ -86,16 +88,21 @@ class JobView(_View):
 
 
 def job_views(
-    jobs: list[Job], selected: list[Job], out_dir: Path, now: datetime, stall: Stall | None = None
+    jobs: list[Job],
+    selected: list[Job],
+    out_dir: Path,
+    now: datetime,
+    stall: Stall | None = None,
+    held: frozenset[str] = frozenset(),
 ) -> list[JobView]:
     """Project ``selected`` jobs; ``jobs`` is every kept job, in submit order, to count what is ahead of each.
 
-    ``stall`` is why the queue is paused, if it is.
+    ``stall`` is why the queue is paused, if it is; ``held`` the jobs whose state is shown but not yet recorded.
     """
     open_sequences = [job.sequence for job in jobs if not job.ended]
     stalled = None if stall is None else WaitView(code=QUEUE_STALLED, text=stall.text, holder=None, since=stall.since)
     return [
-        _job_view(job, sum(sequence < job.sequence for sequence in open_sequences), out_dir, now, stalled)
+        _job_view(job, sum(sequence < job.sequence for sequence in open_sequences), out_dir, now, stalled, held)
         for job in selected
     ]
 
@@ -118,7 +125,9 @@ def output_artifact(out_dir: Path, published: JsonValue) -> RenderArtifact | Non
     )
 
 
-def _job_view(job: Job, ahead: int, out_dir: Path, now: datetime, stalled: WaitView | None) -> JobView:
+def _job_view(
+    job: Job, ahead: int, out_dir: Path, now: datetime, stalled: WaitView | None, held: frozenset[str]
+) -> JobView:
     reason = None if job.reason is None or job.state != "queued" else WaitView(**job.reason.model_dump())
     return JobView(
         id=job.id,
@@ -128,6 +137,7 @@ def _job_view(job: Job, ahead: int, out_dir: Path, now: datetime, stalled: WaitV
         submitted_at=job.submitted_at,
         revision=job.revision,
         cancel_requested=job.cancel_requested,
+        cancel_held=job.cancel_requested and job.id in held,
         reason=reason if stalled is None or job.ended else stalled,
         ahead=ahead if job.state == "queued" else 0,
         observed_at=now,

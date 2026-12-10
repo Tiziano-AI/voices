@@ -158,6 +158,7 @@ tests/fakes/crashing_disk.py
 tests/fakes/engine.py
 tests/fakes/fake_engines.py
 tests/fakes/fake_gpu_slot.py
+tests/fakes/filling_store.py
 tests/fakes/lane.py
 tests/fakes/rogue_worker.py
 tests/fakes/slot_host.py
@@ -207,6 +208,7 @@ tests/test_jobs_idempotency.py
 tests/test_jobs_recovery.py
 tests/test_jobs_runner.py
 tests/test_jobs_stall.py
+tests/test_jobs_store_faults.py
 tests/test_jobs_takes.py
 tests/test_library_store.py
 tests/test_mlx_qwen.py
@@ -260,6 +262,7 @@ web/pnpm-lock.yaml
 web/src/App.tsx
 web/src/components/AuditionBoard.tsx
 web/src/components/BlockingStates.tsx
+web/src/components/CancelNotice.tsx
 web/src/components/CreationStudio.tsx
 web/src/components/Inspector.tsx
 web/src/components/JobNotice.tsx
@@ -306,11 +309,13 @@ web/tests/studio-board.spec.ts
 web/tests/studio-cancel.spec.ts
 web/tests/studio-compare-recovery.spec.ts
 web/tests/studio-creation.spec.ts
+web/tests/studio-faults.spec.ts
 web/tests/studio-jobs.spec.ts
 web/tests/studio-preview-export.spec.ts
 web/tests/studio-record-recovery.spec.ts
 web/tests/studio-record.spec.ts
 web/tests/studio-retained-empty.spec.ts
+web/tests/studio-stalled-cancel.spec.ts
 web/tests/studio-stalled.spec.ts
 web/tests/studio.spec.ts
 web/tests/support.ts

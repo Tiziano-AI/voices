@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 
-import { jobWait, QUEUE_STALLED } from '../lib/jobs';
+import { jobWait } from '../lib/jobs';
 import type { JobView } from '../lib/types';
 
 interface JobNoticeProps {
@@ -16,8 +16,8 @@ interface JobNoticeProps {
 
 /**
  * While a job waits its turn, or the queue is paused, say why (and for how long once that is a few seconds), and
- * offer to cancel it. A paused queue cannot record a cancel, so none is offered until it carries on. Shows nothing
- * otherwise.
+ * offer to cancel it. A paused queue cannot save a cancel yet, so the Studio holds it and the page says so above
+ * everything (`jobCancelNotice`). Shows nothing otherwise.
  */
 export function JobNotice({ job, label, onCancel, heading, compact = false }: JobNoticeProps) {
   const [now, setNow] = useState(() => Date.now());
@@ -38,16 +38,14 @@ export function JobNotice({ job, label, onCancel, heading, compact = false }: Jo
         <strong>{heading ? `${heading}: ${wait.text}` : wait.text}</strong>
         {wait.waited ? <span className="job-notice-waited"> {wait.waited}</span> : null}
       </p>
-      {wait.code === QUEUE_STALLED ? null : (
-        <button
-          type="button"
-          className={compact ? 'micro-button' : 'ghost-button'}
-          aria-label={`Cancel ${label}`}
-          onClick={onCancel}
-        >
-          Cancel
-        </button>
-      )}
+      <button
+        type="button"
+        className={compact ? 'micro-button' : 'ghost-button'}
+        aria-label={`Cancel ${label}`}
+        onClick={onCancel}
+      >
+        Cancel
+      </button>
     </div>
   );
 }

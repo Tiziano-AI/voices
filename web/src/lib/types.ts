@@ -5,8 +5,11 @@ export interface EdgeErrorPayload {
   detail: string;
 }
 
+/** The machine whose Studio this is. */
+export type Home = 'mac' | 'spark';
+
 export interface UiConfig {
-  home: 'mac' | 'spark';
+  home: Home;
   compute_backend?: 'mlx' | 'dgx';
   base_model_id: string;
   base_model_revision: string;
@@ -165,7 +168,8 @@ export interface StageView {
 /**
  * A job as the Studio reported it. `ahead` (open jobs submitted before it) is set while it is queued, and `reason`
  * then too, or on any job not ended while the queue is paused; `observed_at` is the Studio's clock at that report
- * and `received_at` this page's clock on receiving it.
+ * and `received_at` this page's clock on receiving it. `cancel_held`: the Studio honours its cancel but cannot save
+ * it yet, so a restart before then would forget it.
  */
 export interface JobView {
   id: string;
@@ -175,11 +179,24 @@ export interface JobView {
   submitted_at: string;
   revision: number;
   cancel_requested: boolean;
+  cancel_held: boolean;
   reason: JobWaitReason | null;
   ahead: number;
   observed_at: string;
   stages: StageView[];
   received_at: number;
+}
+
+/** A kept job folder the Studio does not act on, such as one whose record cannot be read, in plain words. */
+export interface JobProblem {
+  folder: string;
+  text: string;
+}
+
+/** What serves this Studio; the page reads the kept job folders its queue cannot act on. */
+export interface ServiceView {
+  home: Home;
+  queue: { problems: JobProblem[] };
 }
 
 export type CreationMode = 'design' | 'clone' | 'record';

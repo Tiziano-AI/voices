@@ -5,7 +5,6 @@ published stage again and publish nothing twice, and every job that waits must s
 and in the Studio's service view.
 """
 
-import errno
 import threading
 import time
 from collections.abc import Callable
@@ -14,6 +13,7 @@ from pathlib import Path
 import pytest
 from fakes.clock import START, FakeClock
 from fakes.engine import FakeEngine
+from fakes.filling_store import FULL, FillingStore, fill_disk
 from fakes.lane import FakeLane
 from fastapi.testclient import TestClient
 from helpers import seed_voice
@@ -22,36 +22,7 @@ from studio_app import BASE_URL, finished, studio_app, submit
 
 from voices.jobs.kind import StageContext
 from voices.jobs.runner import JobRunner
-from voices.jobs.store import JobStore
 from voices.store.output_store import list_output_artifacts
-
-FULL = "No space left on device"
-
-
-class FillingStore(JobStore):
-    """A job store whose disk is full after ``room`` record saves, until :meth:`free`; it counts its refusals."""
-
-    def __init__(self, root: Path, room: int) -> None:
-        super().__init__(root)
-        self.room = room
-        self.refused = 0
-
-    def save(self, job) -> None:
-        self._has_room()
-        self.room -= 1
-        super().save(job)
-
-    def probe(self) -> None:
-        self._has_room()
-        super().probe()
-
-    def free(self) -> None:
-        self.room = 10_000
-
-    def _has_room(self) -> None:
-        if self.room <= 0:
-            self.refused += 1
-            raise OSError(errno.ENOSPC, FULL)
 
 
 def until(condition: Callable[[], bool], timeout: float = 10.0) -> None:
@@ -128,17 +99,7 @@ def test_a_paused_queue_shows_on_every_job_still_waiting_in_the_watch_and_in_the
     seed_voice(tmp_path / "voices")
     full, hold = threading.Event(), threading.Event()
     started, release = threading.Event(), threading.Event()
-
-    def refuse_when_full(real):
-        def write(self, *arguments):
-            if full.is_set():
-                raise OSError(errno.ENOSPC, FULL)
-            return real(self, *arguments)
-
-        return write
-
-    monkeypatch.setattr(JobStore, "save", refuse_when_full(JobStore.save))
-    monkeypatch.setattr(JobStore, "probe", refuse_when_full(JobStore.probe))
+    fill_disk(monkeypatch, full)
 
     def speak(**_arguments):
         if hold.is_set():

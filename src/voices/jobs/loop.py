@@ -7,7 +7,8 @@ queue then stalls: it keeps why and since when (``stall``), which waiting jobs a
 lane the queue is idle so a worker does not hold the GPU meanwhile, and every ``retry`` seconds proves the store can
 write before it steps again. It carries on by itself, from the recorded state, as a restart would: a stage recorded
 as publishing publishes again under its id, which returns the first publication, and a stage whose result was never
-recorded runs its engine call again. A published stage never runs twice.
+recorded runs its engine call again. A published stage never runs twice. A cancel made meanwhile is held in memory
+(``voices.jobs.book``); each step records the held ones first, so a cancelled job never runs again.
 """
 
 import threading
@@ -16,6 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from voices.domain.errors import JobStoreUnwritableError
 from voices.jobs.book import JobBook
 from voices.jobs.lane import Lane
 
@@ -32,7 +34,10 @@ class Stall:
 
 def stall_text(root: Path, fault: Exception) -> str:
     """Say, for the person at the Studio, why nothing runs and what makes it run again."""
-    cause = fault.strerror if isinstance(fault, OSError) and fault.strerror else str(fault) or type(fault).__name__
+    if isinstance(fault, JobStoreUnwritableError):
+        cause = fault.cause
+    else:
+        cause = fault.strerror if isinstance(fault, OSError) and fault.strerror else str(fault) or type(fault).__name__
     return (
         f"The queue is paused because Voices cannot save its work in {root} ({cause}). "
         "Free some disk space or fix that folder, and it carries on by itself."
@@ -77,9 +82,9 @@ class QueueLoop:
                 self._stalled(fault)
                 continue
             self._resumed()
-            if not worked:  # Idle, and the lane was told: sleep until a submit or close.
+            if not worked:  # Idle, and the lane was told: sleep until a submit, a held cancel or close.
                 with self._book.lock:
-                    while not self._stopping and self._book.head() is None:
+                    while not self._stopping and self._book.head() is None and not self._book.held():
                         self._book.changed.wait()
 
     def _stopped(self) -> bool:

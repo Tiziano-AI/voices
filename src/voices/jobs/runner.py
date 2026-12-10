@@ -8,7 +8,8 @@ anything is decided about it; a kind that publishes then marks the stage ``publi
 
 Cancelling a job that waits for its turn ends it at once. Cancelling the running job asks the lane to end its
 attempt (the Mac cannot stop an MLX call, so its result is discarded when the call returns); nothing it produced is
-published. A cancel that arrives while a stage publishes lets that publication finish and cancels what follows.
+published. A cancel that arrives while a stage publishes lets that publication finish and cancels what follows. A
+cancel the store cannot record is held in memory (``held``) and honoured all the same while this runner lives.
 
 Constructing a runner recovers its store: a publication a crash interrupted is finished; a stage that was running
 never reached ``publishing``, so it is proven unpublished and goes back to the queue unless its job was cancelled;
@@ -26,7 +27,7 @@ from functools import partial
 from uuid import uuid4
 
 from voices.domain.errors import InvalidInputError, JobKeyConflictError, JobNotFoundError, JobRecordError, VoicesError
-from voices.jobs.book import Clock, JobBook, utc_clock
+from voices.jobs.book import Clock, JobBook, JobProblem, utc_clock
 from voices.jobs.kind import Kind, StageContext, StageOutput
 from voices.jobs.lane import Attempt, Lane, LaneInterruption
 from voices.jobs.loop import STALL_RETRY_SECONDS, QueueLoop, Stall
@@ -75,19 +76,29 @@ class JobRunner:
         self._book = JobBook(store, clock)
         self._lane = lane
         self.context = context
-        self.takes = TakeShelf(self._book, limits)
+        self.takes = TakeShelf(self._book, limits, (context.library, context.out_dir))
         self._keep = keep
         self._submitting = threading.Lock()
         self._active: Attempt | None = None
         self._idle = True
         self._queue = QueueLoop(self._book, self.step, lane, retry)
-        self.problems = self._book.load()
+        self._book.load()
         self._recover()
 
     @property
     def stall(self) -> Stall | None:
         """Why the background queue is paused, and since when; None while it runs or rests idle."""
         return self._queue.stall
+
+    @property
+    def problems(self) -> list[JobProblem]:
+        """Each kept job folder this runner does not act on (an unreadable record), while that folder is there."""
+        return self._book.problems()
+
+    @property
+    def held(self) -> frozenset[str]:
+        """The jobs whose cancel is honoured but not yet recorded, because the store could not record it."""
+        return self._book.held()
 
     def submit(self, request: JobRequest, *, client_key: str, attachment: bytes | None = None) -> Job:
         """Queue a request once per client key: the same key and request return the job it already made.
@@ -124,7 +135,10 @@ class JobRunner:
             return self._book.add(job, captured.blobs)
 
     def cancel(self, job_id: str) -> Job:
-        """End a waiting job at once; ask the running one to stop; let a publishing stage finish."""
+        """End a waiting job at once; ask the running one to stop; let a publishing stage finish.
+
+        A cancel the store cannot record is held: shown and acted on at once, recorded before the queue runs again.
+        """
         with self._book.lock:
             job = self._book.get(job_id)
             if job.ended or job.cancel_requested:
@@ -132,8 +146,8 @@ class JobRunner:
             job = job.model_copy(update={"cancel_requested": True})
             attempt = self._active if self._active is not None and self._active.job_id == job_id else None
             if attempt is None:
-                return self._book.commit(cancelled_from(job, 0, self._book.clock()))
-            job = self._book.commit(job)
+                return self._book.commit(cancelled_from(job, 0, self._book.clock()), hold=True)
+            job = self._book.commit(job, hold=True)
             if job.stages[attempt.stage].state != "publishing":
                 attempt.cancelled.set()
             return job
@@ -171,7 +185,11 @@ class JobRunner:
         self._queue.close()
 
     def step(self) -> bool:
-        """Run the next stage of the oldest job that has not ended; False when no job waits."""
+        """Run the next stage of the oldest job that has not ended; False when no job waits.
+
+        Cancels held while the store could not record them are recorded first; until then nothing runs.
+        """
+        self._book.record_held()
         with self._book.lock:
             job = self._book.head()
             stage = None if job is None else job.next_stage()
@@ -203,6 +221,10 @@ class JobRunner:
         stage, kind = job.stages[attempt.stage], KINDS[job.kind]
         if stage.state == "publishing":
             self._publish(job.id, stage.index)
+            return
+        if job.cancel_requested:  # Cancelled while the queue was paused: it asks for no worker and runs nothing.
+            self._discard_output(job.id, stage.index)
+            self._book.change(job.id, lambda job, now: cancelled_from(job, attempt.stage, now))
             return
         try:
             if self._lane is not None and attempt.roles:

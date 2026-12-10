@@ -13,7 +13,7 @@ CLI does not yet.
 | `voices.jobs.review` | Review: transcribe one decoded take, or keep a supplied transcript, and suggest a voice id. |
 | `voices.jobs.takes` | Kept preview and review takes, their once-only publication and the bounds on what is kept. |
 | `voices.jobs.store` | One folder per job, written so that a crash never leaves half a record. |
-| `voices.jobs.book` | The runner's jobs in memory and on disk under one lock; every change wakes waiters. |
+| `voices.jobs.book` | The runner's jobs in memory and on disk under one lock; every change wakes waiters. It holds a cancel the store cannot record and names the job folders it cannot act on. |
 | `voices.jobs.runner` | `JobRunner`: submit, cancel, the queue and recovery. |
 | `voices.jobs.loop` | The queue's background thread, and its pause while the store cannot record progress. |
 | `voices.jobs.lane` | The `Lane` protocol a DGX Spark service implements; the Mac passes none. |
@@ -92,6 +92,11 @@ reach the job only before its engine call starts.
 - During an MLX call on the Mac the call runs to its end and its take is discarded.
 - While a stage publishes, the publication finishes and the stage is `done`; later stages are cancelled. A job whose
   last stage was publishing ends `done` with `cancel_requested`.
+- A cancel the store cannot record (a full disk, a paused queue) is held in memory (`held`): the job shows it at once,
+  asks for no worker and runs no engine call while this process lives. Each step records the held cancels first,
+  so nothing runs before they are recorded. A restart before then forgets them, and the job comes back as last
+  recorded: queued with `service_restarted`, or its interrupted stage requeued. A store that still cannot write
+  fails the restart's recovery instead.
 
 ## Store
 
@@ -112,13 +117,20 @@ Constructing a runner recovers its store before anything else can reach it:
 - A `running` stage never reached `publishing`, so it is proven unpublished: its output is removed and it returns
   to `pending`. The job queues with `service_restarted` unless a cancel was requested, which cancels it.
 - Queued jobs keep their order and show `service_restarted`. Receipts left by `done` stages are dropped.
-- Ambiguous work fails closed. A record that cannot be read is listed in `problems` and its folder left untouched;
-  as a job id begins with its client key's mark ([Store](#store)), that key submits nothing (`job_record_damaged`,
-  naming the folder) until the folder is removed. A staged take or captured reference whose bytes no longer match fails its stage with `job_record_damaged`; for a
+- Ambiguous work fails closed. A record that cannot be read is listed in `problems` (its folder and, in plain words,
+  why and what to do) while its folder is there, and the folder is left untouched; as a job id begins with its client
+  key's mark ([Store](#store)), that key submits nothing (`job_record_damaged`, naming the folder) until the folder
+  is removed. A staged take or captured reference whose bytes no longer match fails its stage with `job_record_damaged`; for a
   `publishing` stage the message says that whether publication happened is unknown and where to look.
 
 Ended jobs are kept for 24 hours after they end (`KEEP_ENDED`), then removed at start or when the queue empties;
-their client key may then submit a new job.
+their client key may then submit a new job. A job goes only after every receipt it may have left (`<job>` and
+`<job>.…` in the library's and the outputs' journals) is settled as at start and dropped, so none outlives it, even
+one left by a crash between publishing a take and recording it; a job whose receipts cannot be settled yet stays.
+
+A write the store refuses outside the queue (a submit, a take's export or save) changes nothing and is refused with
+`JobStoreUnwritableError` (`job_store_unwritable`), saying where Voices cannot save and what to do; a cancel is held
+instead ([Cancelling](#cancelling)).
 
 ## The Studio on jobs
 
@@ -131,26 +143,33 @@ their client key may then submit a new job.
 | `POST /api/jobs/review` | Multipart take with `client_key`, language, review policy and optional transcript, name and voice id; 202. |
 | `GET /api/jobs/{id}` | The view; with `wait` (at most 25 s) and `revision`, it answers at the next change or end. |
 | `GET /api/jobs` | Kept jobs (`active=true`: unended); with `watch=<id>:<revision>,...` and `wait`, it answers once any watched job changed or is gone. Either wait also answers once the queue's pause differs from `stalled=true` or `false`, what the caller last saw: a pause records nothing, so no revision shows it. |
-| `POST /api/jobs/{id}/cancel` | Cancels per [Cancelling](#cancelling); returns the view. |
+| `POST /api/jobs/{id}/cancel` | Cancels per [Cancelling](#cancelling); returns the view, `cancel_held` while the cancel is held. |
 | `GET /api/jobs/{id}/stages/{i}/audio` | A kept take, whole or for one byte `Range` (206, or 416 past its end). |
 | `POST /api/jobs/{id}/stages/{i}/export` | Publishes a preview take to the outputs once. |
 | `POST /api/clone/save` | `{review_job_id, voice_id, name, transcript, overwrite}`: publishes a finished review's take as a voice once. |
-| `GET /api/service`, `POST /api/service/release` | Home, version, loaded source digest, library, outputs, queue counts and the pause (`queue.stalled`: `since`, `text`, or null); release gives the accelerator back once idle (the Mac has none to give). |
+| `GET /api/service`, `POST /api/service/release` | Home, version, loaded source digest, library, outputs, queue counts, the pause (`queue.stalled`: `since`, `text`, or null), held cancels (`queue.cancels_held`) and the kept job folders the queue does not act on (`queue.problems`: `folder`, `text`); release gives the accelerator back once idle (the Mac has none to give). |
 
 A view carries `state`, `revision`, `cancel_requested`, `reason` (a queued job's, or `queue_stalled` with the
 pause's text on every job not ended while the queue is paused), `ahead` (unended jobs submitted before it) and
 `observed_at`, the Studio's clock, so the page shows how long a job has waited without trusting its own clock. A
 stage carries what its kind produced (`clip`, `artifact`, `voice_id` or `review`) or `error {code, message}` with
 the product error's code, such as `input_conflict`, `voice_already_exists` or `generation`. More than 64 unended
-jobs is 429 `JobQueueFullError`, an unknown job 404, a client key reused for another request 409.
+jobs is 429 `JobQueueFullError`, an unknown job 404, a client key reused for another request 409, a change the store
+cannot record 503 `JobStoreUnwritableError`.
 
 Waits poll the runner on the event loop, so watching pages hold no worker thread, and end when the browser leaves.
 A browser opens about six connections to one host, so `web/src/lib/jobs.ts` keeps one watch for all of a page's
-jobs, shows a banner while it cannot reach the Studio and retries after 1, 2 and then every 5 seconds.
+jobs, shows a banner while it cannot reach the Studio, naming the home's way to bring it back (on the Mac, running
+`voices ui` again), and retries after 1, 2 and then every 5 seconds; the first ask after that answers at once.
 
 The page shows a queued job's reason, and from 5 seconds on how long it has waited, with **Cancel**, wherever the
-job was started. While the queue is paused, one banner gives the pause's text and each job says it is paused,
-without **Cancel**: a paused queue cannot record one. Closing a panel, choosing another voice or removing a board card cancels the jobs it started.
+job was started. While the queue is paused, one banner gives the pause's text and each job says it is paused, still
+with **Cancel**. Closing a panel, choosing another voice, removing a board card or clearing the board cancels the jobs
+it started. Until the Studio records a cancel, a banner (also inside the creation dialog) says what it owes: held
+cancels, which the watch follows and sends again to a Studio that restarted and forgot them while the page is open;
+a cancel that could not reach the Studio, sent again until it does; or one refused, until dismissed. A refused submit
+shows its detail where it was asked for, and in full above the board when the Studio takes no new work (429, 503).
+The kept job folders the queue does not act on are named in a banner, read once as the page loads.
 
 ### Kept takes
 

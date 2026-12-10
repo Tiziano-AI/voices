@@ -89,7 +89,7 @@ def test_a_crash_at_any_disk_effect_of_a_job_is_finished_without_running_a_publi
 
         engine = speaking(SECOND)
         jobs = runner(base, engine)
-        assert jobs.problems == ()
+        assert jobs.problems == []
         job = jobs.submit(request_, client_key="the-job")
         drain(jobs)
         ended = jobs.get(job.id)
@@ -231,8 +231,11 @@ def test_an_unreadable_record_is_reported_and_left_alone_while_the_other_jobs_re
 
     again = runner(tmp_path, FakeEngine())
     (problem,) = again.problems
-    assert str(tmp_path / "jobs" / damaged.id / "job.json") in problem
-    assert "Look at that folder, then remove it." in problem
+    assert problem.folder == tmp_path / "jobs" / damaged.id
+    assert problem.text == (
+        f"Voices cannot read the job kept in {problem.folder} (its job.json is not a whole job record), so it did "
+        "not resume that job. Look at that folder, then remove it. Other work carries on."
+    )
     with pytest.raises(JobNotFoundError):
         again.get(damaged.id)
     drain(again)

@@ -174,7 +174,14 @@ def test_the_service_view_names_the_home_its_source_and_its_queue(tmp_path: Path
     assert service["home"] == "mac"
     assert len(service["source_sha256"]) == 64
     assert (service["library"], service["outputs"]) == (str(tmp_path / "voices"), str(tmp_path / "outputs"))
-    assert service["queue"] == {"waiting": 0, "running": 0, "ended": 1, "stalled": None}
+    assert service["queue"] == {
+        "waiting": 0,
+        "running": 0,
+        "ended": 1,
+        "stalled": None,
+        "cancels_held": 0,
+        "problems": [],
+    }
     assert released.status_code == 200
 
 

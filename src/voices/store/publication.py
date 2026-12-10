@@ -10,8 +10,9 @@ Every publication first finishes or undoes any unfinished one in its root, so re
 touch a name it cannot prove its publication made.
 
 Repeating a publication id returns the same publication without doing it twice. A caller that may repeat after a
-crash asks for ``keep_receipt`` and calls :func:`forget` once it has recorded the result; without a receipt the
-entry disappears when the publication finishes, and an id used again after that is a new publication.
+crash asks for ``keep_receipt`` and calls :func:`forget` once it has recorded the result, or :func:`release` for all
+of its ids when it goes; without a receipt the entry disappears when the publication finishes, and an id used again
+after that is a new publication.
 """
 
 import hashlib
@@ -54,6 +55,7 @@ __all__ = [
     "publish_voice",
     "published",
     "recover",
+    "release",
 ]
 
 
@@ -196,6 +198,26 @@ def forget(root: Path, publication_id: str) -> None:
         if entry.state != "done":
             raise PublicationRecoveryError(f"Publication '{publication_id}' is unfinished; recover it first.")
         journal.remove(publication_id)
+
+
+def release(root: Path, stem: str) -> None:
+    """Settle and drop every entry of ``stem`` and of each id beneath it (``<stem>.…``), as when their owner goes.
+
+    Committed work is finished and uncommitted work undone, as at any start, then each receipt is dropped, so none
+    outlives the caller that could have recorded it. Creates nothing.
+    """
+    stem = require_publication_id(stem)
+    with existing_journal(root.expanduser().resolve(strict=False)) as journal:
+        if journal is None:
+            return
+        for publication_id in journal.publication_ids():
+            if publication_id != stem and not publication_id.startswith(f"{stem}."):
+                continue
+            entry = journal.read(publication_id)
+            if entry is not None and entry.state != "done":
+                _recover_entry(journal, entry)  # Finished as a done receipt, or undone and gone.
+            if journal.read(publication_id) is not None:
+                journal.remove(publication_id)
 
 
 def _settled(journal: Journal, publication_id: str, kind: str, payload_sha256: str) -> JournalEntry | None:

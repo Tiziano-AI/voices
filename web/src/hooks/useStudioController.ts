@@ -1,6 +1,6 @@
 import { startTransition, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 
-import { deleteVoice, fetchUiConfig, fetchVoiceDetail, fetchVoices } from '../lib/api';
+import { deleteVoice, fetchService, fetchUiConfig, fetchVoiceDetail, fetchVoices } from '../lib/api';
 import {
   errorDetail,
   FALLBACK_CONFIG,
@@ -8,9 +8,16 @@ import {
   resolveInitialTheme,
   THEME_STORAGE_KEY,
 } from '../lib/appState';
-import { jobConnectionLost, jobQueuePause, subscribeJobWatch } from '../lib/jobs';
+import {
+  dismissRefusedCancels,
+  jobCancelNotice,
+  jobCancelRefused,
+  jobConnectionLost,
+  jobQueuePause,
+  subscribeJobWatch,
+} from '../lib/jobs';
 import type { StudioThemeId } from '../lib/themes';
-import type { CreationMode, UiConfig, VoiceDetail, VoiceSummary } from '../lib/types';
+import type { CreationMode, JobProblem, UiConfig, VoiceDetail, VoiceSummary } from '../lib/types';
 import type { StudioController } from './studioControllerTypes';
 import { useAudioSession } from './useAudioSession';
 import { useAuditionBoard } from './useAuditionBoard';
@@ -37,6 +44,9 @@ export function useStudioController(): StudioController {
   const detailRequestIdRef = useRef(0);
   const connectionLost = useSyncExternalStore(subscribeJobWatch, jobConnectionLost);
   const queuePause = useSyncExternalStore(subscribeJobWatch, jobQueuePause);
+  const cancelNotice = useSyncExternalStore(subscribeJobWatch, jobCancelNotice);
+  const cancelRefused = useSyncExternalStore(subscribeJobWatch, jobCancelRefused);
+  const [jobProblems, setJobProblems] = useState<JobProblem[]>([]);
   const selectedVoice = voices.find((voice) => voice.id === selectedVoiceId);
   const activeVoiceDetail = selectedVoiceDetail?.summary.id === selectedVoiceId ? selectedVoiceDetail : null;
 
@@ -68,6 +78,12 @@ export function useStudioController(): StudioController {
     setEdgeMessage(null);
     try {
       setUiConfig(await fetchUiConfig());
+      // The job folders the queue cannot act on are told, never awaited: they hold up no other work. A Studio that
+      // cannot answer this shows that where the page next asks it for anything.
+      void fetchService().then(
+        (service) => setJobProblems(service.queue.problems),
+        () => undefined,
+      );
       await refreshVoices();
     } catch (error) {
       const integrityDetail = integrityErrorDetail(error);
@@ -193,6 +209,9 @@ export function useStudioController(): StudioController {
       deckJobs: performance.jobs,
       jobConnectionLost: connectionLost,
       jobQueuePause: queuePause,
+      jobCancelNotice: cancelNotice,
+      jobCancelRefused: cancelRefused,
+      jobProblems,
       previewBusy: performance.previewBusy,
       compareBusy: performance.compareBusy,
       renderBusy: performance.renderBusy,
@@ -233,6 +252,7 @@ export function useStudioController(): StudioController {
       render: performance.savePreview,
       renderCompareSet: performance.saveCompare,
       cancelDeckJob: performance.cancelJob,
+      dismissRefusedCancels,
       toggleCompare: performance.toggleCompare,
       deleteVoice: handleDeleteVoice,
       voiceCreated: handleVoiceCreated,

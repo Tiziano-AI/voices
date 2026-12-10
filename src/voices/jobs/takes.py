@@ -14,10 +14,14 @@ Kept takes are bounded in count and bytes: a new preview or review first removes
 bounds, and is refused when jobs that have not ended already fill them. Every kind is refused past a bound on the
 jobs that have not ended. Removing, purging and publishing takes run under one lock, so a take is never removed
 while it is being published.
+
+A job is removed only after every publication receipt it may have left (``<job>.…`` in the library's and the
+outputs' journals) is settled and dropped, so no receipt outlives its job, whether its result was recorded or a crash
+came between publishing and recording. A job whose receipts cannot be settled yet is kept for a later purge.
 """
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -86,11 +90,15 @@ class JobLimits:
 
 
 class TakeShelf:
-    """The kept takes of one job book, and the lock under which they are removed, purged and published."""
+    """The kept takes of one job book, and the lock under which they are removed, purged and published.
 
-    def __init__(self, book: JobBook, limits: JobLimits) -> None:
+    ``roots`` are the library and outputs folders whose journals may keep receipts of this book's publications.
+    """
+
+    def __init__(self, book: JobBook, limits: JobLimits, roots: Sequence[Path]) -> None:
         self._book = book
         self._limits = limits
+        self._roots = tuple(dict.fromkeys(roots))
         self._lock = threading.Lock()
 
     def admit(self, kind: str, incoming: int) -> None:
@@ -108,8 +116,7 @@ class TakeShelf:
             for job in takes:  # Oldest first.
                 if count < self._limits.takes and total <= self._limits.take_bytes:
                     break
-                if job.ended:
-                    self._book.remove(job.id)
+                if job.ended and self._remove(job.id):
                     count, total = count - 1, total - sizes[job.id]
             if count >= self._limits.takes or total > self._limits.take_bytes:
                 raise JobQueueFullError(
@@ -120,7 +127,18 @@ class TakeShelf:
     def purge(self, keep: timedelta) -> None:
         """Remove jobs that ended longer ago than they are kept, never while a take is being published."""
         with self._lock:
-            self._book.purge(keep)
+            for job in self._book.expired(keep):
+                self._remove(job.id)
+
+    def _remove(self, job_id: str) -> bool:
+        """Settle and drop every receipt an ended job left, then remove it; False keeps it when a journal refuses."""
+        try:
+            for root in self._roots:
+                publication.release(root, job_id)
+        except OSError, VoicesError:
+            return False  # Its receipts stay settleable while the job that names them is kept.
+        self._book.remove(job_id)
+        return True
 
     def publish(self, job_id: str, index: int, request_sha256: str, purpose: Purpose) -> JsonObject:
         """Publish one take once for ``purpose``; a repeat of the same request returns the first publication.
@@ -159,7 +177,8 @@ class TakeShelf:
         stage = self._book.get(job_id).stages[index]
         name = stage_output_name(index) if digest == stage.output_sha256 else f"{purpose.name}-{index}.wav"
         if name != stage_output_name(index):
-            self._book.store.write_blob(job_id, name, intent.audio)
+            with self._book.recording():
+                self._book.store.write_blob(job_id, name, intent.audio)
         pending = _Pending(request_sha256=request_sha256, intent=intent.record, audio=name, audio_sha256=digest)
         self._record(job_id, index, purpose.name, pending.model_dump(mode="json"))
         return pending

@@ -8,11 +8,14 @@
   ended); with ``watch=<id>:<revision>,...`` and ``wait`` it answers once any watched job changed, so one request
   watches all of a page's jobs. Either wait also answers once the queue's pause differs from ``stalled``, whether
   the caller last saw it paused: a pause records nothing, so no revision shows it.
-- ``POST /api/jobs/{id}/cancel`` cancels a job; ``GET .../stages/{i}/audio`` plays a stage's WAV;
-  ``POST .../stages/{i}/export`` saves a preview take to the outputs once; ``POST /api/clone/save`` saves a
-  finished review's take as a voice once.
-- ``GET /api/service`` says what serves the Studio; ``POST /api/service/release`` asks the home to give its
-  accelerator back once idle (nothing to give on the Mac).
+- ``POST /api/jobs/{id}/cancel`` cancels a job, holding the cancel (``cancel_held``) while the store cannot record
+  it; ``GET .../stages/{i}/audio`` plays a stage's WAV; ``POST .../stages/{i}/export`` saves a preview take to the
+  outputs once; ``POST /api/clone/save`` saves a finished review's take as a voice once.
+- ``GET /api/service`` says what serves the Studio, how its queue stands and which kept job folders it cannot act
+  on; ``POST /api/service/release`` asks the home to give its accelerator back once idle (nothing on the Mac).
+
+A request whose change the store cannot record (a full disk) is refused with 503 ``JobStoreUnwritableError`` and
+changes nothing; it may be sent again once the store can write.
 
 Waits poll the runner from the event loop, so watching browsers hold no worker thread, and end when the browser
 leaves.
@@ -30,6 +33,7 @@ from voices.domain.errors import InvalidInputError
 from voices.edge.contracts import (
     CloneReviewForm,
     CloneSaveRequest,
+    JobProblemView,
     QueueStallView,
     QueueView,
     RenderArtifact,
@@ -57,7 +61,7 @@ def job_router(context: StudioContext, source_sha256: str) -> APIRouter:
     runner = context.runner
 
     def views(selected: list[Job]) -> list[JobView]:
-        return job_views(runner.jobs(), selected, context.out_dir, utc_clock(), runner.stall)
+        return job_views(runner.jobs(), selected, context.out_dir, utc_clock(), runner.stall, runner.held)
 
     def paused_otherwise(stalled: bool | None) -> bool:
         """Whether the queue's pause is no longer what the caller last saw."""
@@ -145,7 +149,7 @@ def job_router(context: StudioContext, source_sha256: str) -> APIRouter:
         return await run_in_threadpool(save_reviewed_take, context, request)
 
     def service() -> ServiceView:
-        kept, stall = runner.jobs(), runner.stall
+        kept, stall, problems = runner.jobs(), runner.stall, runner.problems
         return ServiceView(
             home=current_home(),
             version=__version__,
@@ -157,17 +161,19 @@ def job_router(context: StudioContext, source_sha256: str) -> APIRouter:
                 running=sum(job.state in ("running", "publishing") for job in kept),
                 ended=sum(job.ended for job in kept),
                 stalled=None if stall is None else QueueStallView(since=stall.since, text=stall.text),
+                cancels_held=len(runner.held),
+                problems=[JobProblemView(folder=str(problem.folder), text=problem.text) for problem in problems],
             ),
         )
 
     @router.get("/api/service")
     async def service_view() -> ServiceView:
-        return service()
+        return await run_in_threadpool(service)
 
     @router.post("/api/service/release")
     async def release() -> ServiceView:
         await run_in_threadpool(runner.release_now)
-        return service()
+        return await run_in_threadpool(service)
 
     return router
 

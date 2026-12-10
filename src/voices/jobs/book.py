@@ -1,17 +1,26 @@
 """The runner's book of jobs: every job it keeps, in memory and in its store, changed under one lock.
 
 A change is saved to the job's record before the book shows it, so what any caller reads has already been recorded,
-and every change bumps the job's ``revision`` and wakes whoever waits on it.
+and every change bumps the job's ``revision`` and wakes whoever waits on it. A write the disk refuses is reported as
+:class:`JobStoreUnwritableError` and changes nothing. The one exception is a change the caller asks the book to
+hold (a cancel): while the store cannot record it, it is shown at once all the same, kept in memory only (``held``),
+and recorded by :meth:`JobBook.record_held` once the store can. A restart before then forgets it.
+
+The book also keeps what it found and could not act on at load: job folders whose record cannot be read, and jobs
+that repeat another's client key. Each is reported (:meth:`JobBook.problems`) for as long as its folder is there.
 """
 
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
-from voices.domain.errors import JobNotFoundError
+from voices.domain.errors import JobNotFoundError, JobStoreUnwritableError
 from voices.jobs.model import Job
-from voices.jobs.store import JobStore, key_mark
+from voices.jobs.store import JobStore, key_mark, unwritable
 
 Clock = Callable[[], datetime]
 
@@ -21,8 +30,16 @@ def utc_clock() -> datetime:
     return datetime.now(UTC)
 
 
+@dataclass(frozen=True, slots=True)
+class JobProblem:
+    """A kept job folder Voices does not act on as it is: where it is, and what a person can do, in plain words."""
+
+    folder: Path
+    text: str
+
+
 class JobBook:
-    """One store's jobs under one re-entrant lock; ``changed`` is notified after every recorded change."""
+    """One store's jobs under one re-entrant lock; ``changed`` is notified after every change it shows."""
 
     def __init__(self, store: JobStore, clock: Clock) -> None:
         self.store = store
@@ -32,21 +49,39 @@ class JobBook:
         self._jobs: dict[str, Job] = {}
         self._keys: dict[str, str] = {}
         self._damaged: dict[str, str] = {}
+        self._repeats: dict[str, str] = {}
+        self._held: set[str] = set()
         self._sequence = 0
 
-    def load(self) -> tuple[str, ...]:
-        """Read every job from the store; return a sentence for each record that cannot be read or is a duplicate."""
+    def load(self) -> None:
+        """Read every job from the store, noting each record that cannot be read and each repeated client key."""
         loaded = self.store.load()
-        problems = list(loaded.damaged.values())
         with self.lock:
             self._damaged = dict(loaded.damaged)
             for job in sorted(loaded.jobs, key=lambda job: job.sequence):
                 if job.client_key in self._keys:
-                    problems.append(f"Job {job.id} repeats the client key of job {self._keys[job.client_key]}.")
+                    self._repeats[job.id] = self._keys[job.client_key]
                 self._jobs[job.id] = job
                 self._keys.setdefault(job.client_key, job.id)
                 self._sequence = max(self._sequence, job.sequence)
-        return tuple(problems)
+
+    def problems(self) -> list[JobProblem]:
+        """Each kept folder Voices does not act on as it is, while that folder is there, in plain words naming it."""
+        with self.lock:
+            found = [
+                JobProblem(
+                    folder,
+                    f"Voices cannot read the job kept in {folder} ({cause}), so it did not resume that job. "
+                    "Look at that folder, then remove it. Other work carries on.",
+                )
+                for folder, cause in self._unreadable().items()
+            ]
+            for job_id, first in self._repeats.items():
+                if job_id in self._jobs and first in self._jobs:
+                    folder, other = self.store.root / job_id, self.store.root / first
+                    text = f"The job kept in {folder} repeats the request of the job in {other}. Both are kept."
+                    found.append(JobProblem(folder, text))
+            return found
 
     def get(self, job_id: str) -> Job:
         with self.lock:
@@ -64,11 +99,7 @@ class JobBook:
         """Name the folder of a job this key may have made whose record could not be read, while it is still there."""
         mark = key_mark(client_key)
         with self.lock:
-            for job_id in [job_id for job_id in self._damaged if job_id.startswith(mark)]:
-                if self.store.exists(job_id):
-                    return str(self.store.root / job_id)
-                del self._damaged[job_id]  # Removed since, as its problem asked: the key is free again.
-        return None
+            return next((str(folder) for folder in self._unreadable() if folder.name.startswith(mark)), None)
 
     def jobs(self) -> list[Job]:
         """Every kept job, in submit order."""
@@ -87,7 +118,8 @@ class JobBook:
 
     def add(self, job: Job, blobs: Mapping[str, bytes]) -> Job:
         """Write a new job with its captured files, then show it."""
-        self.store.create(job, blobs)
+        with self.recording():
+            self.store.create(job, blobs)
         with self.lock:
             self._jobs[job.id] = job
             self._keys[job.client_key] = job.id
@@ -95,14 +127,36 @@ class JobBook:
             self.changed.notify_all()
         return job
 
-    def commit(self, job: Job) -> Job:
-        """Record a job's new state, then show it and wake its waiters."""
+    def commit(self, job: Job, *, hold: bool = False) -> Job:
+        """Record a job's new state, then show it and wake its waiters.
+
+        With ``hold``, a state the store cannot record is shown all the same and held until :meth:`record_held`.
+        """
         with self.lock:
             job = job.model_copy(update={"revision": self._jobs[job.id].revision + 1})
-            self.store.save(job)
+            try:
+                with self.recording():
+                    self.store.save(job)
+            except JobStoreUnwritableError:
+                if not hold:
+                    raise
+                self._held.add(job.id)
+            else:
+                self._held.discard(job.id)
             self._jobs[job.id] = job
             self.changed.notify_all()
             return job
+
+    def held(self) -> frozenset[str]:
+        """The jobs whose current state is shown but not yet recorded, because the store could not record it."""
+        with self.lock:
+            return frozenset(self._held)
+
+    def record_held(self) -> None:
+        """Record every held state, in submit order; raise :class:`JobStoreUnwritableError` while the store cannot."""
+        with self.lock:
+            for job in [job for job in self.jobs() if job.id in self._held]:
+                self.commit(job)
 
     def change(self, job_id: str, change: Callable[[Job, datetime], Job]) -> Job:
         """Apply one change to a job's current state at the clock's present time, and record it."""
@@ -120,18 +174,32 @@ class JobBook:
                     return job
                 self.changed.wait(remaining)
 
-    def purge(self, keep: timedelta) -> None:
-        """Remove jobs that ended longer ago than they are kept."""
-        with self.lock:
-            now = self.clock()
-            for job in [job for job in self._jobs.values() if job.ended and job.since + keep <= now]:
-                self.remove(job.id)
+    def expired(self, keep: timedelta) -> list[Job]:
+        """The jobs that ended longer ago than they are kept, oldest first."""
+        now = self.clock()
+        return [job for job in self.jobs() if job.ended and job.since + keep <= now]
 
     def remove(self, job_id: str) -> None:
         """Remove one job and its files; the client key that made it may then submit anew."""
         with self.lock:
             job = self.get(job_id)
-            self.store.remove(job.id)
+            with self.recording():
+                self.store.remove(job.id)
             del self._jobs[job.id]
+            self._held.discard(job.id)
             if self._keys.get(job.client_key) == job.id:
                 del self._keys[job.client_key]
+
+    @contextmanager
+    def recording(self) -> Iterator[None]:
+        """Report a write the disk refuses (a full disk, a folder made unwritable) as the store being unwritable."""
+        try:
+            yield
+        except OSError as exc:
+            raise unwritable(self.store.root, exc) from exc
+
+    def _unreadable(self) -> dict[Path, str]:
+        """Each unreadable job folder still there, with why it cannot be read; a folder removed since is forgotten."""
+        for job_id in [job_id for job_id in self._damaged if not self.store.exists(job_id)]:
+            del self._damaged[job_id]  # Removed, as its problem asked: its client key is free again.
+        return {self.store.root / job_id: cause for job_id, cause in self._damaged.items()}

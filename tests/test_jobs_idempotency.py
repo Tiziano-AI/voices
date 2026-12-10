@@ -50,7 +50,7 @@ def test_a_key_whose_job_record_cannot_be_read_submits_nothing_until_that_folder
     shutil.rmtree(folder)
     anew = again.submit(RENDER, client_key="render-1")
     assert anew.id != damaged.id
-    assert runner(tmp_path, FakeEngine()).problems == (), "No duplicate key is left for the next load."
+    assert runner(tmp_path, FakeEngine()).problems == [], "No duplicate key is left for the next load."
 
 
 def test_the_same_key_with_another_request_is_refused_and_queues_nothing(tmp_path, library):

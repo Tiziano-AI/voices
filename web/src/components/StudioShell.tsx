@@ -1,7 +1,8 @@
 import type { StudioController } from '../hooks/studioControllerTypes';
-import { STUDIO_CONNECTION_LOST_MESSAGE } from '../lib/api';
+import { studioConnectionLostMessage } from '../lib/api';
 import { AuditionBoard } from './AuditionBoard';
 import { BlockingStates } from './BlockingStates';
+import { CancelNotice } from './CancelNotice';
 import { CreationStudio } from './CreationStudio';
 import { Inspector } from './Inspector';
 import { Launchpad } from './Launchpad';
@@ -31,13 +32,29 @@ export function StudioShell({ controller }: StudioShellProps) {
       <div className="studio-background" />
       {state.jobConnectionLost ? (
         <p className="connection-banner" role="alert">
-          {STUDIO_CONNECTION_LOST_MESSAGE} Queued and running work carries on once it is back.
+          {studioConnectionLostMessage()} Queued and running work carries on once it is back.
         </p>
       ) : null}
       {state.jobQueuePause ? (
         <p className="connection-banner queue-pause-banner" role="alert">
           {state.jobQueuePause}
         </p>
+      ) : null}
+      {state.jobCancelNotice ? (
+        <CancelNotice
+          text={state.jobCancelNotice}
+          refused={state.jobCancelRefused}
+          onDismiss={actions.dismissRefusedCancels}
+        />
+      ) : null}
+      {state.jobProblems.length > 0 ? (
+        <div className="studio-banner job-problems-banner" role="status">
+          <ul>
+            {state.jobProblems.map((problem) => (
+              <li key={problem.folder}>{problem.text}</li>
+            ))}
+          </ul>
+        </div>
       ) : null}
       {state.uiConfig.compute_backend === 'dgx' ? (
         <div role="status">DGX compute · reference library, review and exports stay on this Mac</div>
@@ -47,6 +64,15 @@ export function StudioShell({ controller }: StudioShellProps) {
         mode={state.creationMode}
         config={state.uiConfig}
         errorMessage={state.creationMessage ?? state.edgeMessage}
+        cancelNotice={
+          state.jobCancelNotice ? (
+            <CancelNotice
+              text={state.jobCancelNotice}
+              refused={state.jobCancelRefused}
+              onDismiss={actions.dismissRefusedCancels}
+            />
+          ) : null
+        }
         onModeChange={actions.changeCreationMode}
         onClose={actions.closeCreation}
         onBatchCreated={actions.batchCreated}

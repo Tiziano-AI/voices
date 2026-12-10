@@ -58,9 +58,11 @@ async function waitForProcessExit(process, label) {
 async function runFixture(fixture, specFile) {
   const port = await freePort();
   const baseUrl = `http://127.0.0.1:${port}`;
+  // The fixture's library, outputs and jobs; a spec may change it, as freeing the "stalled" fixture's disk does.
+  const fixtureRoot = path.join(repoRoot, '.tmp', 'ui-fixture', fixture);
   const server = spawn(
     'uv',
-    ['run', 'python', 'tests/ui_test_server.py', '--port', String(port), '--fixture', fixture],
+    ['run', 'python', 'tests/ui_test_server.py', '--port', String(port), '--fixture', fixture, '--root', fixtureRoot],
     {
       cwd: repoRoot,
       stdio: 'inherit',
@@ -78,6 +80,7 @@ async function runFixture(fixture, specFile) {
           ...process.env,
           PLAYWRIGHT_BASE_URL: baseUrl,
           PLAYWRIGHT_SCREENSHOT_DIR: screenshotDir,
+          PLAYWRIGHT_FIXTURE_ROOT: fixtureRoot,
         },
       });
       testProcess.on('exit', (code) => {
@@ -112,3 +115,5 @@ await runFixture('seeded', 'tests/studio-record-recovery.spec.ts');
 await runFixture('slow', 'tests/studio-cancel.spec.ts');
 await runFixture('slow', 'tests/studio-jobs.spec.ts');
 await runFixture('stalled', 'tests/studio-stalled.spec.ts');
+await runFixture('stalled', 'tests/studio-stalled-cancel.spec.ts');
+await runFixture('faults', 'tests/studio-faults.spec.ts');

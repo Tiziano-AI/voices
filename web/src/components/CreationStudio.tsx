@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef } from 'react';
+import { type ReactNode, useId, useLayoutEffect, useRef } from 'react';
 
 import type { AudioSource, CreationMode, UiConfig, VoiceDetail } from '../lib/types';
 import { ClonePane } from './creation/ClonePane';
@@ -10,6 +10,8 @@ interface CreationStudioProps {
   mode: CreationMode;
   config: UiConfig;
   errorMessage: string | null;
+  /** The page's cancel notice, shown here too while this dialog covers the page. */
+  cancelNotice: ReactNode;
   onModeChange: (mode: CreationMode) => void;
   onClose: () => void;
   onBatchCreated: (preferredVoiceId: string | null) => Promise<void>;
@@ -43,6 +45,7 @@ export function CreationStudio({
   mode,
   config,
   errorMessage,
+  cancelNotice,
   onModeChange,
   onClose,
   onBatchCreated,
@@ -122,6 +125,7 @@ export function CreationStudio({
         <p className={errorMessage ? 'edge-message' : 'edge-message sr-only'} role="alert">
           {errorMessage}
         </p>
+        {cancelNotice}
 
         {mode === 'design' ? (
           <DesignPane

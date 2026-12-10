@@ -21,16 +21,18 @@ from voices.domain.errors import EngineInstallError, InvalidInputError
 from voices.spark import engine_env
 from voices.spark.engine_env import (
     ENGINE,
+    INSTALLING,
     LOCK_FILE,
     RECEIPT,
     SITE_PACKAGES,
+    InstallingMarker,
     Receipt,
     canonical,
     inspect_engine,
     parse_lock,
     shipped_lock,
 )
-from voices.spark.engine_install import PROBE, SCRATCH, Ran, install
+from voices.spark.engine_install import LOCK_COPY, PROBE, SCRATCH, Ran, install
 from voices.spark.places import SparkPlaces
 
 PYTHON = Path(sys.executable)
@@ -114,14 +116,14 @@ def test_install_runs_argument_vectors_only_offline_hashed_and_with_an_environme
     assert pip.argv == (
         engine_python, "-I", "-m", "pip", "install", "--isolated", "--no-input", "--disable-pip-version-check",
         "--no-cache-dir", "--progress-bar", "off", "--no-index", "--find-links", str(wheels), "--only-binary", ":all:",
-        "--no-deps", "--require-hashes", "-r", str(LOCK_FILE),
+        "--no-deps", "--require-hashes", "-r", str(scratch / LOCK_COPY),
     )  # fmt: skip
     assert uninstall.argv == (engine_python, "-I", "-m", "pip", "uninstall", "--isolated", "--no-input",
                               "--disable-pip-version-check", "--yes", "pip")  # fmt: skip
     assert all(Path(call.argv[0]).is_absolute() for call in installer.calls)
     own = {"HOME": str(scratch), "TMPDIR": str(scratch), "XDG_CACHE_HOME": str(scratch),
-           "XDG_CONFIG_HOME": str(scratch), "PYTHONNOUSERSITE": "1", "LC_ALL": "C.UTF-8",
-           "PATH": "/usr/bin:/bin"}  # fmt: skip
+           "XDG_CONFIG_HOME": str(scratch), "PIP_CONFIG_FILE": os.devnull, "PYTHONNOUSERSITE": "1",
+           "LC_ALL": "C.UTF-8", "PATH": "/usr/bin:/bin"}  # fmt: skip
     assert [(call.env, call.cwd) for call in (venv, pip, uninstall)] == [(own, scratch)] * 3
     assert probe.env == again.env == {"LC_ALL": "C.UTF-8", "PATH": "/usr/bin:/bin"} and probe.cwd == target.parent
     assert flushed == [False]  # Every file reached the disk before the receipt existed.
@@ -129,7 +131,7 @@ def test_install_runs_argument_vectors_only_offline_hashed_and_with_an_environme
         "schema": 1, "engine": "f-5151", "lock_sha256": TRIAL_LOCK, "python": "3.14.9",
         "interpreter": os.path.realpath(PYTHON),
     }  # fmt: skip
-    assert not scratch.exists()
+    assert not scratch.exists() and not (target / INSTALLING).exists()
     assert len(done.report.packages or ()) == 109 and ("pip", "26.3") not in (done.report.packages or ())
     assert tree(tmp_path, without=target) == before  # Nothing outside the engine's folder was written.
 
@@ -146,7 +148,9 @@ def test_repeating_an_install_runs_nothing_and_changes_nothing(tmp_path):
 def test_an_unfinished_engine_is_removed_whole_and_built_again(tmp_path):
     target, wheels = where(tmp_path)
     install(target, wheels, PYTHON, run=FakeInstaller(), sync=noop)
-    (target / RECEIPT).unlink()  # As a killed install leaves it: everything but the receipt, and its leftovers.
+    (target / RECEIPT).unlink()  # As a SIGKILLed install leaves it: marker bound to this dir, no receipt.
+    info = target.stat()
+    (target / INSTALLING).write_bytes(InstallingMarker(shipped_lock().sha256, info.st_dev, info.st_ino).data())
     (target / "left-part-way").write_text("")
     assert inspect_engine(target).state == "incomplete"
     lines: list[str] = []

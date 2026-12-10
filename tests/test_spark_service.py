@@ -27,7 +27,7 @@ from studio_app import finished, submit
 from voices.catalog import SPARK
 from voices.checkpoints import snapshot_folder
 from voices.domain.errors import EXIT_REFUSED, ServiceRefusedError
-from voices.spark.engine_env import RECEIPT, SITE_PACKAGES
+from voices.spark.engine_env import INSTALLING, RECEIPT, SITE_PACKAGES, InstallingMarker, shipped_lock
 from voices.spark.service import LISTENER_ENDED, SystemdStatus
 
 HOST_WAITS = "The shared LLM is restoring."
@@ -84,6 +84,9 @@ def test_what_this_machine_lacks_is_refused_with_78_after_settling_and_before_an
         shutil.rmtree(where.engine)
     elif missing == "unfinished engine":
         (where.engine / RECEIPT).unlink()
+        info = where.engine.stat()
+        marker = InstallingMarker(shipped_lock().sha256, info.st_dev, info.st_ino)
+        (where.engine / INSTALLING).write_bytes(marker.data())
     elif missing == "damaged engine":
         (numpy,) = (where.engine / SITE_PACKAGES).glob("numpy-*.dist-info")
         shutil.rmtree(numpy)

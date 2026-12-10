@@ -1,13 +1,9 @@
-"""The DGX Spark's speech engine environment: its lock, the one place it lives, and what is installed there.
+"""The DGX Spark's speech engine environment: its lock, its path, and read-only inspection against the lock.
 
-The worker runs on its own CPython 3.14.9 environment, never on the service's: the engine ``f-5151`` (Transformers
-5.15.1, ``qwen-tts-hf`` and ``faster-qwen3-tts``), pinned by ``engine_lock/f-5151.offline.txt``, which ships in this
-package and names each of its packages at one version with the SHA-256 of its one wheel. The environment lives at
-``~/.local/share/voices/engines/f-5151-<first 12 hex of the lock's SHA-256>``, so another lock is another folder.
-``voices engine install`` (:mod:`voices.spark.engine_install`) builds it there; it is finished only once its receipt,
-``voices-engine.json``, is written, last. :func:`inspect_engine` reads, and only reads, what is there: the receipt,
-the interpreter it links to and each installed distribution's name and version, against the lock. It never runs the
-engine's interpreter. ``docs/spark-engine.md`` owns this.
+The worker runs in its own CPython 3.14.9 environment ``f-5151`` pinned by ``engine_lock/f-5151.offline.txt`` at
+``~/.local/share/voices/engines/f-5151-<first 12 hex of lock SHA-256>``. :mod:`voices.spark.engine_install` marks
+staging with ``.voices-engine-installing.json`` and writes ``voices-engine.json`` last. :func:`inspect_engine`
+reads only what is on disk and never runs the interpreter. ``docs/spark-engine.md`` owns this.
 """
 
 import hashlib
@@ -23,6 +19,7 @@ from types import MappingProxyType
 from typing import Final, Literal, cast
 
 from voices.domain.errors import EngineInstallError
+from voices.store import durable
 
 ENGINE_ID: Final = "f-5151"
 PYTHON_VERSION: Final = "3.14.9"  # The interpreter the lock was made for; its wheels are cp314.
@@ -30,6 +27,7 @@ LOCK_SHA256: Final = "d72545d4dfa8313eb7d01557197a2ac6750f7042bc5d33fb15f07241e5
 LOCK_FILE: Final = Path(__file__).parent / "engine_lock" / f"{ENGINE_ID}.offline.txt"
 ENGINE: Final = Path("~/.local/share/voices/engines") / f"{ENGINE_ID}-{LOCK_SHA256[:12]}"
 RECEIPT: Final = "voices-engine.json"
+INSTALLING: Final = ".voices-engine-installing.json"
 SITE_PACKAGES: Final = Path("lib") / f"python{PYTHON_VERSION.rsplit('.', 1)[0]}" / "site-packages"
 INSTALL: Final = "voices engine install --wheelhouse <folder of its wheels> --python <path of CPython 3.14.9>"
 SCHEMA: Final = 1
@@ -38,6 +36,7 @@ _LINE: Final = re.compile(
     r"([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)==([A-Za-z0-9.+!_-]+) --hash=sha256:([0-9a-f]{64})"
 )
 _RECEIPT_KEYS: Final = frozenset(("schema", "engine", "lock_sha256", "python", "interpreter"))
+_INSTALLING_KEYS: Final = frozenset(("schema", "engine", "lock_sha256", "device", "inode"))
 _SHOWN: Final = 5  # How many names a problem lists before it counts the rest.
 
 EngineState = Literal["installed", "missing", "incomplete", "damaged"]
@@ -59,18 +58,16 @@ class Pin:
 
 @dataclass(frozen=True, slots=True)
 class Lock:
-    """The engine's lock: the file, its SHA-256 and each pin by canonical name."""
+    """The engine's lock: the file, its SHA-256, each pin by canonical name, and its exact verified bytes."""
 
     path: Path
     sha256: str
     pins: Mapping[str, Pin]
+    raw: bytes
 
 
 def parse_lock(data: bytes, path: Path) -> Lock:
-    """Read a lock as data: every line exactly ``name==version --hash=sha256:<64 hex>``, each name once.
-
-    Anything else (an option such as ``--index-url``, a URL, a marker, a second hash, a comment, an empty line) is
-    refused, so the installer is handed nothing but pinned, hashed wheels."""
+    """Read a lock as data: each line ``name==version --hash=sha256:<64 hex>``, each name once."""
     try:
         text = data.decode("ascii")
     except UnicodeDecodeError as error:
@@ -86,7 +83,7 @@ def parse_lock(data: bytes, path: Path) -> Lock:
         if canonical(name) in pins:
             raise EngineInstallError(f"The engine lock {path} names {name} twice.")
         pins[canonical(name)] = Pin(name, version, sha256)
-    return Lock(path, hashlib.sha256(data).hexdigest(), MappingProxyType(pins))
+    return Lock(path, hashlib.sha256(data).hexdigest(), MappingProxyType(pins), data)
 
 
 @cache
@@ -103,8 +100,7 @@ def shipped_lock() -> Lock:
 
 @dataclass(frozen=True, slots=True)
 class Receipt:
-    """What an install that finished recorded: the lock it followed, the interpreter's version, and the file the
-    environment's ``bin/python`` led to then, every link followed."""
+    """What a finished install recorded: lock SHA-256, interpreter version, and resolved ``bin/python`` target."""
 
     lock_sha256: str
     python: str
@@ -122,9 +118,27 @@ class Receipt:
 
 
 @dataclass(frozen=True, slots=True)
+class InstallingMarker:
+    """Identity of a staging folder this installer created, bound to its own device and inode."""
+
+    lock_sha256: str
+    device: int
+    inode: int
+
+    def data(self) -> bytes:
+        fields: dict[str, object] = {
+            "schema": SCHEMA,
+            "engine": ENGINE_ID,
+            "lock_sha256": self.lock_sha256,
+            "device": self.device,
+            "inode": self.inode,
+        }
+        return (json.dumps(fields, sort_keys=True, indent=1) + "\n").encode("utf-8")
+
+
+@dataclass(frozen=True, slots=True)
 class Drift:
-    """How the installed distributions differ from the lock, each as ``name==version``; ``other`` holds a locked
-    name with the locked and the installed version."""
+    """How installed distributions differ from the lock (``other``: name, locked, installed)."""
 
     missing: tuple[str, ...]
     unexpected: tuple[str, ...]
@@ -144,8 +158,7 @@ class Drift:
 
 @dataclass(frozen=True, slots=True)
 class EngineReport:
-    """What :func:`inspect_engine` found at ``path``. ``packages`` are the installed distributions (canonical name,
-    version) when the folder could be read; ``problems`` say in words why the engine is not usable."""
+    """What :func:`inspect_engine` found at ``path``."""
 
     path: Path
     state: EngineState
@@ -214,11 +227,30 @@ def inspect_engine(path: Path, lock: Lock | None = None) -> EngineReport:
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
         return EngineReport(path, "damaged", ("it is not a folder of this user's",))
     try:
-        receipt = read_receipt(path)
-    except EngineInstallError as error:
-        return EngineReport(path, "damaged", (str(error),))
-    if receipt is None:
-        return EngineReport(path, "incomplete", ("an install of it never finished",))
+        folder = durable.open_directory(path)
+    except FileNotFoundError:
+        return EngineReport(path, "missing", ("it is not installed",))
+    except OSError as error:
+        return EngineReport(path, "damaged", (f"it cannot be read: {error.strerror or error}",))
+    try:
+        folder_info = os.fstat(folder)
+        if folder_info.st_uid != os.geteuid() or (folder_info.st_dev, folder_info.st_ino) != (info.st_dev, info.st_ino):
+            return EngineReport(path, "damaged", ("it is not a folder of this user's",))
+        try:
+            receipt = read_receipt_fd(folder, path / RECEIPT)
+        except EngineInstallError as error:
+            return EngineReport(path, "damaged", (str(error),))
+        if receipt is None:
+            try:
+                marker = read_installing_marker(folder, folder_info, lock)
+            except EngineInstallError as error:
+                return EngineReport(path, "damaged", (str(error),))
+            if marker is None:
+                missing_marker = "it is an existing folder with no Voices receipt or install marker"
+                return EngineReport(path, "damaged", (missing_marker,))
+            return EngineReport(path, "incomplete", ("an install of it never finished",))
+    finally:
+        os.close(folder)
     problems: list[str] = []
     if receipt.lock_sha256 != lock.sha256:
         problems.append(f"it was installed from another lock (SHA-256 {receipt.lock_sha256})")
@@ -236,30 +268,61 @@ def inspect_engine(path: Path, lock: Lock | None = None) -> EngineReport:
 
 def read_receipt(path: Path) -> Receipt | None:
     """The receipt of a finished install, or None when there is none; a receipt that is not one is refused."""
-    where = path / RECEIPT
     try:
-        fd = os.open(where, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    except FileNotFoundError:
-        return None
+        folder = durable.open_directory(path)
     except OSError as error:
-        raise EngineInstallError(f"its receipt {where} cannot be read: {error.strerror or error}") from error
+        raise EngineInstallError(f"its receipt {path / RECEIPT} cannot be read: {error.strerror or error}") from error
     try:
-        data = os.read(fd, MAX_RECEIPT + 1) if stat.S_ISREG(os.fstat(fd).st_mode) else b""
+        return read_receipt_fd(folder, path / RECEIPT)
     finally:
-        os.close(fd)
-    try:
-        fields: object = json.loads(data.decode("utf-8")) if 0 < len(data) <= MAX_RECEIPT else None
-    except ValueError:
-        fields = None
-    receipt = _receipt(fields)
+        os.close(folder)
+
+
+def read_receipt_fd(folder: int, where: Path) -> Receipt | None:
+    """Read ``RECEIPT`` inside an already-open engine directory descriptor, refusing links and malformed files."""
+    data = _read_small_file(folder, RECEIPT, f"its receipt {where}")
+    if data is None:
+        return None
+    receipt = _receipt(_parse_json(data))
     if receipt is None:
         raise EngineInstallError(f"its receipt {where} is not one Voices wrote")
     return receipt
 
 
+def read_installing_marker(folder: int, folder_info: os.stat_result, lock: Lock) -> InstallingMarker | None:
+    """Read the installer's staging marker inside ``folder``; None when absent, refused when forged or mismatched."""
+    data = _read_small_file(folder, INSTALLING, f"its install marker {INSTALLING}")
+    if data is None:
+        return None
+    marker = _installing_marker(_parse_json(data), folder_info, lock)
+    if marker is None:
+        raise EngineInstallError(f"its install marker {INSTALLING} is not one Voices wrote for this folder")
+    return marker
+
+
+def _read_small_file(folder: int, name: str, label: str) -> bytes | None:
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=folder)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise EngineInstallError(f"{label} cannot be read: {error.strerror or error}") from error
+    try:
+        meta = os.fstat(fd)
+        return os.read(fd, MAX_RECEIPT + 1) if stat.S_ISREG(meta.st_mode) and meta.st_uid == os.geteuid() else b""
+    finally:
+        os.close(fd)
+
+
+def _parse_json(data: bytes) -> object:
+    try:
+        return json.loads(data.decode("utf-8")) if 0 < len(data) <= MAX_RECEIPT else None
+    except ValueError:
+        return None
+
+
 def installed_distributions(path: Path) -> tuple[tuple[str, str], ...]:
-    """Each distribution installed in the environment at ``path``, as (canonical name, version), from the ``Name``
-    and ``Version`` of each ``*.dist-info/METADATA`` in its site-packages."""
+    """Installed ``(canonical name, version)`` pairs from ``*.dist-info/METADATA`` in site-packages."""
     site = path / SITE_PACKAGES
     found: list[tuple[str, str]] = []
     for entry in sorted(os.listdir(site)):
@@ -270,8 +333,7 @@ def installed_distributions(path: Path) -> tuple[tuple[str, str], ...]:
 
 
 def compare(lock: Lock, packages: Sequence[tuple[str, str]]) -> Drift:
-    """How ``packages`` differ from exactly the lock's distributions at exactly its versions; a distribution found
-    twice counts once as installed and again as unexpected."""
+    """Compare ``packages`` against ``lock``; duplicates count once as installed and again as unexpected."""
     installed: dict[str, str] = {}
     unexpected: list[str] = []
     for key, version in packages:
@@ -300,6 +362,20 @@ def _receipt(fields: object) -> Receipt | None:
     if not isinstance(python, str) or not isinstance(interpreter, str):
         return None
     return Receipt(lock_sha256, python, interpreter)
+
+
+def _installing_marker(fields: object, folder_info: os.stat_result, lock: Lock) -> InstallingMarker | None:
+    if not isinstance(fields, dict):
+        return None
+    values = cast(dict[str, object], fields)
+    if set(values) != _INSTALLING_KEYS or type(values["schema"]) is not int or values["schema"] != SCHEMA:
+        return None
+    device, inode = values["device"], values["inode"]
+    if values["engine"] != ENGINE_ID or values["lock_sha256"] != lock.sha256:
+        return None
+    if type(device) is not int or type(inode) is not int or (device, inode) != (folder_info.st_dev, folder_info.st_ino):
+        return None
+    return InstallingMarker(lock.sha256, device, inode)
 
 
 def _metadata(path: Path) -> tuple[str, str]:

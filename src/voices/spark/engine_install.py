@@ -1,22 +1,15 @@
-"""``voices engine install``: build the DGX Spark's speech engine environment, offline, from a folder of wheels.
+"""``voices engine install``: build the DGX Spark's speech engine environment, offline, from a wheelhouse.
 
-It runs exactly these, each as an argument vector with absolute paths, never through a shell, with an environment of
-its own whose home, caches and temporary files are a scratch folder inside the engine's folder:
+Runs argument vectors only (never a shell) with a clean environment whose ``HOME``, caches, ``TMPDIR`` and private
+lock copy stay inside ``target/.voices-install`` and ``PIP_CONFIG_FILE=/dev/null``:
+1. Probe ``<python> -I -S -c <probe>`` for regular CPython 3.14.9.
+2. Create ``venv`` with bundled pip.
+3. ``pip install --isolated --no-index --find-links <wheelhouse> --only-binary :all: --no-deps --require-hashes``
+   from the private copy of the verified lock bytes.
+4. Uninstall ``pip`` and verify the interpreter and installed distributions against the lock.
 
-1. ``<python> -I -S -c <probe>``: the interpreter the person names must be CPython 3.14.9 (a regular build).
-2. ``<python> -I -m venv <engine>``: the environment, with the pip that interpreter carries (``ensurepip``).
-3. ``<engine>/bin/python -I -m pip install --isolated --no-index --find-links <wheelhouse> --only-binary :all:
-   --no-deps --require-hashes ... -r <lock>``: the lock's wheels, every file checked against its SHA-256, nothing
-   built from source, no index, no cache and no configuration read.
-4. ``<engine>/bin/python -I -m pip uninstall ... pip``: the installer leaves, so the environment is exactly the lock.
-5. The probe again with the environment's interpreter, and the installed distributions read against the lock.
-
-Only then, after the disk is flushed, the receipt is written: an engine without one is unfinished. Before anything
-runs, an installed engine that matches its lock ends the command (repeating it changes nothing), one that does not
-is refused and left as it is, and the wheelhouse must hold a wheel for every pin. An unfinished engine, left by an
-install that stopped part way, is removed whole and built again, never resumed; an install that fails removes what
-it built. Installs into one folder take turns through a lock on that folder's parent. Nothing outside the engine's
-folder is written, apart from creating its parent folders. ``docs/spark-engine.md`` owns this.
+Staging folders carry an inode-bound marker (``.voices-engine-installing.json``) until ``voices-engine.json`` is
+flushed last; unmarked existing folders are refused untouched. ``docs/spark-engine.md`` owns this.
 """
 
 import fcntl
@@ -33,20 +26,24 @@ from typing import Final, Literal, cast
 from voices.domain.errors import EngineInstallError, InvalidInputError
 from voices.spark.engine_env import (
     ENGINE_ID,
+    INSTALLING,
     PYTHON_VERSION,
     RECEIPT,
     EngineReport,
+    InstallingMarker,
     Lock,
     Receipt,
     canonical,
     compare,
     inspect_engine,
     installed_distributions,
+    read_installing_marker,
     shipped_lock,
 )
 from voices.store import durable
 
 SCRATCH: Final = ".voices-install"  # The installer's home, caches and temporary files, inside the engine's folder.
+LOCK_COPY: Final = "engine.lock.txt"  # Private 0600 copy of the verified lock bytes inside SCRATCH.
 PROBE: Final = (
     "import json, sys; print(json.dumps({'implementation': sys.implementation.name, 'version': "
     "'.'.join(map(str, sys.version_info[:3])), 'abiflags': sys.abiflags, 'prefix': sys.prefix}))"
@@ -83,8 +80,7 @@ class Installed:
 
 
 def run_installer(argv: Sequence[str], env: Mapping[str, str], cwd: Path, within: float) -> Ran:
-    """Run one installer process as its own process group, no shell, stdin closed, its output kept; on a timeout, or
-    anything that interrupts the wait (Ctrl-C), end the whole group before going on."""
+    """Run one installer process in its own process group, killing the whole group on timeout or interrupt."""
     try:
         child = subprocess.Popen(
             list(argv), env=dict(env), cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -106,13 +102,13 @@ def run_installer(argv: Sequence[str], env: Mapping[str, str], cwd: Path, within
 
 
 def installer_environment(scratch: Path) -> dict[str, str]:
-    """The whole environment of every installer process: nothing of the person's, so no index, proxy, token,
-    configuration or preload reaches pip; its home, caches and temporary files stay in ``scratch``."""
+    """Clean installer environment: no caller vars, ``PIP_CONFIG_FILE=/dev/null``, caches and temp in ``scratch``."""
     return {
         "HOME": str(scratch),
         "TMPDIR": str(scratch),
         "XDG_CACHE_HOME": str(scratch),
         "XDG_CONFIG_HOME": str(scratch),
+        "PIP_CONFIG_FILE": os.devnull,
         "PYTHONNOUSERSITE": "1",
         "LC_ALL": "C.UTF-8",
         "PATH": "/usr/bin:/bin",
@@ -150,18 +146,23 @@ def install(
             return Installed("already_installed", False, found)
         if found.state == "damaged":
             raise EngineInstallError(found.refusal() or "")
+        prior = _staging_identity(parent, target, lock) if found.state == "incomplete" else None
         _check_wheelhouse(wheelhouse, lock)
         _check_interpreter(run, python, target.parent)
+        owned: tuple[int, int] | None = None
         try:
-            if found.state == "incomplete":
+            if prior is not None:
                 say(f"Removing the unfinished engine at {target}, left by an install that stopped part way.")
-                _remove(parent, target)
-            receipt = _build(parent, target, wheelhouse, python, lock, run, say)
+                _remove_owned(parent, target, prior, lock)
+            owned = _create_staging(parent, target.name, lock)
+            receipt = _build(parent, target, owned, wheelhouse, python, lock, run, say)
             sync()  # Every installed file reaches the disk before the receipt says the engine is finished.
-            _write_receipt(target, receipt)
+            _finish_engine(parent, target, owned, receipt)
+            owned = None
         except BaseException as error:
-            with suppress(OSError, EngineInstallError):  # What stays is unfinished: the next install redoes it.
-                _remove(parent, target)
+            if owned is not None:
+                with suppress(OSError, EngineInstallError):  # What stays is unfinished: the next install redoes it.
+                    _remove_owned(parent, target, owned, lock)
             if isinstance(error, OSError):
                 raise EngineInstallError(f"Installing the engine at {target} failed: {error}.") from error
             raise
@@ -174,17 +175,23 @@ def install(
 
 
 def _build(
-    parent: int, target: Path, wheelhouse: Path, python: Path, lock: Lock, run: Runner, say: Callable[[str], None]
+    parent: int,
+    target: Path,
+    owned: tuple[int, int],
+    wheelhouse: Path,
+    python: Path,
+    lock: Lock,
+    run: Runner,
+    say: Callable[[str], None],
 ) -> Receipt:
-    durable.make_directory(parent, target.name, 0o755)
     scratch = target / SCRATCH
-    os.mkdir(scratch, 0o700)
+    lock_copy = _prepare_scratch(parent, target, owned, lock)
     env, engine_python = installer_environment(scratch), target / "bin" / "python"
     say(f"Creating the engine environment at {target} with {python}.")
     _step(run, [str(python), "-I", "-m", "venv", str(target)], env, scratch, VENV_WITHIN, "Creating the environment")
     say(f"Installing the {len(lock.pins)} packages of the lock from {wheelhouse}, offline, each wheel checked "
         "against its SHA-256.")  # fmt: skip
-    _step(run, pip_install(engine_python, wheelhouse, lock.path), env, scratch, PIP_WITHIN, "Installing the lock")
+    _step(run, pip_install(engine_python, wheelhouse, lock_copy), env, scratch, PIP_WITHIN, "Installing the lock")
     uninstall = [str(engine_python), "-I", "-m", "pip", "uninstall", "--isolated", "--no-input",
                  "--disable-pip-version-check", "--yes", "pip"]  # fmt: skip
     _step(run, uninstall, env, scratch, VENV_WITHIN, "Removing the installer")
@@ -193,7 +200,7 @@ def _build(
     if facts is None or _wrong_build(facts) or os.path.realpath(facts["prefix"]) != os.path.realpath(target):
         raise EngineInstallError(f"The new environment's interpreter {engine_python} does not run as CPython "
                                  f"{PYTHON_VERSION} in {target}: it answered {facts}.")  # fmt: skip
-    _remove_scratch(target)
+    _remove_scratch(parent, target, owned)
     drift = compare(lock, installed_distributions(target))
     if drift.words():
         raise EngineInstallError(f"The installed packages differ from the lock: {'; '.join(drift.words())}.")
@@ -285,20 +292,88 @@ def _lock_parent(folder: Path) -> int:
     return parent
 
 
-def _write_receipt(target: Path, receipt: Receipt) -> None:
-    """Write the receipt last, whole, and flushed with its folder: from then on the engine is finished."""
-    folder = durable.open_directory(target)
+def _create_staging(parent: int, name: str, lock: Lock) -> tuple[int, int]:
+    """Create ``name`` under ``parent`` and record its device/inode marker before anything else enters it."""
+    durable.make_directory(parent, name, 0o755)
+    wrote_marker = False
+    try:
+        folder = durable.open_directory(name, dir_fd=parent)
+        try:
+            info = os.fstat(folder)
+            marker = InstallingMarker(lock.sha256, info.st_dev, info.st_ino)
+            durable.write_file(folder, INSTALLING, marker.data(), 0o600)
+            wrote_marker = True
+            durable.sync_file(folder, INSTALLING)
+            durable.sync_directory(folder)
+        except BaseException:
+            if wrote_marker:
+                with suppress(OSError):
+                    durable.unlink(folder, INSTALLING)
+            raise
+        finally:
+            os.close(folder)
+        durable.sync_directory(parent)
+    except BaseException:
+        with suppress(OSError):
+            durable.remove_directory(parent, name)
+        raise
+    return info.st_dev, info.st_ino
+
+
+def _open_owned(parent: int, target: Path, expected: tuple[int, int] | None) -> tuple[int, os.stat_result]:
+    folder = durable.open_directory(target.name, dir_fd=parent)
+    info = os.fstat(folder)
+    if info.st_uid != os.geteuid() or (expected is not None and (info.st_dev, info.st_ino) != expected):
+        os.close(folder)
+        raise EngineInstallError(f"{target} is not an unfinished folder Voices owns, so Voices leaves it as it is.")
+    return folder, info
+
+
+def _staging_identity(parent: int, target: Path, lock: Lock) -> tuple[int, int]:
+    try:
+        folder, info = _open_owned(parent, target, None)
+    except OSError as error:
+        why = error.strerror or error
+        raise EngineInstallError(f"{target} cannot be verified as an unfinished install: {why}.") from error
+    try:
+        if durable.entry(folder, RECEIPT) is not None or read_installing_marker(folder, info, lock) is None:
+            raise EngineInstallError(f"{target} is not an unfinished engine Voices owns, so Voices leaves it as it is.")
+        return info.st_dev, info.st_ino
+    finally:
+        os.close(folder)
+
+
+def _prepare_scratch(parent: int, target: Path, owned: tuple[int, int], lock: Lock) -> Path:
+    folder, _ = _open_owned(parent, target, owned)
+    try:
+        durable.make_directory(folder, SCRATCH, 0o700)
+        scratch_fd = durable.open_directory(SCRATCH, dir_fd=folder)
+        try:
+            durable.write_file(scratch_fd, LOCK_COPY, lock.raw, 0o600)
+        finally:
+            os.close(scratch_fd)
+    finally:
+        os.close(folder)
+    return target / SCRATCH / LOCK_COPY
+
+
+def _finish_engine(parent: int, target: Path, owned: tuple[int, int], receipt: Receipt) -> None:
+    """Write the receipt last, flush its folder, then drop the staging marker."""
+    folder, _ = _open_owned(parent, target, owned)
     try:
         durable.write_file(folder, f".{RECEIPT}.new", receipt.data(), 0o644)
         durable.sync_file(folder, f".{RECEIPT}.new")
         durable.rename(folder, f".{RECEIPT}.new", RECEIPT)
         durable.sync_directory(folder)
+        if durable.entry(folder, INSTALLING) is not None:
+            durable.unlink(folder, INSTALLING)
+            durable.sync_directory(folder)
     finally:
         os.close(folder)
 
 
-def _remove_scratch(target: Path) -> None:
-    folder = durable.open_directory(target)
+def _remove_scratch(parent: int, target: Path, owned: tuple[int, int]) -> None:
+    folder, _ = _open_owned(parent, target, owned)
     try:
         if durable.entry(folder, SCRATCH) is not None:
             durable.remove_tree(folder, SCRATCH)
@@ -306,15 +381,27 @@ def _remove_scratch(target: Path) -> None:
         os.close(folder)
 
 
-def _remove(parent: int, target: Path) -> None:
-    """Remove the engine's folder whole, never following a link, and only a folder of this user's."""
-    info = durable.entry(parent, target.name)
-    if info is None:
+def _remove_owned(parent: int, target: Path, expected: tuple[int, int], lock: Lock) -> None:
+    """Remove only the verified installer-owned staging folder ``expected``, never unmarked or swapped folders."""
+    try:
+        folder, info = _open_owned(parent, target, expected)
+    except FileNotFoundError:
         return
-    if not durable.is_directory(info) or info.st_uid != os.geteuid():
-        raise EngineInstallError(f"{target} is not a folder of this user's, so Voices leaves it as it is.")
-    durable.remove_tree(parent, target.name)
-    durable.sync_directory(parent)
+    try:
+        if durable.entry(folder, RECEIPT) is not None or read_installing_marker(folder, info, lock) is None:
+            raise EngineInstallError(f"{target} is not an unfinished engine Voices owns, so Voices leaves it as it is.")
+        for child in sorted(os.listdir(folder)):
+            if durable.is_directory(durable.entry(folder, child)):
+                durable.remove_tree(folder, child)
+            else:
+                durable.unlink(folder, child)
+        durable.sync_directory(folder)
+    finally:
+        os.close(folder)
+    now = durable.entry(parent, target.name)
+    if now is not None and (now.st_dev, now.st_ino) == expected:
+        durable.remove_directory(parent, target.name)
+        durable.sync_directory(parent)
 
 
 def _end_group(child: subprocess.Popen[str]) -> None:

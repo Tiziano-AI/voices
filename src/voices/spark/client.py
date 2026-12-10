@@ -10,10 +10,13 @@ Voices that runs other source than this command (``service_version_mismatch``). 
 product error it names (:class:`~voices.domain.errors.ReportedError`), with the code and exit status a Mac gives it.
 """
 
+from collections.abc import Callable, Iterable, Iterator, MutableMapping
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Literal
+from typing import Any, Final, Literal, Self, cast
 
+import httpcore
 import httpx
 from pydantic import ValidationError
 
@@ -45,6 +48,130 @@ class LostConnection(ServiceNotRunningError):
     """The request may have reached the listener, but no answer came back: whatever it asked may have happened."""
 
 
+_HTTPCORE_ERRORS: Final = (
+    httpcore.NetworkError,
+    httpcore.TimeoutException,
+    httpcore.ProtocolError,
+    httpcore.ConnectionNotAvailable,
+)
+
+
+class _Stream(httpx.SyncByteStream):
+    """Bridge an ``httpcore`` response stream into ``httpx``, disconnecting on read error."""
+
+    def __init__(self, body: object, on_error: Callable[[], None]) -> None:
+        self._body = body
+        self._on_error = on_error
+
+    def __iter__(self) -> Iterator[bytes]:
+        try:
+            for chunk in cast(Iterable[bytes], self._body):
+                yield chunk
+        except _HTTPCORE_ERRORS as error:
+            self._on_error()
+            raise _map_httpcore(error) from error
+        except BaseException:
+            self._on_error()
+            raise
+
+    def close(self) -> None:
+        close = getattr(self._body, "close", None)
+        if callable(close):
+            close()
+
+
+class _PinnedTransport(httpx.BaseTransport):
+    """One loopback HTTP/1.1 connection opened only on ``open``; never silently dials another listener."""
+
+    def __init__(self, host: str, port: int) -> None:
+        self._host = host
+        self._port = port
+        self._origin = httpcore.Origin(b"http", host.encode("ascii"), port)
+        self._backend = httpcore.SyncBackend()
+        self._stream: httpcore.NetworkStream | None = None
+        self._conn: httpcore.HTTP11Connection | None = None
+
+    def open(self, timeout: float) -> None:
+        self.disconnect()
+        try:
+            stream = self._backend.connect_tcp(self._host, self._port, timeout=timeout)
+        except _HTTPCORE_ERRORS as error:
+            raise _map_httpcore(error) from error
+        self._stream = stream
+        self._conn = httpcore.HTTP11Connection(self._origin, stream)
+
+    def is_alive(self) -> bool:
+        if self._conn is None or self._stream is None or not self._conn.is_available():
+            self.disconnect()
+            return False
+        try:
+            readable = bool(self._stream.get_extra_info("is_readable"))
+        except OSError:
+            self.disconnect()
+            return False
+        if readable:  # An idle keep-alive socket is readable only on peer FIN/RST or unexpected trailing bytes.
+            self.disconnect()
+            return False
+        return True
+
+    def disconnect(self) -> None:
+        conn, self._conn, self._stream = self._conn, None, None
+        if conn is not None:
+            with suppress(Exception):
+                conn.close()
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        conn = self._conn
+        if conn is None or conn.is_closed():
+            raise httpx.RemoteProtocolError("No open verified connection to the Voices listener.")
+        core = httpcore.Request(
+            method=request.method,
+            url=httpcore.URL(
+                scheme=request.url.raw_scheme,
+                host=request.url.raw_host,
+                port=request.url.port,
+                target=request.url.raw_path,
+            ),
+            headers=request.headers.raw,
+            content=cast(Iterable[bytes], request.stream),
+            extensions=request.extensions,
+        )
+        try:
+            response = conn.handle_request(core)
+        except _HTTPCORE_ERRORS as error:
+            self.disconnect()
+            raise _map_httpcore(error) from error
+        except BaseException:
+            self.disconnect()
+            raise
+        return httpx.Response(
+            status_code=response.status,
+            headers=response.headers,
+            stream=_Stream(response.stream, self.disconnect),
+            extensions=cast(MutableMapping[str, Any], response.extensions),
+        )
+
+    def close(self) -> None:
+        """Keep the pinned TCP connection open across ``httpx.Client`` scopes; ``ServiceClient.close`` ends it."""
+
+
+def _map_httpcore(error: Exception) -> httpx.HTTPError:
+    mapping: tuple[tuple[type[Exception], type[httpx.HTTPError]], ...] = (
+        (httpcore.ConnectTimeout, httpx.ConnectTimeout),
+        (httpcore.ConnectError, httpx.ConnectError),
+        (httpcore.ReadTimeout, httpx.ReadTimeout),
+        (httpcore.WriteTimeout, httpx.WriteTimeout),
+        (httpcore.ReadError, httpx.ReadError),
+        (httpcore.WriteError, httpx.WriteError),
+        (httpcore.RemoteProtocolError, httpx.RemoteProtocolError),
+        (httpcore.LocalProtocolError, httpx.LocalProtocolError),
+    )
+    for source, target in mapping:
+        if isinstance(error, source):
+            return target(str(error))
+    return httpx.HTTPError(str(error))
+
+
 class ServiceClient:
     """Requests to the listener on 127.0.0.1:``port`` (the DGX Spark service's unless given) of a ``home``;
     ``transport`` replaces the network in tests."""
@@ -57,11 +184,28 @@ class ServiceClient:
         timeout: float = TIMEOUT,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
-        self.base_url = f"http://{LISTEN_HOST}:{places.PORT if port is None else port}"
+        self._port = places.PORT if port is None else port
+        self.base_url = f"http://{LISTEN_HOST}:{self._port}"
         self.home: Home = home
         self._timeout = timeout
         self._transport = transport
+        self._pinned = _PinnedTransport(LISTEN_HOST, self._port) if transport is None else None
         self._first: ServiceView | None = None  # What answered this client's first connect.
+
+    def close(self) -> None:
+        """Close any pinned loopback connection."""
+        if self._pinned is not None:
+            self._pinned.disconnect()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_ignored: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        with suppress(Exception):
+            self.close()
 
     @property
     def not_running(self) -> str:
@@ -79,10 +223,58 @@ class ServiceClient:
         return self._view(self.request("POST", "/api/service/release"))
 
     def connect(self) -> ServiceView:
-        """Read the service and refuse one that runs other Voices source than this command; after this client's
-        first connect, also one that keeps another library or outputs folder: the listener changed, and a request
-        meant for the first one must not reach it."""
-        view = self.service()
+        """Identify the listener on one TCP connection and keep that connection bound for follow-up requests.
+
+        Refuses a listener running other Voices source than this command; after this client's first connect, also one
+        keeping another library or outputs folder. If the bound connection later closes, :meth:`request` re-identifies
+        on a fresh connection before sending anything.
+        """
+        if self._pinned is not None:
+            self._open_pinned(self._timeout)
+        try:
+            view = self._view(self._send("GET", "/api/service", timeout=self._timeout))
+            self._verify_identity(view)
+        except BaseException:
+            self.close()
+            raise
+        self._first = self._first or view
+        return view
+
+    def request(self, method: Method, path: str, *, timeout: float | None = None, **sent: object) -> httpx.Response:
+        """Send one request (``sent``: httpx's ``params``, ``json``, ``data``, ``files``); return a 2xx answer.
+
+        Nothing reached the listener: :class:`ServiceNotRunningError`. It may have: :class:`LostConnection`, which
+        is also a server error that is no Voices refusal (a listener stopping as its service restarts answers an
+        open request so). The listener refused: the product error it names.
+        """
+        if self._pinned is None:
+            return self._send(method, path, timeout=timeout, **sent)
+        if self._first is None:
+            self._open_pinned(self._timeout if timeout is None else timeout)
+            try:
+                return self._send(method, path, timeout=timeout, **sent)
+            finally:
+                self._pinned.disconnect()
+        if not self._pinned.is_alive():
+            self.connect()
+            if not self._pinned.is_alive():
+                self._pinned.disconnect()
+                raise ServiceControlError(
+                    f"The Voices listener on {self.base_url} closed the connection after identifying itself, so this "
+                    "command sent it nothing."
+                )
+        return self._send(method, path, timeout=timeout, **sent)
+
+    def _open_pinned(self, timeout: float) -> None:
+        assert self._pinned is not None
+        try:
+            self._pinned.open(timeout)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as error:
+            raise ServiceNotRunningError(self.not_running) from error
+        except httpx.HTTPError as error:
+            raise self._lost(str(error)) from error
+
+    def _verify_identity(self, view: ServiceView) -> None:
         version, source = voices.__version__, source_sha256(Path(voices.__file__).parent)
         if (view.version, view.source_sha256) != (version, source):
             what = "The Voices service" if self.home == "spark" else f"The Voices Studio on {self.base_url}"
@@ -96,22 +288,15 @@ class ServiceClient:
                 f"Another Voices now answers on {self.base_url}: it keeps the library {view.library} and the outputs "
                 f"{view.outputs}, not {first.library} and {first.outputs}, so this command sent it nothing."
             )
-        self._first = first or view
-        return view
 
-    def request(self, method: Method, path: str, *, timeout: float | None = None, **sent: object) -> httpx.Response:
-        """Send one request (``sent``: httpx's ``params``, ``json``, ``data``, ``files``); return a 2xx answer.
-
-        Nothing reached the listener: :class:`ServiceNotRunningError`. It may have: :class:`LostConnection`, which
-        is also a server error that is no Voices refusal (a listener stopping as its service restarts answers an
-        open request so). The listener refused: the product error it names.
-        """
+    def _send(self, method: Method, path: str, *, timeout: float | None = None, **sent: object) -> httpx.Response:
+        transport = self._pinned if self._pinned is not None else self._transport
         try:
             with httpx.Client(
                 base_url=self.base_url,
                 timeout=self._timeout if timeout is None else timeout,
                 trust_env=False,
-                transport=self._transport,
+                transport=transport,
             ) as client:
                 response = client.request(method, path, **sent)  # pyright: ignore[reportArgumentType]
         except (httpx.ConnectError, httpx.ConnectTimeout) as error:
@@ -124,6 +309,7 @@ class ServiceClient:
             payload = EdgeErrorPayload.model_validate_json(response.content)
         except ValidationError:
             if response.is_server_error:
+                self.close()
                 raise self._lost(f"it answered {response.status_code}") from None
             answered = f"The Voices listener on {self.base_url} answered {response.status_code}."
             raise ServiceControlError(answered) from None

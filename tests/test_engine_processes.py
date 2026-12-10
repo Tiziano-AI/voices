@@ -98,3 +98,38 @@ def test_this_interpreters_real_venv_and_pip_install_exactly_a_lock_and_refuse_a
         [str(done.report.python), "-I", "-c", "import demo_pkg; print(demo_pkg.VALUE)"], {}, tmp_path, 30
     )
     assert ran == Ran(0, "1\n", "")
+
+
+def test_real_pip_ignores_global_find_links_under_installer_environment(tmp_path):
+    """Even with ``--isolated --no-index``, pip reads global config unless ``PIP_CONFIG_FILE=/dev/null`` is set."""
+    probe_venv = tmp_path / "venv"
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(mode=0o700)
+    env = engine_install.installer_environment(scratch)
+    assert env["PIP_CONFIG_FILE"] == os.devnull
+    created = run_installer([str(PYTHON), "-I", "-m", "venv", str(probe_venv)], env, scratch, 60)
+    assert created.status == 0, created.stderr
+    global_cfg = tmp_path / "global-pip.conf"
+    global_cfg.write_text("[global]\nfind-links = https://example.invalid/wheels\n")
+    script = (
+        "import json, sys\n"
+        "from pip._internal import configuration\n"
+        "from pip._internal.commands.install import InstallCommand\n"
+        "configuration.get_configuration_files = lambda: {\n"
+        "    configuration.Kind.GLOBAL: [sys.argv[1]],\n"
+        "    configuration.Kind.USER: [],\n"
+        "    configuration.Kind.SITE: [],\n"
+        "}\n"
+        "opts, _ = InstallCommand('install', 'd').parse_args(\n"
+        "    ['--isolated', '--no-index', '--find-links', sys.argv[2]]\n"
+        ")\n"
+        "print(json.dumps(opts.find_links))\n"
+    )
+    ran = run_installer(
+        [str(probe_venv / "bin" / "python"), "-I", "-c", script, str(global_cfg), str(tmp_path / "wheels")],
+        env,
+        scratch,
+        30,
+    )
+    assert ran.status == 0, ran.stderr
+    assert ran.stdout.strip() == f'["{tmp_path / "wheels"}"]'

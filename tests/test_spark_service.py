@@ -37,6 +37,8 @@ HOST_WAITS = "The shared LLM is restoring."
 def test_the_service_settles_an_old_grant_first_retrying_each_wait_in_process_and_only_then_listens(rig: Rig):
     old = record_grant(rig)
     rig.host.inject("release", slot_host.wait("host_changing", HOST_WAITS), slot_host.wait("gpu_in_use", HOST_WAITS))
+    released: list[float] = []
+    rig.on_call(lambda call: released.append(rig.clock.now()) if call["operation"] == "release" else None)
     at_listen: list[list[str]] = []
     jobs: list[dict[str, object]] = []
 
@@ -51,8 +53,8 @@ def test_the_service_settles_an_old_grant_first_retrying_each_wait_in_process_an
     assert service.stages[:4] == ["settling", "settling", "settling", "starting"]
     assert service.stages[4:] == ["serving", "stopping"]
     assert HOST_WAITS in service.said[1][1]
-    mine = [seconds for name, seconds in rig.clock.waits if name == threading.current_thread().name]
-    assert mine[:2] == [SETTINGS.release_every] * 2  # Each wait was retried at the release cadence, not an exit.
+    every = SETTINGS.release_every  # Each wait was retried at the release cadence, not an exit.
+    assert released[:3] == [released[0], released[0] + every, released[0] + 2 * every]
     (job,) = jobs
     assert job["state"] == "done", job
     assert [event["event"] for event in rig.engine_events()][:3] == ["imported", "opened", "load"]

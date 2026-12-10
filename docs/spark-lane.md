@@ -37,7 +37,8 @@ holds the job's side; its base `LaneHold` (`voices.spark.lane_hold`) keeps the g
 The steps of one `ensure_worker(attempt)`, each one only after the one before:
 
 1. While `settling`: end any worker not yet reaped, then release once; unless confirmed, the release goes again
-   10 s later, or 0.25 s later while a handover notice is live or a step aside is under way. The job shows the
+   10 s later, or 0.25 s later while a handover notice is live (the first within `notice_every` of the notice)
+   or a step aside is under way. The job shows the
    handover (`dgx_handover`), the step aside (`stepping_aside`) or the host's words (`grant_unsettled`). No grant
    is recorded and no worker starts meanwhile.
    While the handover notice cannot be validated, the job shows `dgx_handover` with the fault, and nothing is
@@ -59,7 +60,7 @@ The steps of one `ensure_worker(attempt)`, each one only after the one before:
    - `admit`: open the barrier; the worker's `ready` gives the results' runtime identity.
    - `wait` `host_changing` with no live notice for the grant (and none that cannot be read): the bind goes again
      every 2 s while the next would go within 10 s of the first (6 binds at most), the worker still behind its
-     barrier.
+     barrier; a notice read meanwhile that closes dispatch sends no other bind.
    - Any other answer, or the last `host_changing`: the worker is ended and reaped behind its barrier, then the
      grant is released; a `refuse` fails the job, anything else waits 10 to 20 s and asks with a new grant.
 6. Before each load, `MemAvailable` must hold that role's load peak and the floor. If not, the worker is ended
@@ -77,7 +78,15 @@ The steps of one `ensure_worker(attempt)`, each one only after the one before:
 - No worker starts before a validated `admit` of a cold `reserve`; its barrier opens only on a validated bind
   `admit`.
 - A started worker is ended and reaped, its whole process group, before any release; a worker that cannot be
-  reaped keeps the grant recorded (`WorkerExitAmbiguousError`) and nothing new starts.
+  reaped keeps the grant recorded (`WorkerExitAmbiguousError`) and nothing new starts until a stop reaps it. That
+  holds from its hello on: when `spawn` raises it, the lane keeps the error's `stop`.
+- What an exchange established (the bind, the roles loaded, the runtime identity) belongs to the worker that
+  answered: a new worker starts with none, and an open or load answered just as its worker is stopped counts for
+  nothing.
+- No wait on the turn goes longer than `notice_every` without reading the notice; a read that closes dispatch
+  ends it.
+- A job whose wait cannot be shown (`attempt.wait` raises) leaves the lane as it can go on from: a grant asked for
+  is settled, a worker not yet open is reaped before the release, an open one stays.
 - An unclear reply never admits and never settles.
 - After any wait or memory release the next ask comes 10 to 20 s later, drawn afresh each time, never growing.
 - `status` is read only on the lane's turn, never beside a reserve: after a `gpu_in_use` wait, after each load and
@@ -100,17 +109,19 @@ One mutex, the turn, lets one thread act on the grant and the worker at a time:
 - While the worker opens, loads or answers a call, a watcher thread polls the cancel every 0.1 s and reads memory
   every second, in real time. A cancel, a new OOM kill, pages swapped out or `MemAvailable` below the floor end
   the worker's process group at once. A cancelled job gets `EngineStoppedError`; memory pressure gets
-  `LaneInterruption("memory_short")` and the stage runs again after the cadence. An answer that arrived before
-  the stop stands. A worker that exits by itself fails the job with how it ended, unless memory shows the kernel
-  ended it or it ended on a SIGTERM from outside Voices (a systemd stop of the control group): then the job is
-  requeued `service_restarted`.
+  `LaneInterruption("memory_short")` and the stage runs again after the cadence. A call's answer that arrived
+  before the stop stands, and a memory stop still delays the next ask; an open or load does not, and the next
+  attempt starts a new worker. A worker that exits by itself fails the job with how it ended, unless memory shows
+  the kernel ended it or it ended on a SIGTERM from outside Voices (a systemd stop of the control group): then the
+  job is requeued `service_restarted`.
 - `release_now()` lets an idle worker go at once, and a busy one once the queue is empty (`idle()`).
 
 `settle(stop, report)` is the [service's start](spark-service.md#start): it releases the recorded grant every 10 s
-until confirmed (every 0.25 s from its next try once a notice for it is live), passing the host's words to `report`
-after each try, and returns True, or False once `stop` is set. `stop()`, from the runner's close, ends the attempt
-in hand with `LaneInterruption("service_restarted")` and refuses every later one the same way. `close()` stops the
-keeper and the watchdog, ends the worker and tries one release; an unconfirmed record stays for the next start.
+until confirmed (every 0.25 s once a notice for it is live, the first within `notice_every`), passing the host's
+words to `report` after each try, and returns True, or False once `stop` is set. `stop()`, from the runner's close,
+ends the attempt in hand with `LaneInterruption("service_restarted")` and refuses every later one the same way.
+`close()` stops the keeper and the watchdog, ends the worker and tries one release; an unconfirmed record stays for
+the next start.
 
 ## Cadences and bounds
 
@@ -121,7 +132,7 @@ keeper and the watchdog, ends the worker and tries one release; an unconfirmed r
 | `release_every`, `release_soon` | 10 s, 0.25 s | Releases not confirmed; the second while a notice is live or for 35 s after stepping aside began. |
 | `quiet` | 180 s | An idle worker is kept this long after its last exchange. |
 | `status_every`, `hold_off` | 5 s, 35 s | Status reads while the worker idles or an ask is held off; the longest hold-off. |
-| `notice_every` | 1 s | The watchdog's reads of the handover notice. |
+| `notice_every` | 1 s | The watchdog's reads of the handover notice; the longest wait on the turn between reads. |
 | `open_within`, `load_within`, `call_within` | 120, 300, 600 s | Worker requests. |
 | `stop_within` | 10 s | Ending a worker: SIGTERM, its grace, SIGKILL, the reap. |
 | `watch_every`, `memory_every` | 0.1 s, 1 s | The watcher's polls. |
@@ -203,6 +214,8 @@ thread's waits real). Its lanes have no quiet period unless a test sets one. Cra
 | 17 to 20: lost and malformed replies | `test_spark_lane_replies.py` |
 | 21 to 26: cadence, memory, release cadence, settle after stop, unsettled start | `test_spark_lane_cadence.py` |
 | 27 to 33: stepping aside idle and busy, the hold-off's end and expiry, none after an ordinary release, no overlapping calls, statuses that say nothing; the quiet period and `release_now` | `test_spark_lane_step_aside.py` |
+| A worker that cannot be reaped as it starts; an open, load or call answered as its worker is stopped | `test_spark_lane_races.py` |
+| A notice while the lane waits to release, ask or bind; a wait that cannot be shown, at each point it is shown | `test_spark_lane_waits.py` |
 | 34 to 37: an older host, the private state root, the command and the worker as the service's child, old processes never signalled | `test_spark_service_host.py` |
 | A stop while waiting for the GPU; one full cycle through the test host's script run as a real child | `test_spark_lane_flow.py`, `test_lane_real_cli.py` |
 | Reading the notice and the status, the dispatch gate | `test_spark_handover.py` |

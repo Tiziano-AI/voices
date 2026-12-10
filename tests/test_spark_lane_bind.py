@@ -20,6 +20,8 @@ def opened_by(rig: Rig) -> list[int]:
 
 def test_a_bind_answered_host_changing_once_is_sent_again_and_the_barrier_opens_once(rig: Rig):
     rig.host.inject("bind", slot_host.wait(*WAIT_REASONS["yielding"]))
+    bound: list[float] = []
+    rig.on_call(lambda call: bound.append(rig.clock.now()) if call["operation"] == "bind" else None)
     reports = Reports()
     lane = rig.lane()
 
@@ -27,7 +29,7 @@ def test_a_bind_answered_host_changing_once_is_sent_again_and_the_barrier_opens_
 
     binds = rig.calls("bind")
     assert len(binds) == 2 and len(set(worker_pids(rig))) == 1
-    assert [seconds for _, seconds in rig.clock.waits] == [2.0]
+    assert bound[1] - bound[0] == 2.0
     assert opened_by(rig) == worker_pids(rig)[:1]
     assert [event["event"] for event in rig.engine_events()].count("opened") == 1
     said = f"Waiting while the DGX Spark gets its GPU ready. The DGX host says: {WAIT_REASONS['yielding'][1]}"

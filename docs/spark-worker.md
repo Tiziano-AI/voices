@@ -141,8 +141,9 @@ Anything else ends the worker and raises; nothing abnormal comes back as a reply
 | `WorkerExitAmbiguousError` | | By the deadline the worker still runs, or it has exited but something in its group is still alive; or something else in this process reaped it. Its `stop` tries again. |
 
 The lane releases a grant only once `status` is set, keeps the grant recorded and starts no other worker while an
-exit is ambiguous, and sends `open` only after a validated bind. The errors' messages are for a person, such as "The
-speech engine did not answer within 600 s, so Voices stopped it."
+exit is ambiguous (one `spawn` raises included, through the error's `stop`), and sends `open` only after a
+validated bind. The errors' messages are for a person, such as "The speech engine did not answer within 600 s, so
+Voices stopped it."
 
 ### Ending the whole group
 

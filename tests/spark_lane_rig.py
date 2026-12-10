@@ -2,8 +2,9 @@
 real worker children on the fake engines, scripted memory and a clock that moves only by the lane's own waits.
 
 The lane's cadences run on :class:`LaneClock`: each wait returns at once and adds its seconds, unless its event is
-already set, so a test reads when each ask, bind and release went out by that clock. Workers, the watcher's polls,
-the watchdog's notice reads and the turn still run in real time, and so do the waits of any thread a test names in
+already set, so a test reads when each ask, bind and release went out by that clock; ``LaneClock.at`` does something
+(publishes a notice, say) at the end of the first wait that reaches a given time. Workers, the watcher's polls, the
+watchdog's notice reads and the turn still run in real time, and so do the waits of any thread a test names in
 ``LaneClock.real``. The lane reads the notice by the host's clock, which moves only when a test moves it.
 """
 
@@ -31,6 +32,7 @@ from voices.spark.lane import SlotLane
 from voices.spark.lane_setup import LaneSettings, WorkerSetup
 from voices.spark.memory import GIB, MemoryReading
 from voices.spark.slot_cli import SlotCli
+from voices.spark.worker_process import MAIN
 
 BOOT = "0f1e2d3c-4b5a-4968-8778-695a4b3c2d1e"
 # No quiet period unless a test sets one: an idle worker goes at once. The watchdog reads the notice every 20 ms.
@@ -62,6 +64,7 @@ class LaneClock:
         self.waits: list[tuple[str, float]] = []
         self.real: set[str] = set()  # Threads whose waits block in real time, ended early by their event.
         self._lock = threading.Lock()
+        self._due: list[tuple[float, Callable[[], None]]] = []
 
     def now(self) -> float:
         with self._lock:
@@ -77,7 +80,16 @@ class LaneClock:
             return True
         with self._lock:
             self.time += max(0.0, seconds)
+            due = [action for when, action in self._due if when <= self.time]
+            self._due = [(when, action) for when, action in self._due if when > self.time]
+        for action in due:
+            action()
         return event.is_set()
+
+    def at(self, when: float, action: Callable[[], None]) -> None:
+        """Run ``action`` once, at the end of the first wait that brings the clock to ``when``."""
+        with self._lock:
+            self._due.append((when, action))
 
     def advance(self, seconds: float) -> None:
         with self._lock:
@@ -138,11 +150,11 @@ class Rig:
         lock = self.lock or self.take_lock()
         return Grants(self.state, lock, cli or self.host.cli(), boot_id=lambda: BOOT, sleep=lambda _seconds: None)
 
-    def setup(self, *, grace: float = 0.3) -> WorkerSetup:
+    def setup(self, *, grace: float = 0.3, main: Path = MAIN) -> WorkerSetup:
         assert self.lock is not None
         stderr = self._stderr.fileno()
-        return WorkerSetup(Path(sys.executable), self.root, self.hub, self.lock.fileno(), engines=FAKE_ENGINES,
-                           stderr=stderr, grace=grace)  # fmt: skip
+        return WorkerSetup(Path(sys.executable), self.root, self.hub, self.lock.fileno(), main=main,
+                           engines=FAKE_ENGINES, stderr=stderr, grace=grace)  # fmt: skip
 
     def notices(self) -> NoticeFile:
         """The host's handover notice, dated by the host's clock."""
@@ -155,16 +167,17 @@ class Rig:
         settings: LaneSettings = SETTINGS,
         ask_after: float = 13.0,
         grace: float = 0.3,
+        main: Path = MAIN,
     ) -> SlotLane:
         """A lane whose next ask after a wait comes ``ask_after`` seconds later; each draw's bounds are recorded.
-        ``grace`` is how long its workers get between SIGTERM and SIGKILL."""
+        ``grace`` is how long its workers get between SIGTERM and SIGKILL; ``main`` is the worker's program."""
         cli = cli or self.host.cli()
 
         def jitter(low: float, high: float) -> float:
             self.asks_after.append((low, high))
             return ask_after
 
-        grants, setup = self.grants(cli), self.setup(grace=grace)
+        grants, setup = self.grants(cli), self.setup(grace=grace, main=main)
         lane = SlotLane(cli, grants, setup, self.memory, clock=self.clock, settings=settings, jitter=jitter,
                         notices=self.notices())  # fmt: skip
         self.lanes.append(lane)

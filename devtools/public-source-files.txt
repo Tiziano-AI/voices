@@ -260,8 +260,10 @@ tests/test_spark_lane_cadence.py
 tests/test_spark_lane_crash.py
 tests/test_spark_lane_flow.py
 tests/test_spark_lane_handover.py
+tests/test_spark_lane_races.py
 tests/test_spark_lane_replies.py
 tests/test_spark_lane_step_aside.py
+tests/test_spark_lane_waits.py
 tests/test_spark_memory.py
 tests/test_spark_service.py
 tests/test_spark_service_host.py

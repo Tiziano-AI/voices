@@ -4,6 +4,7 @@ busy one after its current call, and no ask follows until that studio holds the 
 release holds nothing off; a status that does not say so changes nothing; no two ``gpu-slot`` calls ever overlap."""
 
 import sys
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -115,6 +116,8 @@ def test_case_30_without_that_studio_holding_the_gpu_the_hold_off_ends_after_35_
 
     assert statuses[:7] == [released + 5.0 * n for n in range(7)]
     assert reserves[0] == released + 35.0 and lane.phase == "bound"
+    turn = [seconds for name, seconds in rig.clock.waits if name == threading.current_thread().name]
+    assert max(turn) <= SETTINGS.notice_every  # The hold-off reads the notice as often as every wait on the turn.
 
 
 @pytest.mark.parametrize("how", ["quiet_period", "release_now"])

@@ -72,6 +72,7 @@ class LaneHold:
         if self._record is not None:
             self._gate.hold(self._record.grant)  # An earlier service's: a notice for it hurries its release.
         self._worker: WorkerProcess | None = None
+        self._unreaped: Callable[[float], int] | None = None  # The stop of a worker that never said hello, not reaped.
         self._loaded: set[Role] = set()
         self._runtime: RuntimeIdentity | None = None
         self._next_ask = float("-inf")
@@ -100,7 +101,8 @@ class LaneHold:
 
     @property
     def runtime(self) -> RuntimeIdentity:
-        """The identity of the worker opened last: the one whose answer the call under way reads."""
+        """The identity of the worker that gave the call under way its answers, which stand even once that worker is
+        gone; a worker has none until it is open, and a new one replaces it."""
         if self._runtime is None:
             raise RuntimeError("The lane has no open worker.")
         return self._runtime
@@ -121,16 +123,20 @@ class LaneHold:
 
     def settle(self, stop: threading.Event, report: Callable[[str], None] | None = None) -> bool:
         """Give back a grant an earlier service recorded, before this one serves: release it until the host
-        confirms, however long it answers ``wait``, every ``release_every`` seconds (every ``release_soon`` while a
-        handover notice for it is live), telling ``report`` why after each try that did not settle it. False once
-        ``stop`` is set."""
+        confirms, however long it answers ``wait``, every ``release_every`` seconds (every ``release_soon`` once a
+        handover notice for it is live, read while it waits), telling ``report`` why after each try that did not
+        settle it. False once ``stop`` is set."""
         self._start()
         with self._mutex:
             while not self._settle():
                 if report is not None:
                     report(self._unsettled)
-                if self._clock.wait(stop, self._release_due() - self._clock.now()):
-                    return False
+                while True:  # Until the next try is due: a notice read meanwhile brings it forward.
+                    due = self._release_due()
+                    if self._rest(stop, due):
+                        return False
+                    if self._clock.now() >= due:
+                        break
             return True
 
     def stop(self) -> None:
@@ -225,13 +231,18 @@ class LaneHold:
         return self._tried + (self._settings.release_soon if soon else self._settings.release_every)
 
     def _end_worker(self) -> None:
-        """End and reap the worker, by a handover's deadline while it lies ahead; raise
-        :class:`WorkerExitAmbiguousError`, keeping it, if it cannot be reaped."""
-        worker = self._worker
-        if worker is not None:
-            drain, now = self._gate.drain, time.monotonic()
-            deadline = None if drain is None else drain.deadline
-            worker.stop(deadline if deadline is not None and deadline > now else now + self._settings.stop_within)
+        """End and reap the worker, or one that never said hello, by a handover's deadline while it lies ahead;
+        raise :class:`WorkerExitAmbiguousError`, keeping it, if it cannot be reaped."""
+        if self._worker is None and self._unreaped is None:
+            return
+        drain, now = self._gate.drain, time.monotonic()
+        deadline = None if drain is None else drain.deadline
+        until = deadline if deadline is not None and deadline > now else now + self._settings.stop_within
+        if self._unreaped is not None:
+            self._unreaped(until)
+            self._unreaped = None
+        if self._worker is not None:
+            self._worker.stop(until)
             self._serve(None)
 
     def _drop_worker(self) -> None:
@@ -243,41 +254,12 @@ class LaneHold:
             self._serve(None)
 
     def _serve(self, worker: WorkerProcess | None) -> None:
+        """Hold a new worker, which has loaded nothing and is not open yet, or None once the last is reaped."""
+        if worker is not None:
+            self._loaded.clear()
+            self._runtime = None
         self._worker = worker
         self._gate.serve(worker)
-
-    def _cadence(self, code: WaitCode, text: str, holder: str | None) -> None:
-        """After any wait or memory release the next ask comes 10 to 20 s later, never sooner and never growing."""
-        low, high = self._settings.ask_after
-        self._waiting = (code, text, holder)
-        self._next_ask = self._clock.now() + self._jitter(low, high)
-
-    def _settling(self) -> tuple[WaitCode, str, str | None]:
-        """What a job waiting on a release reads: the handover or the step aside under way, else the host's words."""
-        drain = self._gate.drain
-        if drain is None:
-            return "grant_unsettled", self._unsettled, None
-        return drain.code, drain.text, drain.holder
-
-    def _requeue(self) -> LaneInterruption:
-        """Why an attempt goes back to the queue before its call: a drain or notice fault, else the last wait."""
-        why = self._gate.closed()
-        if why is not None:
-            return self._interruption(why)
-        code, text, holder = self._waiting
-        return LaneInterruption(code, text or said.REQUEUED, holder)
-
-    def _interruption(self, why: Drain | NoticeFault) -> LaneInterruption:
-        if isinstance(why, Drain):
-            return LaneInterruption(why.code, why.text, why.holder)
-        return LaneInterruption("dgx_handover", said.notice_fault(self._notices.path, why.why))
-
-    def _ready_for(self, roles: frozenset[Role]) -> bool:
-        return self._phase == "bound" and roles <= self._loaded and self._gate.closed() is None
-
-    def _grant(self) -> str:
-        assert self._record is not None
-        return self._record.grant
 
     # The turn, the keeper and the watchdog.
 
@@ -310,9 +292,18 @@ class LaneHold:
             if self._phase == "settling" or self._gate.drain is not None:
                 self._kick()  # After the turn is free, so the keeper can take it.
 
-    def _pause(self, attempt: Attempt, seconds: float) -> None:
-        if self._clock.wait(attempt.cancelled, seconds):
-            raise EngineStoppedError(said.CANCELLED_WAITING)
+    def _rest(self, event: threading.Event, until: float) -> bool:
+        """Wait on the turn until ``until`` (the lane's clock), reading the handover notice at least every
+        ``notice_every`` seconds; a read that opens or closes dispatch (a handover begins) ends the wait early, for
+        the caller to look again. True once ``event`` is set."""
+        closed = self._gate.closed()
+        while (left := until - self._clock.now()) > 0:
+            if self._clock.wait(event, min(left, self._settings.notice_every)):
+                return True
+            self._look()
+            if self._gate.closed() != closed:
+                break
+        return event.is_set()
 
     def _start(self) -> None:
         """Start the watchdog once: until ``close`` it reads the handover notice every ``notice_every`` seconds."""

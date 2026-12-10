@@ -21,8 +21,9 @@ from voices.domain.errors import (
     WorkerGoneError,
 )
 from voices.jobs.lane import Attempt, LaneInterruption
+from voices.jobs.model import WaitCode
 from voices.spark import lane_setup as said
-from voices.spark.handover import DispatchClosed, Drain, HoldOff, NoticeFault, holds
+from voices.spark.handover import DispatchClosed, Drain, HaltKind, HoldOff, NoticeFault, holds
 from voices.spark.lane_hold import LaneHold
 from voices.spark.lane_setup import worker_identity
 from voices.spark.lane_watch import Watch
@@ -77,7 +78,7 @@ class SlotLane(LaneHold):
             raise RuntimeError("Worker requests run only inside a lane call.")
         if worker is None or self._phase != "bound":
             raise self._requeue()
-        reply = self._exchange(attempt, lambda: worker.request(frame, self._settings.call_within))
+        reply = self._exchange(attempt, lambda: worker.request(frame, self._settings.call_within), stands=True)
         self._check_waiters()
         return reply
 
@@ -92,23 +93,23 @@ class SlotLane(LaneHold):
         now, fault = self._clock.now(), self._gate.fault
         if self._phase == "settling":
             due = self._release_due()
-            if now < due:  # Looked at again within notice_every: a handover hurries the next release.
+            if now < due:  # Every wait on the turn reads the notice: a handover hurries the next release.
                 attempt.wait(*self._settling())
-                self._pause(attempt, min(due - now, self._settings.notice_every))
+                self._pause(attempt, due)
             else:
                 self._settle()
         elif fault is not None:  # Nothing new is asked, started or loaded until the notice can be read.
             attempt.wait("dgx_handover", said.notice_fault(self._notices.path, fault.why))
-            self._pause(attempt, self._settings.notice_every)
+            self._pause(attempt, now + self._settings.notice_every)
         elif self._phase == "bound":
             missing = attempt.roles - self._loaded
             if missing:  # With none missing, the worker is ready once this step's look found the gate open.
                 self._load(attempt, min(missing, key=ROLES.index))
         elif self._hold is not None:
             self._holding_off(attempt, self._hold)
-        elif now < self._next_ask:
+        elif now < self._next_ask:  # A notice for a grant admitted without a clear answer ends this wait.
             attempt.wait(*self._waiting)
-            self._pause(attempt, self._next_ask - now)
+            self._pause(attempt, self._next_ask)
         else:
             self._ask(attempt)
 
@@ -152,9 +153,13 @@ class SlotLane(LaneHold):
                 self._settle()
                 return
             attempt.wait("loading_model", said.STARTING)
-            self._serve(self._setup.start())
-            assert self._worker is not None
-            self._bind(attempt, self._worker)
+            try:
+                worker = self._setup.start()
+            except WorkerExitAmbiguousError as error:
+                self._unreaped = error.stop  # Its child may live: nothing is released or started until it is reaped.
+                raise
+            self._serve(worker)
+            self._bind(attempt, worker)
         except BaseException:
             self._drop_worker()
             raise
@@ -163,9 +168,9 @@ class SlotLane(LaneHold):
         grant, began = self._grant(), self._clock.now()
         while True:
             answer = self._cli.bind(grant, worker.pid)
+            self._look()
             if isinstance(answer, Admit):
                 break
-            self._look()
             if (
                 isinstance(answer, Wait)
                 and answer.code == "host_changing"
@@ -173,8 +178,9 @@ class SlotLane(LaneHold):
                 and self._clock.now() + self._settings.bind_every <= began + self._settings.bind_within
             ):  # The host is changing hands, not reclaiming this grant: the bind goes again, the barrier stays shut.
                 attempt.wait("slot_wait", said.slot_wait(answer, None))
-                if not self._clock.wait(attempt.cancelled, self._settings.bind_every):
-                    continue
+                waited = self._rest(attempt.cancelled, self._clock.now() + self._settings.bind_every)
+                if not waited and self._gate.closed() is None:
+                    continue  # Unless a notice read meanwhile closed dispatch: then no bind goes again.
             self._drop_worker()  # Killed and reaped, still behind its barrier, before anything is released.
             self._end_worker()
             if attempt.cancelled.is_set():
@@ -187,10 +193,9 @@ class SlotLane(LaneHold):
             return
         while isinstance(fault := self._gate.closed(), NoticeFault):  # Bound, behind its barrier, until readable.
             attempt.wait("dgx_handover", said.notice_fault(self._notices.path, fault.why))
-            self._pause(attempt, self._settings.notice_every)
-            self._look()
+            self._pause(attempt, self._clock.now() + self._settings.notice_every)
         ready = self._exchange(attempt, lambda: worker.open(grant, self._settings.open_within))
-        self._runtime = worker_identity(worker.hello, ready)
+        self._runtime = worker_identity(worker.hello, ready)  # Only for a worker still held: see _exchange.
         self._phase = "bound"
 
     def _load(self, attempt: Attempt, role: Role) -> None:
@@ -207,7 +212,7 @@ class SlotLane(LaneHold):
         reply = self._exchange(attempt, lambda: worker.request(self._setup.load(role), self._settings.load_within))
         if reply["ok"] is not True:
             raise GenerationError(f"The speech engine could not load {said.model(role)}: {reply['message']}")
-        self._loaded.add(role)
+        self._loaded.add(role)  # Of the worker still held; a new one starts with none (_serve).
         self._check_waiters()
 
     def _holding_off(self, attempt: Attempt, hold: HoldOff) -> None:
@@ -222,7 +227,7 @@ class SlotLane(LaneHold):
             self._hold = None
             return
         attempt.wait("stepping_aside", said.holding_off(hold.studio, self._settings.hold_off), hold.studio)
-        self._pause(attempt, min(hold.until, self._next_status) - now)
+        self._pause(attempt, min(hold.until, self._next_status))
 
     def _holder(self, answer: Wait | SlotUncertain) -> str | None:
         """Who holds the GPU, read once after the host said it is in use; never beside a reserve."""
@@ -231,11 +236,54 @@ class SlotLane(LaneHold):
         status = self._cli.status()
         return status.owner if isinstance(status, SlotStatus) and status.state == "busy" else None
 
+    # What the job reads while it waits, and whether the worker can serve it.
+
+    def _cadence(self, code: WaitCode, text: str, holder: str | None) -> None:
+        """After any wait or memory release the next ask comes 10 to 20 s later, never sooner and never growing."""
+        low, high = self._settings.ask_after
+        self._waiting = (code, text, holder)
+        self._next_ask = self._clock.now() + self._jitter(low, high)
+
+    def _settling(self) -> tuple[WaitCode, str, str | None]:
+        """What a job waiting on a release reads: the handover or the step aside under way, else the host's words."""
+        drain = self._gate.drain
+        if drain is None:
+            return "grant_unsettled", self._unsettled, None
+        return drain.code, drain.text, drain.holder
+
+    def _requeue(self) -> LaneInterruption:
+        """Why an attempt goes back to the queue before its call: a drain or notice fault, else the last wait."""
+        why = self._gate.closed()
+        if why is not None:
+            return self._interruption(why)
+        code, text, holder = self._waiting
+        return LaneInterruption(code, text or said.REQUEUED, holder)
+
+    def _interruption(self, why: Drain | NoticeFault) -> LaneInterruption:
+        if isinstance(why, Drain):
+            return LaneInterruption(why.code, why.text, why.holder)
+        return LaneInterruption("dgx_handover", said.notice_fault(self._notices.path, why.why))
+
+    def _ready_for(self, roles: frozenset[Role]) -> bool:
+        return self._phase == "bound" and roles <= self._loaded and self._gate.closed() is None
+
+    def _grant(self) -> str:
+        assert self._record is not None
+        return self._record.grant
+
+    def _pause(self, attempt: Attempt, until: float) -> None:
+        if self._rest(attempt.cancelled, until):
+            raise EngineStoppedError(said.CANCELLED_WAITING)
+
     # One exchange with the worker, watched.
 
-    def _exchange[T](self, attempt: Attempt, send: Callable[[], T]) -> T:
+    def _exchange[T](self, attempt: Attempt, send: Callable[[], T], *, stands: bool = False) -> T:
         """Send one exchange through the dispatch gate, watched; raise :class:`LaneInterruption` when the gate is
-        closed, or the watch ended the worker for a reason outside the job."""
+        closed, or the watch ended the worker for a reason outside the job.
+
+        An answer that came just before the watch ended the worker stands only for a call (``stands``): an open or
+        a load is worth nothing without its worker, so the attempt ends as the watch's reason says and nothing is
+        said of the worker that went."""
         worker = self._worker
         assert worker is not None
         self._look()
@@ -254,7 +302,10 @@ class SlotLane(LaneHold):
                 raise
             raise ending from error
         if watch.halted is not None:
-            self._drop_worker()  # The answer came before the stop took the worker: it stands.
+            self._drop_worker()
+            ending = self._halted(attempt, *watch.halted)
+            if not stands:
+                raise ending
         self._last_used = self._clock.now()
         return result
 
@@ -265,19 +316,21 @@ class SlotLane(LaneHold):
 
         A SIGTERM from outside the service is a stop of the service's unit, which systemd sends to the worker and
         the service at once: the job goes back to the queue as it would at the restart that follows."""
-        halted = watch.halted
-        if attempt.cancelled.is_set() or (halted is not None and halted[0] == "cancelled"):
+        if watch.halted is not None:
+            return self._halted(attempt, *watch.halted)
+        if attempt.cancelled.is_set():
             return EngineStoppedError(said.CANCELLED_RUNNING)
-        if halted is not None and halted[0] == "handover":
-            return LaneInterruption("dgx_handover", halted[1])
-        if halted is None and isinstance(error, WorkerGoneError) and (error.ending, error.status) == TERMINATED:
+        if isinstance(error, WorkerGoneError) and (error.ending, error.status) == TERMINATED:
             return LaneInterruption("service_restarted", said.TERMINATED)
-        if halted is not None:
-            text = halted[1]
-        else:
-            why = watch.pressure()  # The kernel may have ended it for memory.
-            if why is None:
-                return None
-            text = said.pressured(why)
+        why = watch.pressure()  # The kernel may have ended it for memory.
+        return None if why is None else self._halted(attempt, "memory", said.pressured(why))
+
+    def _halted(self, attempt: Attempt, kind: HaltKind, text: str) -> Exception:
+        """What the job hears when the lane ended its worker: a cancel, a handover, or memory pressure, which counts
+        as a wait before the next ask."""
+        if kind == "cancelled" or attempt.cancelled.is_set():
+            return EngineStoppedError(said.CANCELLED_RUNNING)
+        if kind == "handover":
+            return LaneInterruption("dgx_handover", text)
         self._cadence("memory_short", text, None)
         return LaneInterruption("memory_short", text)

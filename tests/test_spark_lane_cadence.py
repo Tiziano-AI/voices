@@ -197,15 +197,16 @@ def test_the_start_of_service_settle_waits_without_end_and_stops_only_when_asked
     rig.host.inject("release", *[slot_host.wait(*WAIT_REASONS["custody"])] * 3)
     lane = rig.lane()
     stop = threading.Event()
+    released = times_of(rig, "release")
 
     def stop_after_two(call: dict[str, object]) -> None:
         if call["operation"] == "release" and len(rig.calls("release")) == 2:
             stop.set()
 
-    rig.host.after_call = stop_after_two
+    rig.on_call(stop_after_two)
     assert lane.settle(stop) is False
     assert rig.recorded() and rig.calls("reserve") == []
-    rig.host.after_call = None
     assert lane.settle(threading.Event()) is True
     assert not rig.recorded() and len(rig.calls("release")) == 4
-    assert [seconds for name, seconds in rig.clock.waits if name == threading.current_thread().name] == [10.0] * 3
+    start = released[0]  # The second settle tries at once, then every 10 s.
+    assert released == [start, start + 10.0, start + 10.0, start + 20.0]

@@ -14,7 +14,7 @@ SKILL_NAME = "voices-local-studio"
 SOURCE_ROOT = REPO_ROOT / "skills" / SKILL_NAME
 TARGET_ROOT = Path.home() / ".agents" / "skills" / SKILL_NAME
 REQUIRED_SKILL_DESCRIPTION = (
-    "Operate local Voices on this Mac: create/select/review voices, generate speech, "
+    "Operate local Voices on Apple Silicon Mac or DGX Spark: create/select/review voices, generate speech, "
     "transcribe an existing WAV, or align supplied text to audio. Not generic TTS/provider "
     "advice or skill-package authoring."
 )

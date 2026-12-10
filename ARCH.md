@@ -2,16 +2,16 @@
 
 ## Canonical product shape
 
-`voices` is a local-first studio with one durable voice library.
+`voices` is a local-first studio with one durable voice library across two native homes: Apple Silicon Mac (`voices ui`, in-process MLX) and DGX Spark (`voices.service`, isolated CUDA worker over `gpu-slot`).
 
-- Public/machine contract: `voices` CLI
-- Guided studio: `voices ui`
+- Public/machine contract: `voices` CLI (`--json` machine form)
+- Guided studio: `voices ui` (Mac) or `voices.service` (DGX Spark)
 - Library: `~/.voices`
-- Outputs: `./outputs`
+- Outputs: `./outputs` (Mac) or `~/.local/share/voices/outputs` (DGX Spark)
 
 The loop creates/imports a reference through `design`, `clone` or `record`, reviews it, auditions lines and exports WAV/JSON provenance.
 
-`voices.edge` owns the studio's HTTP listener on `127.0.0.1`, `web/` browser rendering, and `voices ui` launch. No hosted API or alternate persistence exists; a public hostname reaches the listener only through a local proxy that `--public-origin` names. Optional DGX compute reuses workflows/store over existing SSH, never replacing the product.
+`voices.edge` owns the loopback HTTP listener on `127.0.0.1`, `web/` browser rendering, and `voices ui` launch. No hosted API or alternate persistence exists; a public hostname reaches the listener only through a local proxy that `--public-origin` names. Legacy optional `--compute dgx` over SSH remains until Spark replaces it.
 
 ## Runtime compatibility and source contracts
 
@@ -46,9 +46,9 @@ Python manifests/lock and `web/package.json`/`web/pnpm-lock.yaml` own dependency
 | Audio adapter | `voices.adapter.ffmpeg_audio` | Owns import normalization, bounded upload decoding and FFmpeg microphone capture. |
 | Stores | `voices.store.{library_store,output_store,publication}` | Read and locate schema-v2 voices and renders; `publication` makes every write and delete. |
 | Workflows | `voices.workflow.{design_voice,clone_voice,synthesize_voice,align_speech,transcribe_speech}` | Own design, clone review/save (uploads via the bounded decoder), synthesis, supplied-text alignment, and independent audio-only recognition. |
-| Spark worker | `voices.spark_worker.{protocol,main,engines}`, `voices.spark.{engine_*,worker_{process,group,root}}` | The DGX Spark's one Torch process: stdlib-only, run by path on its [engine](docs/spark-engine.md), never importing Voices. [Worker](docs/spark-worker.md) owns its barrier, frames, files, exits, supervision. |
-| Spark GPU slot, lane | `voices.spark.{slot_cli,grant,memory,handover,lane*,worker_engine}` | One grant, one worker over `gpu-slot`: recorded before its ask, kept until `released`; `SlotUncertain` never admits or releases; the worker starts once admitted, is reaped before release. [Slot](docs/spark-slot.md), [lane](docs/spark-lane.md). |
-| Spark service | `voices.spark.{service*,unit,places,client,follow,remote,systemctl,doctor}`, `voices.cli_service` | A Spark's Studio, not `ui`: `voices serve` under systemd, settling any recorded grant first. [Service](docs/spark-service.md). |
+| Spark worker | `voices.spark_worker.{protocol,confine,main,engines}`, `voices.spark.{engine_*,worker_root}` | The DGX Spark's one Torch process: stdlib-only, run by path on its [engine](docs/spark-engine.md), self-confined in `C/worker-<grant>` with `PR_SET_NO_NEW_PRIVS` before `hello`, never importing Voices. [Worker](docs/spark-worker.md). |
+| Spark GPU slot, lane | `voices.spark.{slot_cli,grant,memory,lane_setup,worker_engine}`, `voices.spark.custody.*` | One grant, one worker in delegated cgroup2 over `gpu-slot`: `grant.json` before ask, live empty-cgroup proof + release-pending `settle.json` before release, read-only `status` reconciliation on recovery. [Slot](docs/spark-slot.md), [lane](docs/spark-lane.md). |
+| Spark service | `voices.spark.{service*,unit,places,client,follow,remote,systemctl,doctor}`, `voices.cli_service` | A Spark's Studio: `Type=notify` `voices serve` under systemd (`Delegate=yes`, `KillMode=mixed`, `WatchdogSec=30`, `ExecStopPost` settle). [Service](docs/spark-service.md). |
 | Jobs | `voices.jobs.{model,kind,stages,review,recognition,takes,store,book,*runner,lane,latch}` | Each home's one FIFO queue, one stage at a time on its `Engine` (on a Spark through a `Lane`). Speech references are captured at submit; each stage publishes once as `<job>.<stage>`, a kept take once per purpose. [Jobs](docs/jobs.md) owns states, cancel, takes and recovery. |
 | Operator skill | `skills/voices-local-studio` | One canonical skill for portable/Claude plugins and explicit standalone sync; dev/release proof stays in docs/devtools. |
 | Public archives | `devtools/export_public.py`, `devtools/public-source-files.txt` | Export only named regular blobs from HEAD, excluding history, local state, historical release records and unadmitted media. |
@@ -56,13 +56,7 @@ Python manifests/lock and `web/package.json`/`web/pnpm-lock.yaml` own dependency
 
 ## Operator skill package
 
-Root `plugin.json` and `.claude-plugin/plugin.json` discover the same
-`skills/voices-local-studio` package. It resolves the installed CLI through PATH
-and scripts relative to its host-provided root, not a personal checkout. The
-gate validates source independently of installed guidance; `devtools/sync_skill.py`
-owns explicit standalone parity/sync, including modes and metadata, ignoring
-regular `.DS_Store`. Plugin removal preserves CLI, models and user assets.
-`PLUGIN.md` and `devtools/README.md` own packaging and installation details.
+Root `plugin.json` and `.claude-plugin/plugin.json` discover `skills/voices-local-studio`, which resolves `voices` via PATH and runs relative to its host root. The gate validates source independently; `devtools/sync_skill.py` handles explicit standalone parity/sync, ignoring regular `.DS_Store`. Removal preserves CLI, models and user assets (`PLUGIN.md`, `devtools/README.md`).
 
 ## Persisted contracts
 
@@ -105,13 +99,11 @@ Sidecar names and `output_audio` must be matching canonical basenames. The outpu
 - `render --model-revision` pins a full 40-hex Base revision. `align` uses Qwen3-ForcedAligner for supplied-word times, never spoken-content verification. `transcribe` requires WAV, public language and explicit ASR revision, recognizing without supplied text. [Existing-audio inference](docs/audio-inference.md) owns their JSON fields, shared audio identity, validation, dependencies and claim limits.
 - Clone import is explicit: `clone review --audio ... --review-out review.json` writes review JSON plus normalized WAV; `clone save --review ... --id ... --name ...` is the only CLI step persisting an imported clone review.
 - `record` is interactive FFmpeg `avfoundation` microphone capture and saves a normal clone voice after transcript/playback review. `record plan` is the non-interactive script/timing/stop-rule read; JSON mode does not start capture.
-- `ui` is the studio on `127.0.0.1`. Its engine work runs as [jobs](docs/studio-jobs.md) kept across restarts, one Studio per library/outputs pair; board positions are ephemeral. Closing a panel or switching voice cancels its jobs; a publication under way finishes. Reconcile library state before replaying an interrupted save.
-- Browser state is split by owner: `useStudioController` composes bootstrap, selection, freshness and creation flows; `usePerformanceSession` owns stage preview/compare/export occurrences; `useAudioSession` owns playback and enters `playing` only after `HTMLAudioElement.play()` resolves; `useAuditionBoard` owns session-only performance cards, attempts, stale/render state, exports and positions; `useRecorder` owns microphone acquisition, capture, metering, timers and cleanup, consumed by `RecordPane`; `lib/jobs` and `useReviewJob` own job submit, watch and cancel; `studioControllerTypes` owns the envelope. `StudioShell` owns composition only: no network, audio, capture, or persistence decisions.
-- [Performance identity](docs/performance-identity.md) owns browser freshness, target coverage, attempt/export identity and preconditions.
-- Each recorder permission request has one capture identity. Reset/unmount invalidates it; a late stream is stopped before encoder/meter setup, and a late rejection cannot replace newer state. Cleanup detaches recorder callbacks, stops an active encoder, retires every track, and closes the audio context. The browser cannot dismiss a pending operating-system permission prompt.
-- `RecordPane` consumes captured bytes only after transcript review succeeds. Failure retains the same Blob for explicit review retry or download, without new capture. Reset/close discards that unsaved panel-local take; it is not crash recovery. Capture language/mode/script are locked while permission, capture or retained-take processing is active.
-- CLI `render` and studio **Render export** without a preview synthesize a new performance. **Save preview**, board **Save clip** and **Save compared clips** publish the auditioned take with its generation-time draft once; repeats, even after a restart, return that pair. A take no longer kept fails without resynthesis. Partial compare saves retain successful downloads and allow retry.
-- Human `list` renders `id`, `lang`, `source`, `desc` (empty: how to make a voice); `show` adds derived description/source/path fields.
+- `ui` serves the Mac studio on `127.0.0.1` (`voices.service` on Spark); engine work runs as [jobs](docs/studio-jobs.md) kept across restarts, one listener per library/outputs pair; board positions are ephemeral. Closing a panel or switching voice cancels its jobs; a publication under way finishes. Reconcile library state before replaying an interrupted save.
+- Browser hooks split ownership: `useStudioController` (bootstrap/selection/creation), `usePerformanceSession` (preview/compare/export), `useAudioSession` (`playing` only after `play()` resolves), `useAuditionBoard` (cards/attempts/freshness/exports), `useRecorder` (mic/metering/cleanup for `RecordPane`), `lib/jobs` & `useReviewJob` (job submit/watch/cancel), `studioControllerTypes` (envelope). `StudioShell` only composes.
+- [Performance identity](docs/performance-identity.md) owns freshness, coverage, attempt/export identity and preconditions.
+- Recorder requests carry one capture identity; reset/unmount invalidates late streams/rejections and stops tracks/context (cannot dismiss OS permission prompts). `RecordPane` keeps a failed-review Blob for explicit retry/download without re-recording; reset/close discards it.
+- CLI `render` and **Render export** synthesize new audio; **Save preview/clip/compared clips** publish the auditioned take once (retries reuse that pair; expired takes fail without resynthesis). Human `list` renders `id`, `lang`, `source`, `desc`; `show` adds derived fields.
 
 ## Canonical audio review path
 

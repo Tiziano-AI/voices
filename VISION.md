@@ -2,7 +2,7 @@
 
 ## Outcome
 
-`voices` is a local-first Apple Silicon voice studio for creating reusable reference voices, hearing real lines immediately, comparing options side by side, and exporting final speech. Mac MLX is the default compute; an explicitly selected internal DGX executor can provide complete results over existing authenticated SSH. Capture, normalization, library, review, playback and saving remain on Mac.
+`voices` is a local-first voice studio with two native homes — Apple Silicon Mac (in-process MLX and loopback `voices ui`) and DGX Spark (loopback `voices.service` with an isolated CUDA worker and cooperative `gpu-slot` custody) — for creating reusable reference voices, hearing real lines immediately, comparing options side by side, and exporting final speech. On Mac, an explicitly selected internal DGX executor remains available until Spark replaces it. Capture, normalization, library, review, playback and saving stay local to the chosen home.
 
 The library under `~/.voices` keeps reviewed references available for later work.
 

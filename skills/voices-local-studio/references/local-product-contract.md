@@ -11,13 +11,15 @@ Repository development commands are not an operating fallback. Report missing or
 
 ## Product shape
 
-`voices` is a local-first Apple Silicon voice studio built on Qwen3-TTS through
-MLX by default, with explicitly selected optional DGX compute.
+`voices` is a local-first voice studio with two native homes: Apple Silicon Mac
+(Qwen3-TTS through MLX, loopback `voices ui`) and DGX Spark (loopback
+`voices.service` with an isolated CUDA worker over `gpu-slot`). On Mac,
+explicitly selected optional DGX compute remains available until Spark replaces it.
 
 - Canonical public surface: CLI
-- Supporting edge: bundled FastAPI browser UI
+- Supporting edge: bundled FastAPI browser UI (`voices ui` on Mac; `voices.service` on DGX Spark)
 - Default voice library: `~/.voices`
-- Default output directory: `./outputs`
+- Default output directory: `./outputs` on Mac; `~/.local/share/voices/outputs` on DGX Spark
 
 Saved voices are reference assets, not trained models.
 
@@ -40,8 +42,11 @@ Saved voices are reference assets, not trained models.
 - `render`: write a WAV plus JSON sidecar; `--model-revision` accepts a full 40-hex Base SHA
 - `align`: estimate supplied-text word times from existing audio, with model revision/runtime and explicit non-verification semantics
 - `transcribe`: recognize an existing WAV with required public language and immutable ASR revision; return transcript and audio/model/runtime identity without capture, playback or library writes
-- `ui`: serve the bundled local browser UI
-- `compute inspect`, `compute collect`: inspect or collect one retained DGX invocation without resubmitting, saving a voice or publishing output
+- `ui`: serve the bundled local browser UI on Mac (refuses on DGX Spark, naming `voices service start`)
+- `service install|start|stop|status|settle|uninstall`, `release`: manage `voices.service` and release an idle GPU on DGX Spark (refuse on Mac)
+- `jobs show|wait|cancel <job_id>`: inspect, follow, or cancel a job on the Spark service or Mac Studio (`--port`)
+- `model fetch [--download]`, `engine install`: inspect/complete pinned checkpoints on either home; build the locked Spark speech engine offline
+- `compute inspect`, `compute collect`: inspect or collect one retained legacy remote DGX invocation without resubmitting, saving a voice or publishing output
 - `delete`: remove a saved voice; use `--dry-run` before destructive deletion
 
 Global `--compute dgx --dgx-host <existing-alias>` and optional

@@ -49,9 +49,11 @@ alignment jobs, counting everything such a job comes to hold: its captured files
 and an intent's WAV. A captured file no stage reads again is removed once its stage has ended. Before a new job, a
 take, a result or an intent is kept, the oldest ended jobs past the bounds go; past them a new job is refused with
 `job_queue_full`, a take or a result ends its job `failed` with `job_queue_full` before anything of it is kept, and
-an intent is refused, each in plain words. The room is reserved from that check until the record commits, and a job
-admitted but still being written counts too, so a submission and a finishing stage never take the same room. A job
-removed to make room before its 24 hours leaves its key's receipt: its key, its id and a repeat of its request get
+an intent is refused, each in plain words. The room and the 8 MiB receipt cap are reserved jointly from that check
+until commit (counting concurrent stage completions, take exports, remaining per-stage failure headroom and unsettled
+creates), so overlapping writes never exceed disk bounds or pin a finished job above what a receipt can hold. A job
+removed to make room before its 24 hours leaves its key's receipt (unreadable receipt files still count toward the
+receipt cap until expiry is established): its key, its id and a repeat of its request get
 the job as it ended (its takes gone, `stage_audio` 404) and nothing runs again. Ended jobs still go after 24 hours.
 
 A review, recognition or alignment upload is decoded within its request, in a

@@ -6,13 +6,14 @@
 Create reusable reference voices, review recordings, audition and compare real
 lines, and keep the exact performance you selected as WAV plus provenance.
 The package adds one skill, `voices-local-studio`, to an agent host with local
-shell access. The speech runtime is a separate installation on your Mac.
+shell access. The speech runtime is a separate installation on your Apple Silicon
+Mac or DGX Spark.
 
 ## Before installing
 
-- You need an **Apple Silicon Mac**, a separately installed `voices` CLI and
-  model snapshots. Python/MLX, FFmpeg for recording/import, and the
-  runtime's other requirements belong to the CLI installation.
+- You need an **Apple Silicon Mac** or **DGX Spark**, a separately installed `voices` CLI and
+  model snapshots. Python, MLX (Mac) or the locked CUDA engine (Spark), FFmpeg,
+  and the runtime's other requirements belong to the CLI installation.
 - Plan disk space and free unified memory for local model inference. Consult
   the selected model's requirements; no minimum-memory configuration has been
   independently qualified by this project. There is no cloud fallback.

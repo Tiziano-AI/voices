@@ -30,12 +30,11 @@ an unknown outcome never authorizes generation again. A complete result proves
 neither streaming behavior nor audible quality, and collected bytes are not a
 saved library voice or published render.
 
-## Studio lifecycle
+## Studio and Spark service lifecycle
 
-- The bundled browser UI is launched by `voices ui` for one selected library and port.
-- It listens only on `127.0.0.1` (also addressed as `localhost`, not `[::1]`); there is no `--host`.
-- `--port` selects the listening port for the current process.
-- The product has no `voices ui status`, `voices ui stop`, or `/api/health` contract. One studio serves a library and outputs pair at a time; a second one on the same pair is refused.
+- On a Mac, `voices ui` launches one loopback FastAPI/browser process (`127.0.0.1`, no `--host`, no `voices ui status|stop` or `/api/health`) per library/outputs pair (`studio.lock`).
+- On a DGX Spark, `voices.service` (`voices service install|start|stop|status|settle|uninstall`) owns the Studio and GPU grant under systemd (`Type=notify`, `Delegate=yes`, `KillMode=mixed`). When stopped, `voices --json service status` reports whether the GPU was given back or a grant stays kept; recover a kept grant with `voices service settle` or `voices service start` (never by deleting `grant.json` or `settle.json`).
+- `--port` selects the Mac listening port; `--public-origin https://<host>` admits one proxied HTTPS origin on either home.
 
 ## Runtime-state contract
 

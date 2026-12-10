@@ -99,8 +99,8 @@ engine's folder is written, apart from creating its parent folders.
 | --- | --- | --- | --- |
 | `installed` | Receipt, interpreter and packages as the lock names | Runs nothing: `already_installed` | Starts |
 | `missing` | Nothing | Builds it | Refuses, naming the command |
-| `incomplete` | A folder holding Voices' inode-bound install marker (`voices-engine.installing.json`) and no receipt: an install stopped part way | Removes it whole, builds it: `replaced_unfinished` | Refuses, naming the command |
-| `damaged` | Either a verified Voices receipt whose lock, interpreter or packages drifted, or an unidentified path (no receipt or valid install marker, a link, or unreadable) | Refuses (exit 5) and leaves it as it is | Refuses: for a verified Voices engine, stop the service, remove the folder and install; for an unidentified path, leave it in place and inspect what owns it before moving or clearing it |
+| `incomplete` | A folder holding Voices' inode-bound install marker (`.voices-engine-installing.json`) and no receipt: an install stopped part way | Removes it whole, builds it: `replaced_unfinished` | Refuses, naming the command |
+| `damaged` | Either a verified Voices receipt (`64`-hex `lock_sha256`, `x.y.z` `python`, normalized absolute `interpreter`) whose lock, interpreter or packages drifted, or an unidentified path (no receipt or valid install marker, impossible receipt values, a link, or unreadable) | Refuses (exit 5) and leaves it as it is | Refuses: for a verified Voices engine, stop the service, remove the folder and install; for an unidentified path, leave it in place and inspect what owns it before moving or clearing it |
 
 An install stages in a private random folder with its inode-bound marker first and publishes to the engine path without
 replacing any existing entry. An install that fails removes only the staging folder it verified as its own and exits 5
@@ -124,8 +124,9 @@ not start the interpreter, so it cannot show that Torch imports or that CUDA wor
 Each home reads its catalogue's checkpoints from one hub folder: the Mac from the shared Hugging Face cache
 (`HF_HUB_CACHE`), a Spark from DGX's `~/.local/share/dgx/models/hub`. When the Hugging Face client begins fetching a
 revision it records every file that revision has, with its size, in `models--<org>--<name>/trees/<revision>.json`;
-Voices reads that record offline through the client (`huggingface_hub.get_cached_repo_tree`) and never writes,
-guesses or completes one. Each checkpoint is in one state:
+Voices parses that record offline in one authoritative read (never writing or guessing one), distinguishing absent or
+malformed records (`unrecorded`, exit `78`) from transient I/O errors (propagated so service startup exits `75`). Each
+checkpoint is in one state:
 
 | State | When | `present` |
 | --- | --- | --- |

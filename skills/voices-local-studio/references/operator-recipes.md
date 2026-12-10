@@ -3,6 +3,25 @@
 Resolve `command -v voices` and doctor first. All examples use the installed
 canonical CLI; another project's `uv` environment is not an integration path.
 
+## DGX Spark native service
+
+On a DGX Spark (`voices --json doctor` reports `"home": "spark"`), `voices.service`
+owns the library, outputs (`~/.local/share/voices/outputs`), job queue and GPU slot:
+
+```bash
+voices --json doctor
+voices --json service status
+voices service start
+voices --json render <voice_id> --text-file <text-path>
+voices --json jobs show <job_id>
+voices --json release
+```
+
+Library, outputs and speech commands act as loopback clients of `voices.service`.
+`say`, `render --play` and `record` refuse on Spark (`device_unavailable`); use
+`render`, the browser Studio or `clone review --audio`. Use `voices service settle`
+only when the service is stopped and `service status` reports a kept GPU grant.
+
 ## Optional DGX compute
 
 Omission selects MLX. Use DGX only when explicitly selected for this invocation

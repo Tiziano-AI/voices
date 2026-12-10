@@ -3,9 +3,10 @@
 # Voices
 
 Create reusable voices, try real lines, and keep the performance you like.
-Voices runs Qwen3-TTS on your Apple Silicon Mac through MLX, with a browser
-studio for listening and comparison and a CLI for scripting. MLX remains the
-default; [optional DGX compute](#optional-dgx-compute) uses the same product.
+Voices runs natively on two local-first homes: Apple Silicon Mac (MLX + `voices ui`)
+and DGX Spark (isolated CUDA engine + `voices.service` over `gpu-slot`), with one
+CLI and browser studio. On Mac, [optional DGX compute](#optional-dgx-compute)
+remains available until Spark replaces it.
 
 Design a synthetic voice or import a recording you have permission to use.
 Saved voices are reference audio and transcripts, not trained models. Speech
@@ -24,8 +25,8 @@ run would save. Needs Python 3.15. Voice quality needs your own listening.
 
 ## Requirements
 
-- Apple Silicon Mac
-- Python `>=3.15.2,<3.16` ([security fixes](https://www.python.org/downloads/release/python-3152/)); `.python-version` selects `3.15.2`
+- Apple Silicon Mac (in-process MLX) or DGX Spark Linux aarch64 ([native service](docs/spark-service.md))
+- Python `>=3.15.2,<3.16` ([security fixes](https://www.python.org/downloads/release/python-3152/)); `.python-version` selects `3.15.2` (Spark's isolated speech engine uses CPython `3.14.9`)
 - [uv](https://docs.astral.sh/uv/getting-started/installation/)
 - [pnpm](https://pnpm.io/installation) and Node.js for source builds; `web/package.json` selects their versions
 - FFmpeg on `PATH` for audio import/review, recording, `transcribe` and `align`
@@ -278,17 +279,15 @@ Audio-only `transcribe` recognizes existing WAV; `align` estimates supplied-word
 times without verifying speech. See [commands, immutable revisions, JSON and
 limits](docs/audio-inference.md). Neither captures, plays or saves audio.
 
-### `jobs`
+### `service`, `release`, `jobs`, `model fetch` and `engine install`
 
-`jobs show|wait|cancel <job id>` reads, waits for or cancels a job of a DGX
-Spark's service or a Mac's Studio (`--port`). On a DGX Spark every library,
-outputs and speech command is a [client of the service](docs/spark-cli.md).
-
-### `model fetch` and `engine install`
-
-`model fetch [--download]` reports, or fetches, this home's pinned
-checkpoints; a DGX Spark's `engine install` builds its
-[speech engine](docs/spark-engine.md).
+On a DGX Spark, `voices service install|start|stop|status|settle|uninstall`
+manages `voices.service`, `voices release` lets an idle GPU go, and
+`voices engine install` builds the locked [speech engine](docs/spark-engine.md).
+`voices model fetch [--download]` checks or completes pinned checkpoints on
+either home, and `voices jobs show|wait|cancel <id>` follows jobs on the
+Spark [service](docs/spark-service.md) or Mac Studio (`--port`). Every Spark
+library, outputs and speech command is a [service client](docs/spark-cli.md).
 
 ### `list`, `resolve`, `show`, `outputs`, and `delete`
 
@@ -338,15 +337,7 @@ to compare the same line across voices and retain individual performances.
 - Queued work says why it waits and how long; **Cancel** stops it.
 - Board positions last only for the page.
 
-If transcript review fails after recording, **Retry review** uses the same take
-and **Download take** keeps its bytes. Resetting or closing the panel discards
-that unsaved take. Closing also stops active microphone tracks; it cannot dismiss
-a pending browser or operating-system permission prompt.
-
-Closing a panel or aborting a request does not undo a save the server already
-accepted. Inspect the library before retrying an interrupted save. See
-[performance identity](docs/performance-identity.md) for freshness, input conflicts
-and export behavior, and [architecture](ARCH.md) for storage and HTTP contracts.
+If transcript review fails after recording, **Retry review** reuses the take and **Download take** saves its bytes; resetting/closing discards it and stops mic tracks (cannot dismiss OS permission prompts). Closing a panel or aborting a request does not undo an accepted server save; inspect the library before retrying. See [performance identity](docs/performance-identity.md) and [architecture](ARCH.md).
 
 ## Saved assets
 
@@ -398,11 +389,7 @@ PLAYWRIGHT_SKIP_BROWSER_GC=1 pnpm --dir web exec playwright install chromium
 uv run devtools/gate.py
 ```
 
-The first command installs the acceptance tests' browser; `PLAYWRIGHT_SKIP_BROWSER_GC=1` keeps other projects' shared browsers. The gate builds `web/dist`, runs fixture servers and regenerates test artifacts. It mocks inference and audio devices: passing it proves no real-model speech quality, microphone behavior or audible acceptance.
-
-The gate validates `skills/voices-local-studio` without an installed
-skill. Explicit standalone sync is separate from native plugin installation;
-see [development guidance](devtools/README.md#packaging-and-deterministic-gate).
+The first command installs Chromium without garbage-collecting shared browsers. The gate builds `web/dist`, runs fixture servers and validates `skills/voices-local-studio` without touching any installed skill; models and audio devices are mocked, so passing it does not prove speech quality or mic behavior ([details](devtools/README.md#packaging-and-deterministic-gate)).
 
 ## License and assets
 

@@ -1,6 +1,7 @@
 """The single crash-safe publication path for library and output mutations (see ``docs/publication.md``).
 
-Each mutation stages under hidden names derived from ``publication_id``, flushes, marks ``committing`` in
+A mutation whose journal record could outgrow what recovery reads back is refused before its first effect. Each
+mutation stages under hidden names derived from ``publication_id``, flushes, marks ``committing`` in
 ``<root>/.publications/``, then links or renames into place. Every publication and Studio/service start runs recovery
 first, acting only on whole, validated records. Repeating an id with ``keep_receipt`` returns the recorded outcome
 until :func:`forget` or :func:`release` drops it; a committed save whose target changed turns ``refused`` first so
@@ -28,6 +29,7 @@ from voices.store.library_store import voice_directory
 from voices.store.output_store import output_directory
 from voices.store.publication_journal import (
     SETTLED,
+    WIDEST_RENDER_STEM,
     Journal,
     JournalEntry,
     RenderEntry,
@@ -37,6 +39,7 @@ from voices.store.publication_journal import (
     locked_journal,
     new_publication_id,
     payload_digest,
+    require_entry_fits,
     require_publication_id,
 )
 
@@ -119,6 +122,19 @@ def publish_render(
     directory = output_directory(out_dir, draft.voice_id)
     wav_sha256 = _sha256(wav)
     payload = payload_digest("render", draft=draft.model_dump(mode="json"), wav_sha256=wav_sha256)
+    require_entry_fits(
+        RenderEntry(
+            publication_id=publication_id,
+            state="staging",
+            keep_receipt=keep_receipt,
+            payload_sha256=payload,
+            voice_id=draft.voice_id,
+            draft=draft,
+            wav_sha256=wav_sha256,
+            wav=f"{WIDEST_RENDER_STEM}.wav",
+            sidecar=f"{WIDEST_RENDER_STEM}.json",
+        )
+    )
     with locked_journal(directory.parent) as journal:
         entry = _settled(journal, publication_id, "render", payload)
         if entry is None:
@@ -160,6 +176,17 @@ def publish_voice(
     if record.reference_sha256 != wav_sha256:
         raise InvalidInputError(f"Voice '{voice_id}' record does not describe the reference audio it is saved with.")
     payload = payload_digest("voice", voice=record.model_dump(mode="json"), wav_sha256=wav_sha256, overwrite=overwrite)
+    require_entry_fits(
+        VoiceEntry(
+            publication_id=publication_id,
+            state="staging",
+            keep_receipt=keep_receipt,
+            payload_sha256=payload,
+            voice_id=voice_id,
+            voice=record,
+            overwrite=overwrite,
+        )
+    )
     with locked_journal(root) as journal:
         if _settled(journal, publication_id, "voice", payload) is None:
             _run(

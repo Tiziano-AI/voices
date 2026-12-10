@@ -1,4 +1,4 @@
-"""What previews and reviews keep once they end, the one publication each take may later make, and their bounds.
+"""What previews and reviews keep once they end, and the one publication each take may later make.
 
 A preview's takes and a review's recording stay in the job store after their job ends, so the Studio can play them
 and publish one on a person's word: a preview take exported to the outputs, a reviewed recording saved as a voice.
@@ -12,37 +12,20 @@ proves to have happened, and otherwise replaces the intent. A save its publicati
 replace changed after it committed) keeps that refusal in its receipt until the job goes: the same request gets it
 again and changes nothing, and any other request for that take is refused in plain words.
 
-Kept takes are bounded in count and bytes, together with the jobs of recognitions and alignments, counting
-everything such a job holds: its captured files, its record, its takes and the WAV of a publication's intent. A new
-job of these kinds, a take about to be kept and an intent about to be recorded each first remove the oldest ended
-ones beyond the bounds; past them a new job is refused, a take ends its job ``failed`` before it is kept, and an
-intent is refused, in plain words. The captured files a job no longer reads count as gone once it frees them. Every
-kind is refused past a bound on the jobs that have not ended; jobs admitted but still being written count against
-both bounds. Removing, purging, making room and publishing takes run under one lock, so a take is never removed
-while it is being published.
-
-A job is removed only after every publication receipt it may have left (``<job>.…`` in the library's and the
-outputs' journals) is settled and dropped, so no receipt outlives its job, whether its result was recorded or a crash
-came between publishing and recording. A job whose receipts cannot be settled yet is kept for a later purge.
+An intent is kept only within the room kept for takes (``voices.jobs.room``, whose bounds, ``JobLimits``, and words
+live here), and a take is published under the room's lock, so it is never removed while it is published.
 """
 
 import threading
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
 from pydantic import ValidationError
 
-from voices.domain.errors import (
-    InputConflictError,
-    InvalidInputError,
-    JobNotFoundError,
-    JobQueueFullError,
-    JobRecordError,
-    VoicesError,
-)
+from voices.domain.errors import InputConflictError, InvalidInputError, JobNotFoundError, JobRecordError, VoicesError
 from voices.jobs.book import JobBook
 from voices.jobs.kind import Contract
 from voices.jobs.model import Job, JsonObject, with_stage
@@ -59,6 +42,10 @@ FULL_AT_SUBMIT = (
 )
 FULL_AT_TAKE = (
     "Keeping this take would pass the room kept for takes and sent audio, so the job stopped before keeping it. "
+    "Wait for other previews, reviews and recognitions to finish or cancel one, then submit it again."
+)
+FULL_AT_RESULT = (
+    "Keeping this result would pass the room kept for takes and sent audio, so the job stopped before keeping it. "
     "Wait for other previews, reviews and recognitions to finish or cancel one, then submit it again."
 )
 FULL_AT_INTENT = (
@@ -107,99 +94,24 @@ class _Pending(Contract):
 
 @dataclass(frozen=True, slots=True)
 class JobLimits:
-    """How many jobs may wait or run at once, and how many takes, of how many bytes, previews and reviews keep."""
+    """How many jobs may wait or run at once; how many takes, of how many bytes, previews and reviews keep; and how
+    many receipts of jobs removed to make room are kept (``voices.jobs.receipts``)."""
 
     open_jobs: int = 64
     takes: int = 128
     take_bytes: int = 512 * 1024 * 1024
+    receipts: int = 1024
 
 
 class TakeShelf:
-    """The kept takes of one job book, and the lock under which they are removed, purged and published.
+    """The kept takes of one job book, published under ``lock``, the lock its room (``voices.jobs.room``) also
+    makes room and purges under, so a take is never removed while it is being published. ``grow`` makes room for a
+    kept job to grow by some bytes while that lock is held, or refuses in the words given."""
 
-    ``roots`` are the library and outputs folders whose journals may keep receipts of this book's publications.
-    """
-
-    def __init__(self, book: JobBook, limits: JobLimits, roots: Sequence[Path]) -> None:
+    def __init__(self, book: JobBook, lock: threading.Lock, grow: Callable[[str, int, str], None]) -> None:
         self._book = book
-        self._limits = limits
-        self._roots = tuple(dict.fromkeys(roots))
-        self._lock = threading.Lock()
-        self._budget = threading.Lock()  # Guards ``_admitted`` alone; taken inside ``_lock``, never around it.
-        self._admitted: dict[str, int] = {}  # Jobs admitted and still being written -> bytes they bring.
-
-    @contextmanager
-    def admitting(self, job: Job, blobs: Mapping[str, bytes]) -> Iterator[None]:
-        """Make room for a new job and its captured files, or refuse it; while the caller writes it, it counts."""
-        incoming = sum(len(blob) for blob in blobs.values()) + len(encode(job))
-        with self._lock:
-            open_jobs = sum(not known.ended for known in self._book.jobs()) + len(self._incoming())
-            if open_jobs >= self._limits.open_jobs:
-                raise JobQueueFullError(
-                    f"{self._limits.open_jobs} jobs are already waiting or running. "
-                    "Wait for some to finish or cancel one."
-                )
-            if job.kind in KEEPING_KINDS:
-                self._fit(incoming, new=True, keep=None, refusal=FULL_AT_SUBMIT)
-            with self._budget:
-                self._admitted[job.id] = incoming if job.kind in KEEPING_KINDS else 0
-        try:
-            yield
-        finally:
-            with self._budget:
-                del self._admitted[job.id]
-
-    def room(self, job_id: str, grows: int, frees: Collection[str]) -> None:
-        """Make room for a kept job to grow by ``grows`` bytes, its files named in ``frees`` counted as gone, or
-        raise :class:`JobQueueFullError`. Other kinds are not bounded."""
-        with self._lock:
-            if self._book.get(job_id).kind in KEEPING_KINDS:
-                self._grow(job_id, grows, frees, FULL_AT_TAKE)
-
-    def purge(self, keep: timedelta) -> None:
-        """Remove jobs that ended longer ago than they are kept, never while a take is being published."""
-        with self._lock:
-            for job in self._book.expired(keep):
-                self._remove(job.id)
-
-    def _incoming(self) -> dict[str, int]:
-        """The jobs admitted that the book does not show yet, with the bytes each brings."""
-        shown = {job.id for job in self._book.jobs()}
-        with self._budget:
-            return {job_id: size for job_id, size in self._admitted.items() if job_id not in shown}
-
-    def _grow(self, job_id: str, grows: int, frees: Collection[str], refusal: str) -> None:
-        """Make room for one kept job to grow; call it holding ``_lock``."""
-        with self._book.recording():
-            kept = self._book.store.sizes(job_id)
-        self._fit(grows - sum(kept.get(name, 0) for name in set(frees)), new=False, keep=job_id, refusal=refusal)
-
-    def _fit(self, incoming: int, *, new: bool, keep: str | None, refusal: str) -> None:
-        """Remove the oldest ended kept jobs (never ``keep``) until ``incoming`` more bytes, and a new job when
-        ``new``, fit the bounds; refuse with ``refusal`` when they cannot. Call it holding ``_lock``."""
-        takes = [job for job in self._book.jobs() if job.kind in KEEPING_KINDS]
-        with self._book.recording():
-            sizes = {job.id: self._book.store.size(job.id) for job in takes}
-        arriving = [size for job_id, size in self._incoming().items() if job_id not in sizes]
-        count = len(takes) + len(arriving) + new
-        total = sum(sizes.values()) + sum(arriving) + incoming
-        for job in takes:  # Oldest first.
-            if count <= self._limits.takes and total <= self._limits.take_bytes:
-                break
-            if job.ended and job.id != keep and self._remove(job.id):
-                count, total = count - 1, total - sizes[job.id]
-        if count > self._limits.takes or total > self._limits.take_bytes:
-            raise JobQueueFullError(refusal)
-
-    def _remove(self, job_id: str) -> bool:
-        """Settle and drop every receipt an ended job left, then remove it; False keeps it when a journal refuses."""
-        try:
-            for root in self._roots:
-                publication.release(root, job_id)
-        except OSError, VoicesError:
-            return False  # Its receipts stay settleable while the job that names them is kept.
-        self._book.remove(job_id)
-        return True
+        self._lock = lock
+        self._grow = grow
 
     def publish(self, job_id: str, index: int, request_sha256: str, purpose: Purpose) -> JsonObject:
         """Publish one take once for ``purpose``; a repeat of the same request returns the first publication.
@@ -250,7 +162,7 @@ class TakeShelf:
             noted = with_stage(job, index, job.since, result={**(stage.result or {}), purpose.name: entry})
             # The record grows twice over: by the intent now, and by the result recorded in its place once published.
             grows = 2 * max(0, len(encode(noted)) - len(encode(job))) + (len(intent.audio) if separate else 0)
-            self._grow(job_id, grows, (), FULL_AT_INTENT)
+            self._grow(job_id, grows, FULL_AT_INTENT)
         if separate:
             with self._book.recording():
                 self._book.store.write_blob(job_id, name, intent.audio)

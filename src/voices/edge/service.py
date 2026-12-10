@@ -54,7 +54,7 @@ from voices.store.library_store import (
 from voices.store.output_store import list_output_artifacts, output_artifact_for_name
 from voices.util.prompt_loader import load_prompts
 from voices.util.slug import display_name_from_voice_id
-from voices.workflow.clone_voice import clone_reference_voice, decode_upload_take, prepare_clone_voice
+from voices.workflow.clone_voice import clone_take_voice, decode_upload_take, prepare_clone_take
 from voices.workflow.transcribe_speech import decode_upload_16k
 
 MISSING_TXT_SHARED_TEXT = "A .txt prompt pack needs Shared text: every row uses it as its reference text."
@@ -225,23 +225,23 @@ def save_clone_file(context: StudioContext, upload: UploadFile, form: CloneFileF
     """Save a reviewed take, sent as a file, as a clone voice for this home's Base, as ``voices clone save`` does.
 
     An id the library would refuse is refused before the take is decoded, in the bounded CPU child, as any upload.
+    That decode is the only one: the voice is saved from the take it kept, whose attempt folder ends first.
     """
     require_voice_save(context.library, form.voice_id, overwrite=form.overwrite)
     with context.spool.attempt() as attempt:
         source = attempt / "upload"
         _write_upload(upload, source)
-        take = attempt / "take.wav"
-        take.write_bytes(decode_upload_take(upload=source, workdir=attempt, review_policy="import").wav)
-        record = clone_reference_voice(
-            voice_id=form.voice_id,
-            name=form.name,
-            audio_path=take,
-            transcript=form.transcript,
-            language=form.language,
-            library=context.library,
-            overwrite=form.overwrite,
-            engine=context.runner.context.engine,
-        )
+        take = decode_upload_take(upload=source, workdir=attempt, review_policy="import").wav
+    record = clone_take_voice(
+        voice_id=form.voice_id,
+        name=form.name,
+        take=take,
+        transcript=form.transcript,
+        language=form.language,
+        library=context.library,
+        overwrite=form.overwrite,
+        engine=context.runner.context.engine,
+    )
     return detail_from_record(record)
 
 
@@ -292,19 +292,16 @@ def save_reviewed_take(context: StudioContext, request: CloneSaveRequest) -> Voi
 
     def prepare(output: JsonObject, audio: bytes) -> TakeIntent:
         reviewed = parse_stage(ReviewStageOutput, output)
-        with context.spool.attempt() as attempt:
-            take = attempt / "take.wav"
-            take.write_bytes(audio)
-            voice = prepare_clone_voice(
-                voice_id=request.voice_id,
-                name=request.name,
-                audio_path=take,
-                transcript=request.transcript,
-                language=reviewed.draft.language,
-                library=context.library,
-                overwrite=request.overwrite,
-                engine=stages.engine,
-            )
+        voice = prepare_clone_take(  # The take was decoded once, at its upload: it is read, not decoded again.
+            voice_id=request.voice_id,
+            name=request.name,
+            take=audio,
+            transcript=request.transcript,
+            language=reviewed.draft.language,
+            library=context.library,
+            overwrite=request.overwrite,
+            engine=stages.engine,
+        )
         saving = VoiceToSave(voice=voice.record, overwrite=request.overwrite)
         return TakeIntent(saving.model_dump(mode="json"), voice.reference_wav)
 

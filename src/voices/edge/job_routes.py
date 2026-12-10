@@ -22,7 +22,8 @@ A request whose change the store cannot record (a full disk) is refused with 503
 changes nothing; it may be sent again once the store can write.
 
 Waits poll the runner from the event loop, so watching browsers hold no worker thread, and end when the browser
-leaves.
+leaves. A view is shaped from the runner's memory alone (``voices.edge.job_views``), so answering or waiting never
+reads the library or the outputs on the event loop.
 """
 
 import asyncio
@@ -78,7 +79,7 @@ def job_router(context: StudioContext, source_sha256: str, public_origin: str | 
     runner = context.runner
 
     def views(selected: list[Job]) -> list[JobView]:
-        return job_views(runner.jobs(), selected, context.out_dir, utc_clock(), runner.stall, runner.held)
+        return job_views(runner.jobs(), selected, utc_clock(), runner.stall, runner.held)  # Reads no file.
 
     def paused_otherwise(stalled: bool | None) -> bool:
         """Whether the queue's pause is no longer what the caller last saw."""

@@ -24,19 +24,20 @@ finished, or, when it cannot be finished yet, left ``publishing`` for the queue 
 recovery refused (the voice it was to replace changed) fails its stage with that refusal; a stage that was
 running never reached ``publishing``, so it is proven unpublished and goes back to the queue unless its job was
 cancelled, and the job counts that interruption: the second fails it rather than run it a third time. A record that
-cannot be read, or a second copy of a client key's job, is reported in ``problems`` and left as it is; an unreadable
-one's client key submits nothing until that folder is gone. ``voices.jobs.loop`` runs the queue in the background and
-pauses it (``stall``) while the store cannot record progress. A take a cancelled stage left in its job's folder goes
-once the cancel is recorded.
+cannot be read is reported in ``problems`` and left as it is, and its client key submits nothing until that folder is
+gone; a second copy of a client key's job is set aside before anything runs, and reported (``voices.jobs.book``).
+``voices.jobs.loop`` runs the queue in the background and pauses it (``stall``) while the store cannot record
+progress. A take a cancelled stage left in its job's folder goes once the cancel is recorded.
+
+The room kept for takes (``voices.jobs.room``) removes the oldest ended jobs that keep takes or results; one removed
+that way before its time leaves its key's receipt, which answers that key, :meth:`JobRunner.get` and
+:meth:`JobRunner.cancel` with the job as it ended until it would have been purged.
 """
 
-import os
 import re
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime, timedelta
-from functools import partial
-from pathlib import Path
 from uuid import uuid4
 
 from voices.domain.errors import (
@@ -46,9 +47,9 @@ from voices.domain.errors import (
     JobRecordError,
     JobStoreUnwritableError,
     PublicationUnfinishedError,
-    VoicesError,
 )
-from voices.jobs.book import Clock, JobBook, JobProblem, utc_clock
+from voices.jobs.aside import JobProblem, recover_publications
+from voices.jobs.book import Clock, JobBook, utc_clock
 from voices.jobs.kind import StageContext
 from voices.jobs.lane import Attempt, Lane
 from voices.jobs.latch import Halt
@@ -66,12 +67,11 @@ from voices.jobs.model import (
     waiting,
     with_stage,
 )
+from voices.jobs.room import TakeRoom
 from voices.jobs.stage_runner import StageRunner
 from voices.jobs.stages import KINDS, JobRequest, capture, request_digest
 from voices.jobs.store import JobStore, new_job_id, stage_output_name
 from voices.jobs.takes import JobLimits, TakeShelf
-from voices.store import publication
-from voices.store.publication_journal import ENTRY_SUFFIX, JOURNAL_DIRECTORY
 
 KEEP_ENDED = timedelta(hours=24)
 _CLIENT_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
@@ -87,7 +87,7 @@ def require_client_key(client_key: str) -> str:
 class JobRunner:
     """Queue, run and recover one home's jobs; ``lane`` is None on the Mac, whose engine runs in this process.
 
-    ``takes`` keeps what previews and reviews leave for their caller and publishes each take once.
+    ``takes`` keeps what previews and reviews leave for their caller and publishes each take once, within ``room``.
     """
 
     def __init__(
@@ -104,8 +104,9 @@ class JobRunner:
         self._book = JobBook(store, clock)
         self._lane = lane
         self.context = context
-        self.takes = TakeShelf(self._book, limits, (context.library, context.out_dir))
-        self._stages = StageRunner(self._book, context, lane, self.takes.room)
+        self.room = TakeRoom(self._book, limits, (context.library, context.out_dir))
+        self.takes = TakeShelf(self._book, self.room.lock, self.room.grow)
+        self._stages = StageRunner(self._book, context, lane, self.room.growing)
         self._keep = keep
         self._active: Attempt | None = None
         self._current: str | None = None  # The job whose stages the queue runs until it ends.
@@ -166,7 +167,7 @@ class JobRunner:
                 stages=stages,
                 now=self._book.clock(),
             )
-            with self.takes.admitting(job, captured.blobs):
+            with self.room.admitting(job, captured.blobs):
                 return self._book.add(job, captured.blobs)
 
     def keyed(self, client_key: str) -> Job | None:
@@ -190,7 +191,10 @@ class JobRunner:
         """End a waiting job at once; cancel the running one's attempt; let a publishing stage finish.
 
         A cancel the store cannot record is held: shown and acted on at once, recorded before the queue runs again.
+        A job removed to make room is returned as it ended.
         """
+        if (receipt := self._book.receipt(job_id)) is not None:
+            return receipt
         halt: Halt | None = None
         with self._book.writing(job_id):
             job = self._book.get(job_id)
@@ -211,7 +215,14 @@ class JobRunner:
         return job
 
     def get(self, job_id: str) -> Job:
-        return self._book.get(job_id)
+        """A kept job, else the receipt of one removed to make room: the job as it ended, its takes gone."""
+        try:
+            return self._book.get(job_id)
+        except JobNotFoundError:
+            receipt = self._book.receipt(job_id)  # Kept, under the book's lock, as the job is forgotten.
+            if receipt is None:
+                raise
+            return receipt
 
     def jobs(self, *, active: bool = False) -> list[Job]:
         """Every job kept, in submit order; with ``active`` only those that have not ended."""
@@ -263,7 +274,7 @@ class JobRunner:
         self._active = attempt
         if attempt is None:
             if newly_idle:
-                self.takes.purge(self._keep)
+                self.room.purge(self._keep)
                 if self._lane is not None:
                     self._lane.idle()
             return False
@@ -294,7 +305,7 @@ class JobRunner:
     def _recover(self) -> None:
         """Bring every publication and job found to a state the queue can act on, before anything else can reach it."""
         roots = dict.fromkeys((self.context.library, self.context.out_dir))
-        self._unfinished = [problem for root in roots for problem in _recover_publications(root)]
+        self._unfinished = [problem for root in roots for problem in recover_publications(root)]
         for job in self._book.jobs():
             if not job.ended:
                 self._resume(job)
@@ -303,7 +314,7 @@ class JobRunner:
                 if stage.state in ("done", "failed"):  # Its result or a save's refusal is recorded.
                     self._stages.forget(KINDS[job.kind], job.publication_id(stage.index))
             self._stages.tidy(job)  # A crash may have brought back an input removed without a flush.
-        self.takes.purge(self._keep)
+        self.room.purge(self._keep)
 
     def _resume(self, job: Job) -> None:
         """Finish an interrupted publication; requeue a stage proven unpublished unless the job was cancelled, or
@@ -327,29 +338,3 @@ class JobRunner:
             return settled(waiting(job, "service_restarted", RESTARTED_TEXT, None, now), now)
 
         self._book.change(job.id, resumed)
-
-
-def _recover_publications(root: Path) -> list[tuple[JobProblem, Callable[[], bool]]]:
-    """Finish or undo what a crash left in one library or outputs folder. Name, in plain words, each publication left
-    as it is (shown while its record is there), or the folder when recovery cannot use it at all (shown while its
-    journal holds any record). Never raises: reading the library goes on."""
-    try:
-        _recovered, left = publication.recover_each(root)
-    except (OSError, VoicesError) as error:
-        cause = error.strerror if isinstance(error, OSError) and error.strerror else str(error)
-        text = (
-            f"When this Studio started, Voices could not finish the saves a stop interrupted in {root} ({cause}). "
-            "The next save there tries again."
-        )
-        return [(JobProblem(root, text), partial(_holds_records, root / JOURNAL_DIRECTORY))]
-    return [(JobProblem(item.record, item.text), partial(os.path.lexists, item.record)) for item in left]
-
-
-def _holds_records(journal: Path) -> bool:
-    """Whether a journal folder still holds any publication's record; one that cannot be read may."""
-    try:
-        return any(name.endswith(ENTRY_SUFFIX) and not name.startswith(".") for name in os.listdir(journal))
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True

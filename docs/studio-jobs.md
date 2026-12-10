@@ -8,19 +8,21 @@
 | `POST /api/jobs/{preview,render,design}` | `{client_key, request}`; 202 with the job's view once its record is durable, never waiting for another job's flush. Every submit route, the multipart ones too, queues nothing (400) when its caller has gone by the time, in its key's turn, the job would be made. A compare is one preview job, a stage per voice; a prompt-pack run is one design job over the rows `POST /api/design/pack` parsed. |
 | `POST /api/jobs/review` | Multipart take with `client_key`, language, review policy and optional transcript, name and voice id; 202. |
 | `POST /api/jobs/{transcribe,align}` | Multipart clip with `client_key`, language and model revision (required to transcribe), and the text to align; a pin or text the job would refuse is refused before decoding; 202. |
-| `GET /api/jobs/{id}` | The view; with `wait` (at most 25 s) and `revision`, it answers at the next change or end. |
-| `GET /api/jobs` | Kept jobs (`active=true`: unended); with `watch=<id>:<revision>,...` and `wait`, it answers once any watched job changed or is gone. Either wait also answers once the queue's pause differs from `stalled=true` or `false`, what the caller last saw: a pause records nothing, so no revision shows it. With `client_key` alone, the one job that key made or `[]`, making none; it waits for a submit of that key under way, so a caller whose submit got no answer learns whether it landed. |
+| `GET /api/jobs/{id}` | The view, also of a job [removed to make room](#kept-takes) while its key's receipt is kept; with `wait` (at most 25 s) and `revision`, it answers at the next change or end. |
+| `GET /api/jobs` | Kept jobs (`active=true`: unended); with `watch=<id>:<revision>,...` and `wait`, it answers once any watched job changed or is gone. Either wait also answers once the queue's pause differs from `stalled=true` or `false`, what the caller last saw: a pause records nothing, so no revision shows it. With `client_key` alone, the one job that key made (kept, or as it ended once removed to make room) or `[]`, making none; it waits for a submit of that key under way, so a caller whose submit got no answer learns whether it landed. |
 | `POST /api/jobs/{id}/cancel` | Cancels per [Cancelling](jobs.md#cancelling); returns the view, `cancel_held` while the cancel is held. |
 | `GET /api/jobs/{id}/stages/{i}/audio` | A kept take, whole or for one byte `Range` (206, or 416 past its end). |
 | `POST /api/jobs/{id}/stages/{i}/export` | Publishes a preview take to the outputs once. |
 | `POST /api/clone/save` | `{review_job_id, voice_id, name, transcript, overwrite}`: publishes a finished review's take as a voice once. |
-| `POST /api/clone/save-file` | Multipart reviewed take with voice id, name, transcript, language and `overwrite`: saves it as a clone voice, as `voices clone save` does; no job. |
+| `POST /api/clone/save-file` | Multipart reviewed take with voice id, name, transcript, language and `overwrite`: saves it as a clone voice, as `voices clone save` does; no job. The upload is decoded once, in the bounded child, and the voice saved from that WAV. |
 | `GET /api/service`, `POST /api/service/release` | Home, version, loaded source digest, library, outputs, queue counts, the pause (`queue.stalled`: `since`, `text`, or null), held cancels (`queue.cancels_held`), what the Studio leaves as it is (`queue.problems`: `folder`, `text`), being kept job folders the queue does not act on and saves a stop interrupted that it could not finish and the one public origin the listener admits besides loopback (`public_origin`, or null); release gives the accelerator back once idle (the Mac has none to give). |
 
 A view carries `state`, `revision`, `cancel_requested`, `reason` (a queued job's, or `queue_stalled` with the
 pause's text on every job not ended while the queue is paused), `ahead` (unended jobs submitted before it) and
 `observed_at`, the Studio's clock, so the page shows how long a job has waited without trusting its own clock. A
-stage carries what its kind produced (`clip`, `artifact`, `voice_id`, `review`, `transcription` or `alignment`) or
+stage carries what its kind produced (`clip`, `artifact`, `voice_id` and `voice`, the record a design saved, `review`,
+`transcription` or `alignment`), projected from the job's record alone: no view reads the library or the outputs, so
+a pair moved or replaced since, or a voice saved again under its id, changes nothing a job reports. Or it carries
 `error {code, message}` with the product error's code, such as `input_conflict`, `voice_already_exists` or
 `generation`. More than 64 unended jobs is 429 `JobQueueFullError`, an unknown job 404, a client key reused for
 another request 409, a change the store cannot record 503 `JobStoreUnwritableError`.
@@ -42,12 +44,15 @@ clone save [refused](publication.md#refused-saves) because its voice changed aft
 with the take until its job goes: the same request gets it again and changes nothing, any other is refused in plain
 words (record or import the take again). A cancelled job's takes are never published.
 
-At most 128 such jobs and 512 MiB are kept (`JobLimits`), together with the recognition and alignment jobs, counting
-everything such a job comes to hold: its captured files, its record, its takes and an intent's WAV. A captured file
-no stage reads again is removed once its stage has ended. Before a new job, a take or an intent is kept, the oldest
-ended jobs past the bounds go; past them a new job is refused with `job_queue_full`, a take ends its job `failed`
-with `job_queue_full` before anything of it is kept, and an intent is refused, each in plain words. A job admitted
-but still being written counts too. Ended jobs still go after 24 hours.
+At most 128 such jobs and 512 MiB are kept (`JobLimits`, `voices.jobs.room`), together with the recognition and
+alignment jobs, counting everything such a job comes to hold: its captured files, its record, its takes, its result
+and an intent's WAV. A captured file no stage reads again is removed once its stage has ended. Before a new job, a
+take, a result or an intent is kept, the oldest ended jobs past the bounds go; past them a new job is refused with
+`job_queue_full`, a take or a result ends its job `failed` with `job_queue_full` before anything of it is kept, and
+an intent is refused, each in plain words. The room is reserved from that check until the record commits, and a job
+admitted but still being written counts too, so a submission and a finishing stage never take the same room. A job
+removed to make room before its 24 hours leaves its key's receipt: its key, its id and a repeat of its request get
+the job as it ended (its takes gone, `stage_audio` 404) and nothing runs again. Ended jobs still go after 24 hours.
 
 A review, recognition or alignment upload is decoded within its request, in a
 [spool attempt](audio-inference.md#browser-uploads) that ends with the request; only the decoded WAV joins the job,

@@ -123,14 +123,18 @@ src/voices/edge/studio_jobs.py
 src/voices/engines.py
 src/voices/home.py
 src/voices/jobs/__init__.py
+src/voices/jobs/aside.py
 src/voices/jobs/book.py
 src/voices/jobs/kind.py
 src/voices/jobs/lane.py
 src/voices/jobs/latch.py
 src/voices/jobs/loop.py
 src/voices/jobs/model.py
+src/voices/jobs/receipts.py
 src/voices/jobs/recognition.py
+src/voices/jobs/retire.py
 src/voices/jobs/review.py
+src/voices/jobs/room.py
 src/voices/jobs/runner.py
 src/voices/jobs/stage_runner.py
 src/voices/jobs/stages.py
@@ -274,6 +278,7 @@ tests/test_gate.py
 tests/test_free_recording.py
 tests/test_grant.py
 tests/test_home.py
+tests/test_job_views_recorded.py
 tests/test_jobs_cancel.py
 tests/test_jobs_cancel_dispatch.py
 tests/test_jobs_idempotency.py
@@ -283,6 +288,7 @@ tests/test_jobs_publication_receipt.py
 tests/test_jobs_reads_during_commit.py
 tests/test_jobs_recovery.py
 tests/test_jobs_refused_save.py
+tests/test_jobs_retire.py
 tests/test_jobs_revisions.py
 tests/test_jobs_runner.py
 tests/test_jobs_single_run.py
@@ -302,6 +308,7 @@ tests/test_prompt_loader.py
 tests/test_public_package.py
 tests/test_publication.py
 tests/test_publication_effects.py
+tests/test_publication_entry_size.py
 tests/test_publication_flush.py
 tests/test_publication_recovery.py
 tests/test_publication_refusal.py

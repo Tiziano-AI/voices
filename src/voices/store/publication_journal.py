@@ -5,10 +5,12 @@
 refused, and keeps a receipt for its caller). Every reader skips hidden names, so neither the journal nor anything
 staged is visible.
 
-An entry is read back only whole and consistent: every name it gives is one name in its root or folder (a voice id,
-a render's canonical pair), its fields agree with each other and with its kind (a voice saved under its own id, the
-digest of what it publishes recomputed from what it records, the identities its state needs), so recovery never acts
-on a name or object a damaged or changed entry points to. An entry that fails is left as it is and named.
+An entry is at most ``MAX_ENTRY_BYTES``; a publication whose entry could outgrow that in any later state is refused
+before its first effect (:func:`require_entry_fits`). An entry is read back only whole and consistent: every name it
+gives is one name in its root or folder (a voice id, a render's canonical pair), its fields agree with each other and
+with its kind (a voice saved under its own id, the digest of what it publishes recomputed from what it records, the
+identities its state needs), so recovery never acts on a name or object a damaged or changed entry points to. An
+entry that fails is left as it is and named.
 """
 
 import fcntl
@@ -202,6 +204,36 @@ JournalEntry = RenderEntry | VoiceEntry | DeleteEntry
 _ENTRY: TypeAdapter[JournalEntry] = TypeAdapter(
     Annotated[RenderEntry | VoiceEntry | DeleteEntry, Field(discriminator="kind")]
 )
+_WIDEST_IDENTITY = Identity(device=2**64 - 1, inode=2**64 - 1)
+_OTHER_WIDEST_IDENTITY = Identity(device=2**64 - 1, inode=2**64 - 2)
+# The longest name a render reserves: a timestamp, the longest slug and a collision suffix no folder reaches.
+WIDEST_RENDER_STEM = f"20000101T000000Z__{'a' * 40}-{'9' * 19}"
+TOO_LARGE = (
+    "This save is too large for Voices to keep a record of it: that record would take {size:,} bytes, past the "
+    "{limit:,} Voices reads back. Shorten its name or its text, then try again. Nothing was saved."
+)
+
+
+def encode_entry(entry: JournalEntry) -> bytes:
+    """One entry exactly as the journal writes it."""
+    return entry.model_dump_json(indent=2).encode("utf-8") + b"\n"
+
+
+def require_entry_fits(entry: JournalEntry) -> None:
+    """Refuse, with :class:`InvalidInputError` and before anything is written, a publication whose record could
+    outgrow what :meth:`Journal.read` reads back: measured in its widest form, in its longest state with every
+    identity its later states record at its widest, so no later write can make it unreadable."""
+    widest: dict[str, object] = {"state": "committing"}
+    if isinstance(entry, RenderEntry):
+        widest |= {"staged_wav": _WIDEST_IDENTITY, "staged_sidecar": _OTHER_WIDEST_IDENTITY}
+    elif isinstance(entry, VoiceEntry):
+        widest |= {"staged": _WIDEST_IDENTITY, "replaced": _OTHER_WIDEST_IDENTITY if entry.overwrite else None}
+    _require_size(len(encode_entry(entry.model_copy(update=widest))))
+
+
+def _require_size(size: int) -> None:
+    if size > MAX_ENTRY_BYTES:
+        raise InvalidInputError(TOO_LARGE.format(size=size, limit=MAX_ENTRY_BYTES))
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,11 +275,13 @@ class Journal:
 
     def write(self, entry: JournalEntry) -> None:
         """Replace one entry atomically and durably."""
+        data = encode_entry(entry)
+        _require_size(len(data))  # Never write an entry this journal would refuse to read back.
         temporary = f".{entry.publication_id}{TEMPORARY_SUFFIX}"
         if durable.entry(self.fd, temporary) is not None:
             durable.unlink(self.fd, temporary)
         try:
-            durable.write_file(self.fd, temporary, entry.model_dump_json(indent=2).encode("utf-8") + b"\n")
+            durable.write_file(self.fd, temporary, data)
             durable.sync_file(self.fd, temporary)
             durable.rename(self.fd, temporary, f"{entry.publication_id}{ENTRY_SUFFIX}")
         except Exception:

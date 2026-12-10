@@ -39,7 +39,7 @@ def _created_at(library: Path, voice_id: str) -> str:
 def test_concurrent_saves_of_one_take_publish_one_voice(tmp_path):
     client = studio_client(tmp_path)
     entered, release = threading.Event(), threading.Event()
-    real_prepare = clone_voice.prepare_clone_voice
+    real_prepare = clone_voice.prepare_clone_take
     calls = 0
 
     def held_prepare(**arguments):
@@ -52,7 +52,7 @@ def test_concurrent_saves_of_one_take_publish_one_voice(tmp_path):
     with (
         patch("voices.workflow.clone_voice.normalize_upload_audio", side_effect=decoder()),
         patch("voices.workflow.clone_voice.convert_to_reference_audio", return_value=MOCK_AUDIO),
-        patch.object(service, "prepare_clone_voice", side_effect=held_prepare),
+        patch.object(service, "prepare_clone_take", side_effect=held_prepare),
         client,
     ):
         view = finished(client, review(client))

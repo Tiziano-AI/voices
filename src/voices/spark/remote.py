@@ -73,17 +73,18 @@ class Remote:
         return [self._artifact(artifact) for artifact in found]
 
     def design(self, rows: list[DesignRow], *, overwrite: bool) -> list[VoiceRecord | VoicesError]:
-        """Design and save one voice per row, in one job; each row's saved record or why it failed, in order."""
+        """Design and save one voice per row, in one job; each row's record as the job saved it, whatever holds its
+        id since, or why it failed, in order."""
         view = self._json_job("design", DesignJob(rows=tuple(rows), overwrite=overwrite))
         outcomes: list[VoiceRecord | VoicesError] = []
         for stage in view.stages:
             if stage.state == "failed":
                 outcomes.append(stage_failure(stage))
                 continue
-            voice_id = finished_stage(view, stage.index).voice_id
-            if voice_id is None:
+            saved = finished_stage(view, stage.index).voice
+            if saved is None:
                 raise ServiceControlError(f"Job {view.id} designed a voice but does not say which.")
-            outcomes.append(self.voice(voice_id))
+            outcomes.append(saved)
         return outcomes
 
     def render(self, request: RenderJob) -> OutputArtifact:

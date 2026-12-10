@@ -1,5 +1,12 @@
-"""Clone voice workflows for imported and recorded reference audio."""
+"""Clone voice workflows for imported and recorded reference audio.
 
+The command line's own files are converted by FFmpeg (:func:`prepare_clone_voice`). An upload is decoded once, in
+the bounded CPU child, into the 24 kHz mono 16-bit take that review and save read (:func:`decode_upload_take`);
+saving that take reads its samples in process (:func:`prepare_clone_take`), so it is never decoded a second time.
+"""
+
+import io
+import wave
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -74,6 +81,17 @@ class PreparedVoice:
     reference_wav: bytes
 
 
+def _publish(library: Path, prepared: PreparedVoice, overwrite: bool) -> VoiceRecord:
+    """Save a prepared clone voice under a publication of its own."""
+    return publication.publish_voice(
+        library,
+        prepared.record,
+        prepared.reference_wav,
+        overwrite=overwrite,
+        publication_id=publication.new_publication_id(),
+    )
+
+
 def clone_reference_voice(
     *,
     voice_id: str,
@@ -96,13 +114,32 @@ def clone_reference_voice(
         overwrite=overwrite,
         engine=engine,
     )
-    return publication.publish_voice(
-        library,
-        prepared.record,
-        prepared.reference_wav,
+    return _publish(library, prepared, overwrite)
+
+
+def clone_take_voice(
+    *,
+    voice_id: str,
+    name: str | None,
+    take: bytes,
+    transcript: str,
+    language: str,
+    library: Path,
+    overwrite: bool,
+    engine: Engine,
+) -> VoiceRecord:
+    """Create and persist one cloned voice from a decoded upload's take (:func:`decode_upload_take`)."""
+    prepared = prepare_clone_take(
+        voice_id=voice_id,
+        name=name,
+        take=take,
+        transcript=transcript,
+        language=language,
+        library=library,
         overwrite=overwrite,
-        publication_id=publication.new_publication_id(),
+        engine=engine,
     )
+    return _publish(library, prepared, overwrite)
 
 
 def prepare_clone_voice(
@@ -121,11 +158,36 @@ def prepare_clone_voice(
     An id the library would refuse is refused before any audio is converted. A caller that may have to repeat the
     save keeps what this returns and publishes exactly that again, so a repeat never makes a different voice.
     """
+    draft = _clone_draft(voice_id, name, transcript, language, library, overwrite, engine)
+    return _prepared(draft, convert_to_reference_audio(audio_path, config.FALLBACK_SAMPLE_RATE))
+
+
+def prepare_clone_take(
+    *,
+    voice_id: str,
+    name: str | None,
+    take: bytes,
+    transcript: str,
+    language: str,
+    library: Path,
+    overwrite: bool,
+    engine: Engine,
+) -> PreparedVoice:
+    """Build, as :func:`prepare_clone_voice` does, one cloned voice from a decoded upload's take: its samples are
+    read in process, never decoded again, and give the reference WAV FFmpeg's conversion of that take would."""
+    draft = _clone_draft(voice_id, name, transcript, language, library, overwrite, engine)
+    return _prepared(draft, take_samples(take))
+
+
+def _clone_draft(
+    voice_id: str, name: str | None, transcript: str, language: str, library: Path, overwrite: bool, engine: Engine
+) -> VoiceDraft:
+    """Validate what a clone voice is saved as, refusing an id the library would refuse, before any audio is read."""
     voice_id = require_voice_id(voice_id)
     language = require_supported_language(language)
     transcript = require_non_empty_text("reference text", transcript)
     require_voice_save(library, voice_id, overwrite=overwrite)
-    voice_draft = VoiceDraft(
+    return VoiceDraft(
         id=voice_id,
         name=name or display_name_from_voice_id(voice_id),
         created_at=utc_now(),
@@ -134,9 +196,28 @@ def prepare_clone_voice(
         reference_text=transcript,
         source=ClonedVoiceSource(kind="clone"),
     )
-    audio = _require_decoded_audio(convert_to_reference_audio(audio_path, config.FALLBACK_SAMPLE_RATE))
-    reference_wav = encode_wav(audio, config.FALLBACK_SAMPLE_RATE)
-    return PreparedVoice(finalize_voice_record(voice_draft, reference_wav), reference_wav)
+
+
+def _prepared(draft: VoiceDraft, samples: np.ndarray) -> PreparedVoice:
+    reference_wav = encode_wav(_require_decoded_audio(samples), config.FALLBACK_SAMPLE_RATE)
+    return PreparedVoice(finalize_voice_record(draft, reference_wav), reference_wav)
+
+
+def take_samples(take: bytes) -> np.ndarray:
+    """The float32 samples of a decoded take, a 24 kHz mono 16-bit WAV, scaled as :func:`convert_to_reference_audio`
+    scales FFmpeg's output; anything else is refused."""
+    rate = config.FALLBACK_SAMPLE_RATE
+    try:
+        with wave.open(io.BytesIO(take), "rb") as decoded:
+            shape = (decoded.getnchannels(), decoded.getsampwidth(), decoded.getframerate())
+            frames = decoded.readframes(decoded.getnframes())
+    except (EOFError, wave.Error) as exc:
+        raise AudioConversionError(f"The take is not a readable WAV: {exc}") from exc
+    if shape != (1, 2, rate):
+        raise AudioConversionError(f"The take is {shape}, not the mono 16-bit {rate} Hz audio a decoded upload is.")
+    if not frames:
+        raise AudioConversionError("The take holds no audio.")
+    return np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32767.0
 
 
 def transcribe_clone_audio(

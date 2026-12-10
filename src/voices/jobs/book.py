@@ -23,22 +23,29 @@ and loading raises every revision by ``GAP``: above any a previous process could
 A new job whose store write raised may still have appeared on disk. Its client key's next submission settles it
 before any other id is made (:meth:`JobBook.keyed`): the job that appeared is that submission's, once made durable.
 
-The book also keeps what it found and could not act on at load: job folders whose record cannot be read, and second
-copies of a client key's job, of which it runs only one (the furthest along, else the first submitted). Each is
-reported (:meth:`JobBook.problems`) for as long as its folder is there.
+A job is removed (:meth:`JobBook.retire`) by hiding its folder in one rename; the book forgets it as soon as that
+rename is made, even when the flush after it fails, so nothing shown or asked for afterwards reaches a folder that
+is gone. Only once that flush succeeds may its owner settle what the job left elsewhere (``voices.jobs.retire``). A
+job removed to make room first leaves its key's receipt (``voices.jobs.receipts``), so the key finds the job as it
+ended rather than nothing, and a repeat of its request never runs it again.
+
+At load, of two records of one client key only one runs (the furthest along, else the first submitted): the others
+are set aside on disk, durably, before anything can run, so no later start runs them either. They, and records that
+cannot be read, are reported (:meth:`JobBook.problems`, ``voices.jobs.aside``) for as long as they are there.
 """
 
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Final
 
 from voices.domain.errors import JobNotFoundError, JobRecordError, JobStoreUnwritableError
+from voices.jobs.aside import JobProblem, SetAside
 from voices.jobs.model import Job
+from voices.jobs.receipts import Receipts, compacted
 from voices.jobs.store import JobStore, key_mark, unwritable
 
 Clock = Callable[[], datetime]
@@ -48,15 +55,6 @@ GAP: Final = 1 << 20  # Revisions a job may be shown past its last record; loadi
 def utc_clock() -> datetime:
     """The wall clock that stamps when jobs and stages change state."""
     return datetime.now(UTC)
-
-
-@dataclass(frozen=True, slots=True)
-class JobProblem:
-    """Something kept that Voices does not act on as it is (a job folder, an interrupted save's record): where it is,
-    and what a person can do, in plain words."""
-
-    folder: Path
-    text: str
 
 
 @dataclass(slots=True)
@@ -80,46 +78,45 @@ class JobBook:
         self._writers: dict[str, threading.RLock] = {}
         self._turns: dict[str, _Turns] = {}
         self._unsure: dict[str, str] = {}  # Client key -> a new job whose write raised: it may have appeared.
-        self._damaged: dict[str, str] = {}
-        self._repeats: dict[str, str] = {}  # A second copy's job id -> the id of the job run for its key.
+        self._receipts: dict[str, Job] = {}  # Client key -> its job as it ended, removed to make room.
+        self.receipts = Receipts(store.root)
+        self.aside = SetAside(store.root, store.exists)
         self._held: set[str] = set()
         self._recorded: dict[str, int] = {}  # Each job's revision in its record.
         self._sequence = 0
 
     def load(self) -> None:
-        """Read every job from the store, noting each record that cannot be read and each second copy of a job."""
-        loaded = self.store.load()
+        """Read every job and receipt from the store, noting each record that cannot be read, and set aside every
+        second copy of a client key's job, durably, before showing any job. A store that refuses raises."""
+        loaded, kept = self.store.load(), self.receipts.load()
         copies: dict[str, list[Job]] = {}
         for job in loaded.jobs:
             copies.setdefault(job.client_key, []).append(job)
+        runs = {key: sorted(records, key=_precedence) for key, records in copies.items()}
+        with self.recording():
+            aside = [
+                (self.store.set_aside(repeat.id), first.id) for first, *repeats in runs.values() for repeat in repeats
+            ]
+            if aside:
+                self.store.flush()
+        for name, cause in {**loaded.damaged, **kept.damaged}.items():
+            self.aside.unreadable(name, cause)
+        for name in loaded.set_aside:
+            self.aside.copy(name, None)
+        for name, first in aside:
+            self.aside.copy(name, first)
         with self.lock:
-            self._damaged = dict(loaded.damaged)
-            for records in copies.values():
-                kept, *repeats = sorted(records, key=_precedence)
-                self._show_new(kept.model_copy(update={"revision": kept.revision + GAP}), kept.revision)
-                for repeat in repeats:
-                    self._repeats[repeat.id] = kept.id
-                    self._sequence = max(self._sequence, repeat.sequence)
+            for first, *repeats in runs.values():
+                self._show_new(first.model_copy(update={"revision": first.revision + GAP}), first.revision)
+                self._sequence = max(self._sequence, *(repeat.sequence for repeat in repeats), first.sequence)
+            for receipt in sorted(kept.receipts, key=lambda job: job.sequence):
+                self._sequence = max(self._sequence, receipt.sequence)
+                if receipt.client_key not in self._keys:  # A job still kept outlived a removal cut short.
+                    self._receipts[receipt.client_key] = receipt
 
     def problems(self) -> list[JobProblem]:
-        """Each kept folder Voices does not act on as it is, while that folder is there, in plain words naming it."""
-        damaged, repeats = self._set_aside()
-        root = self.store.root
-        found = [
-            JobProblem(
-                root / job_id,
-                f"Voices cannot read the job kept in {root / job_id} ({cause}), so it did not resume that job. "
-                "Look at that folder, then remove it. Other work carries on.",
-            )
-            for job_id, cause in damaged.items()
-        ]
-        for job_id, kept in repeats.items():
-            text = (
-                f"The job kept in {root / job_id} is a second copy of the job in {root / kept}, so Voices did not "
-                "run it. Remove that folder. Other work carries on."
-            )
-            found.append(JobProblem(root / job_id, text))
-        return found
+        """Each record Voices cannot read and each copy it set aside, while it is there, in plain words naming it."""
+        return self.aside.problems()
 
     def get(self, job_id: str) -> Job:
         with self.lock:
@@ -144,20 +141,22 @@ class JobBook:
                     del self._turns[client_key]
 
     def keyed(self, client_key: str) -> Job | None:
-        """Return the job a client key submitted, if it is still kept. Holding that key's turn, settle first a
-        submission of it whose write raised: the job it made is returned once durable, or None if none appeared."""
+        """Return the job a client key submitted, if it is still kept, else its receipt's (:meth:`retire`). Holding
+        that key's turn, settle first a submission of it whose write raised: the job it made is returned once
+        durable, or None if none appeared."""
         with self.lock:
             job = self._jobs.get(self._keys.get(client_key, ""))
             unsure = None if job is not None else self._unsure.get(client_key)
+            if job is None and unsure is None:
+                return self._receipts.get(client_key)
         if unsure is None:
             return job
         try:
             with self.recording():
                 found = self.store.settle_new(unsure)
         except JobRecordError as exc:
-            found, cause = None, str(exc)
-            with self.lock:
-                self._damaged[unsure] = cause  # Its key then submits nothing until the folder is gone.
+            found = None
+            self.aside.unreadable(unsure, str(exc))  # Its key then submits nothing until the folder is gone.
         with self.lock:
             del self._unsure[client_key]
             if found is not None:
@@ -165,10 +164,26 @@ class JobBook:
         return found
 
     def damaged(self, client_key: str) -> str | None:
-        """Name the folder of a job this key may have made whose record could not be read, while it is still there."""
-        mark = key_mark(client_key)
-        damaged, _repeats = self._set_aside()
-        return next((str(self.store.root / job_id) for job_id in damaged if job_id.startswith(mark)), None)
+        """Name a job folder or receipt this key may have made whose record could not be read, while it is there."""
+        return self.aside.damaged(key_mark(client_key))
+
+    def receipt(self, job_id: str) -> Job | None:
+        """The receipt a job removed to make room left, while it is kept."""
+        with self.lock:
+            return next((job for job in self._receipts.values() if job.id == job_id), None)
+
+    def kept_receipts(self) -> list[Job]:
+        """Every receipt kept, the oldest ended first."""
+        with self.lock:
+            return sorted(self._receipts.values(), key=lambda job: job.since)
+
+    def drop_receipt(self, receipt: Job) -> None:
+        """Drop one receipt durably; its client key may then submit anew."""
+        with self.recording():
+            self.receipts.remove(receipt.id)
+        with self.lock:
+            if self._receipts.get(receipt.client_key) == receipt:
+                del self._receipts[receipt.client_key]
 
     def jobs(self) -> list[Job]:
         """Every kept job, in submit order."""
@@ -286,18 +301,28 @@ class JobBook:
         now = self.clock()
         return [job for job in self.jobs() if job.ended and job.since + keep <= now]
 
-    def remove(self, job_id: str) -> None:
-        """Remove one job and its files; the client key that made it may then submit anew."""
+    def retire(self, job_id: str, *, receipt: bool) -> None:
+        """Take a job out of sight: hide its folder in one rename (:meth:`JobStore.hide`), forget it at once, and
+        return once that rename is durable. With ``receipt`` its key's receipt is written first, and its key then
+        finds that. A disk that refuses raises :class:`JobStoreUnwritableError`: before the rename nothing is
+        forgotten; after it the job is forgotten all the same, its hidden folder left for its owner to finish."""
         with self.writing(job_id):
+            job = self.get(job_id)
+            kept = compacted(job) if receipt else None
             with self.recording():
-                self.store.remove(job_id)
+                if kept is not None:
+                    self.receipts.write(kept)
+                self.store.hide(job_id)
             with self.lock:
-                job = self._jobs.pop(job_id)
-                del self._recorded[job_id]
+                del self._jobs[job_id], self._recorded[job_id]
                 self._held.discard(job_id)
                 self._writers.pop(job_id, None)
                 if self._keys.get(job.client_key) == job_id:
                     del self._keys[job.client_key]
+                if kept is not None:
+                    self._receipts[job.client_key] = kept
+            with self.recording():
+                self.store.flush()
 
     @contextmanager
     def recording(self) -> Iterator[None]:
@@ -322,25 +347,6 @@ class JobBook:
     def _may_show(self, job: Job) -> bool:
         """Whether ``job`` may be shown unrecorded: below the revision a process loading its record starts at."""
         return job.revision < self._recorded[job.id] + GAP
-
-    def _set_aside(self) -> tuple[dict[str, str], dict[str, str]]:
-        """The unreadable folders (with why) and second copies (with the job run instead) still there; a folder
-        removed since is forgotten, and its client key is free again. The disk is read outside ``lock``."""
-        with self.lock:
-            damaged, repeats = dict(self._damaged), dict(self._repeats)
-        gone = [job_id for job_id in _ids(damaged, repeats) if not self.store.exists(job_id)]
-        with self.lock:
-            for job_id in gone:
-                self._damaged.pop(job_id, None)
-                self._repeats.pop(job_id, None)
-        return (
-            {job_id: cause for job_id, cause in damaged.items() if job_id not in gone},
-            {job_id: kept for job_id, kept in repeats.items() if job_id not in gone},
-        )
-
-
-def _ids(*maps: Mapping[str, str]) -> Iterable[str]:
-    return {job_id for mapping in maps for job_id in mapping}
 
 
 def _precedence(job: Job) -> tuple[bool, int, int, str]:

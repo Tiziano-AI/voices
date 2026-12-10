@@ -92,8 +92,9 @@ def test_a_new_take_removes_the_oldest_ended_takes_beyond_the_count_bound(tmp_pa
 
     third = jobs.submit(PREVIEW.model_copy(update={"text": "Third."}), client_key="third")
 
+    assert jobs.get(first.id).state == "done", "Removed to make room, its key's receipt answers as it ended."
     with pytest.raises(JobNotFoundError):
-        jobs.get(first.id)
+        jobs.stage_audio(first.id, 0)
     assert {job.id for job in jobs.jobs()} == {render.id, second.id, third.id}
     assert not (tmp_path / "jobs" / first.id).exists()
 
@@ -181,7 +182,7 @@ def test_a_job_removed_after_its_take_was_published_but_not_recorded_leaves_no_r
     assert receipt.exists()
 
     clock.advance(timedelta(hours=25).total_seconds())
-    jobs.takes.purge(timedelta(hours=24))
+    jobs.room.purge(timedelta(hours=24))
 
     with pytest.raises(JobNotFoundError):
         jobs.get(job.id)

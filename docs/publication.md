@@ -12,7 +12,10 @@ Each root keeps a journal, `<root>/.publications/`: a lock that serializes every
 `<publication_id>.json` record per publication that has begun and not finished, or that finished and keeps a receipt
 for its caller (`keep_receipt`). A record is `staging` (names reserved, nothing visible yet), `committing` (everything
 staged is durable; the commit point), `cleaning` (published; only hidden leftovers remain), `done` (a receipt) or
-`refused` (a save that will never be published: [Refused saves](#refused-saves)).
+`refused` (a save that will never be published: [Refused saves](#refused-saves)). A record is at most 1 MiB, what
+recovery reads back: a publication whose record could pass that in any later state (its staged and replaced files'
+identities at their widest, a render's longest name) is refused with `invalid_input` before the journal is opened or
+anything is staged, so its root stays as it was.
 
 A record never says more than the disk holds durably. Each state follows a flush of every folder whose names it
 depends on: a render flushes its voice's output folder and the outputs root before it commits, at every attempt, so a

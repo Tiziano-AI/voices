@@ -6,18 +6,22 @@ ended. ``reason`` says why a queued job waits; while the queue is paused because
 every job that has not ended shows that instead (``queue_stalled``), whatever state it last recorded.
 ``cancel_held`` says its cancel is honoured but not yet recorded, because the store cannot record it. A stage
 shows what its kind produced once there is something to show: a preview's take (and the outputs pair it was
-exported to), a render's outputs pair, a designed voice's id, a review's draft (and the voice its take was saved
-as), or a recognition's or an alignment's result document.
+exported to), a render's outputs pair, a designed voice (its id and its record as saved), a review's draft (and the
+voice its take was saved as), or a recognition's or an alignment's result document.
+
+A view is projected from the job's record alone, never from the library or the outputs: an outputs pair is the
+names its publication recorded with the sidecar its recorded draft made, and a designed voice the record its stage
+saved. Shaping a view therefore reads no file, so it never stalls the event loop that answers it, and a finished
+job keeps reporting what it made even once that pair or voice is moved, replaced or deleted.
 """
 
 from datetime import datetime
-from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
+from pydantic import BaseModel, ConfigDict, JsonValue
 
 from voices.domain.alignment_contracts import AlignmentResult
-from voices.domain.contracts import OutputDraft, OutputRecord
+from voices.domain.contracts import OutputDraft, VoiceRecord
 from voices.domain.errors import JobRecordError
 from voices.domain.speech_contracts import SpeechInput
 from voices.domain.transcription_contracts import TranscriptionResult
@@ -26,7 +30,7 @@ from voices.jobs.kind import parse_stage
 from voices.jobs.loop import Stall
 from voices.jobs.model import Job, JobState, JsonObject, Stage, StageState, WaitCode
 from voices.jobs.review import ReviewStageOutput
-from voices.jobs.stages import SpeechStageOutput
+from voices.jobs.stages import SpeechStageOutput, VoiceToSave
 
 QUEUE_STALLED = "queue_stalled"
 
@@ -70,6 +74,7 @@ class StageView(_View):
     clip: PreviewClip | None = None
     artifact: RenderArtifact | None = None
     voice_id: str | None = None
+    voice: VoiceRecord | None = None
     review: CloneReviewDraft | None = None
     transcription: TranscriptionResult | None = None
     alignment: AlignmentResult | None = None
@@ -95,7 +100,6 @@ class JobView(_View):
 def job_views(
     jobs: list[Job],
     selected: list[Job],
-    out_dir: Path,
     now: datetime,
     stall: Stall | None = None,
     held: frozenset[str] = frozenset(),
@@ -107,35 +111,19 @@ def job_views(
     open_sequences = [job.sequence for job in jobs if not job.ended]
     stalled = None if stall is None else WaitView(code=QUEUE_STALLED, text=stall.text, holder=None, since=stall.since)
     return [
-        _job_view(job, sum(sequence < job.sequence for sequence in open_sequences), out_dir, now, stalled, held)
+        _job_view(job, sum(sequence < job.sequence for sequence in open_sequences), now, stalled, held)
         for job in selected
     ]
 
 
-def output_artifact(out_dir: Path, published: JsonValue) -> RenderArtifact | None:
-    """The outputs pair a stage recorded, read back from its sidecar; None when it is no longer there."""
+def published_artifact(draft: OutputDraft, published: JsonValue) -> RenderArtifact | None:
+    """The outputs pair a publication recorded, with the sidecar its draft made, read from no folder: what was
+    published then, wherever that pair is now; None while it recorded none (nothing published, or an intent)."""
     if not isinstance(published, dict):
         return None
-    voice_id, wav, sidecar = published.get("voice_id"), published.get("wav"), published.get("sidecar")
-    if not (isinstance(voice_id, str) and isinstance(wav, str) and isinstance(sidecar, str)):
-        return None
-    try:
-        record = OutputRecord.model_validate_json((out_dir / voice_id / sidecar).read_bytes())
-    except OSError, ValidationError:
-        return None
-    return RenderArtifact(
-        record=record,
-        audio_url=f"/api/outputs/{voice_id}/{wav}",
-        sidecar_url=f"/api/outputs/{voice_id}/{sidecar}",
-    )
-
-
-def recorded_artifact(draft: OutputDraft, published: JsonObject) -> RenderArtifact:
-    """The outputs pair a take's publication recorded, with the sidecar its draft made, read from no folder: what
-    was published then, wherever that pair is now."""
     wav, sidecar = published.get("wav"), published.get("sidecar")
     if not (isinstance(wav, str) and isinstance(sidecar, str)):
-        raise JobRecordError(f"A publication of {draft.voice_id}'s take recorded no outputs pair it can name.")
+        return None
     return RenderArtifact(
         record=draft.record(wav),
         audio_url=f"/api/outputs/{draft.voice_id}/{wav}",
@@ -143,9 +131,15 @@ def recorded_artifact(draft: OutputDraft, published: JsonObject) -> RenderArtifa
     )
 
 
-def _job_view(
-    job: Job, ahead: int, out_dir: Path, now: datetime, stalled: WaitView | None, held: frozenset[str]
-) -> JobView:
+def recorded_artifact(draft: OutputDraft, published: JsonObject) -> RenderArtifact:
+    """The outputs pair a take's publication recorded (:func:`published_artifact`), which it must have recorded."""
+    artifact = published_artifact(draft, published)
+    if artifact is None:
+        raise JobRecordError(f"A publication of {draft.voice_id}'s take recorded no outputs pair it can name.")
+    return artifact
+
+
+def _job_view(job: Job, ahead: int, now: datetime, stalled: WaitView | None, held: frozenset[str]) -> JobView:
     reason = None if job.reason is None or job.state != "queued" else WaitView(**job.reason.model_dump())
     return JobView(
         id=job.id,
@@ -159,23 +153,23 @@ def _job_view(
         reason=reason if stalled is None or job.ended else stalled,
         ahead=ahead if job.state == "queued" else 0,
         observed_at=now,
-        stages=[_stage_view(job, stage, out_dir) for stage in job.stages],
+        stages=[_stage_view(job, stage) for stage in job.stages],
     )
 
 
-def _stage_view(job: Job, stage: Stage, out_dir: Path) -> StageView:
+def _stage_view(job: Job, stage: Stage) -> StageView:
     error = None if stage.error is None else StageErrorView(code=stage.error.code, message=stage.error.message)
     view = StageView(index=stage.index, state=stage.state, since=stage.since, error=error)
-    if stage.state != "done":
+    if stage.state != "done" or stage.output is None:
         return view
     result: JsonObject = stage.result or {}
     if job.kind == "render":
-        return view.model_copy(update={"artifact": output_artifact(out_dir, result)})
+        draft = parse_stage(SpeechStageOutput, stage.output).draft
+        return view.model_copy(update={"artifact": published_artifact(draft, result)})
     if job.kind == "design":
         voice_id = result.get("voice_id")
-        return view.model_copy(update={"voice_id": voice_id if isinstance(voice_id, str) else None})
-    if stage.output is None:
-        return view
+        saved = parse_stage(VoiceToSave, stage.output).voice  # Exactly what its publication saved.
+        return view.model_copy(update={"voice_id": voice_id if isinstance(voice_id, str) else None, "voice": saved})
     if job.kind == "transcribe":
         return view.model_copy(update={"transcription": parse_stage(TranscriptionResult, stage.output)})
     if job.kind == "align":
@@ -201,7 +195,7 @@ def _stage_view(job: Job, stage: Stage, out_dir: Path) -> StageView:
                 reference_text_sha256=draft.reference_text_sha256,
             ),
         )
-        return view.model_copy(update={"clip": clip, "artifact": output_artifact(out_dir, result.get("export"))})
+        return view.model_copy(update={"clip": clip, "artifact": published_artifact(draft, result.get("export"))})
     reviewed = parse_stage(ReviewStageOutput, stage.output)
     saved = result.get("save")
     review = CloneReviewDraft(

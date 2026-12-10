@@ -11,8 +11,10 @@ import errno
 import json
 import os
 import shutil
+from datetime import timedelta
 
 import pytest
+from fakes.clock import FakeClock
 from fakes.engine import FakeEngine
 from helpers import seed_voice
 from job_scenarios import DESIGN, RENDER, drain, runner, speaking, take
@@ -124,16 +126,17 @@ def test_two_records_of_one_key_found_at_start_run_once_and_the_other_is_reporte
     again = runner(base, engine)
     assert [job.id for job in again.jobs()] == [first.id]
     (problem,) = again.problems
-    assert problem.folder == base / "jobs" / copy
+    aside = base / "jobs" / f".copy-{copy}"
+    assert problem.folder == aside
     assert problem.text == (
-        f"The job kept in {base / 'jobs' / copy} is a second copy of the job in {base / 'jobs' / first.id}, so "
-        "Voices did not run it. Remove that folder. Other work carries on."
+        f"The job kept in {aside} is a second copy of the job in {base / 'jobs' / first.id}, so "
+        "Voices set it aside and never runs it. Remove that folder. Other work carries on."
     )
     assert again.submit(RENDER, client_key="one").id == first.id
     drain(again)
     assert (len(engine.arguments("speak")), renders(base)) == (1, 1)
 
-    shutil.rmtree(base / "jobs" / copy)
+    shutil.rmtree(aside)
     assert again.problems == []
 
 
@@ -148,9 +151,26 @@ def test_of_two_records_of_one_key_the_one_that_ran_is_kept_and_nothing_runs_aga
     engine = FakeEngine()
     again = runner(base, engine)
     assert [(job.id, job.state) for job in again.jobs()] == [(done.id, "done")]
-    assert [problem.folder.name for problem in again.problems] == [waiting]
+    assert [problem.folder.name for problem in again.problems] == [f".copy-{waiting}"]
     drain(again)
     assert engine.calls == [] and renders(base) == 1
+
+
+def test_a_second_copy_never_runs_once_the_job_that_ran_for_its_key_is_purged(base):
+    """The cold read's case: the copy is set aside on disk at the first start, so no later start runs it."""
+    first = runner(base, FakeEngine()).submit(RENDER, client_key="one")
+    copy = second_copy(base, first.id, "one", sequence=first.sequence + 1)
+    engine, clock = FakeEngine(), FakeClock()
+    drain(runner(base, engine, clock=clock))
+    clock.advance(timedelta(hours=25).total_seconds())
+
+    purged = runner(base, engine, clock=clock)  # Its start purges the job that ran.
+    assert purged.jobs() == []
+    restarted = runner(base, engine, clock=clock)
+    drain(restarted)
+
+    assert (len(engine.arguments("speak")), renders(base), restarted.jobs()) == (1, 1, [])
+    assert [problem.folder.name for problem in restarted.problems] == [f".copy-{copy}"]
 
 
 def test_failed_engine_outcome_survives_write_stall(base, monkeypatch):

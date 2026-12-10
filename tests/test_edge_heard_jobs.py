@@ -4,6 +4,7 @@ before the upload is decoded; what a job keeps is the decoded clip, the file's n
 
 import hashlib
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from fakes.engine import FakeEngine
@@ -13,6 +14,8 @@ from spark_client_rig import PCM, wav_bytes
 from studio_app import finished, studio_client
 
 from voices.catalog import SPARK
+from voices.store import publication
+from voices.store.library_store import REFERENCE_AUDIO_NAME
 from voices.store.output_store import list_output_artifacts
 
 CLIP = wav_bytes()
@@ -91,6 +94,32 @@ def test_a_reviewed_take_sent_as_a_file_is_saved_once_and_an_existing_voice_only
     assert replaced.status_code == 200
     record = replaced.json()["record"]
     assert (record["id"], record["reference_text"], record["source"]["kind"]) == ("taken", "Hello there.", "clone")
+
+
+def test_upload_spool_double_decode(tmp_path: Path):
+    """The cold read's case: a take sent as a file is decoded once, in the bounded child, and saved from that WAV;
+    no copy of it is spooled and no second, unbounded conversion runs."""
+    spool, spooled = tmp_path / "spool", []
+    form = {"voice_id": "taken", "name": "Taken", "transcript": "Hello there.", "language": "English"}
+    publish_voice = publication.publish_voice
+
+    def counting(*arguments: Any, **options: Any) -> Any:
+        spooled.append(sorted(path.name for path in spool.rglob("*.wav")))
+        return publish_voice(*arguments, **options)
+
+    with (
+        patch("voices.workflow.clone_voice.normalize_upload_audio", side_effect=normalize) as decode,
+        patch("voices.workflow.clone_voice.convert_to_reference_audio", return_value=PCM / 32767.0) as convert,
+        patch.object(publication, "publish_voice", side_effect=counting),
+        studio_client(tmp_path, spool_parent=spool) as client,
+    ):
+        saved = client.post("/api/clone/save-file", files={"audio": ("t.wav", CLIP)}, data=form)
+
+    assert saved.status_code == 200, saved.text
+    assert (decode.call_count, convert.call_count) == (1, 0)
+    assert len(spooled) == 1 and len(spooled[0]) <= 1, spooled
+    reference = tmp_path / "voices" / "taken" / REFERENCE_AUDIO_NAME
+    assert reference.read_bytes() == wav_bytes(PCM, 24_000), "Saved exactly as the bounded child decoded it."
 
 
 def test_the_outputs_route_reads_one_voices_pairs_or_the_one_named(tmp_path: Path):

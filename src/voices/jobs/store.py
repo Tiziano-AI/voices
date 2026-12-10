@@ -3,9 +3,13 @@
 ``<root>/<job_id>/job.json`` is a job's record. Beside it are the inputs captured at submit (``ref-<sha256>.wav``)
 and each stage's output (``stage-<index>.wav``), each read back only when its bytes still match the digest the
 record holds. A new job is written under a hidden name and appears in one rename; a record is replaced by renaming
-a hidden temporary over it; a removed job is renamed hidden before its files go. Loading clears what an interrupted
-step left hidden and reports each record it cannot read, leaving that folder as it is. A job's id, its folder's
-name, begins with a mark of its client key, so a folder whose record cannot be read still says which key it holds.
+a hidden temporary over it. A job is removed in two steps: its folder is hidden (``.gone-<id>``) and that rename
+flushed before anything else acts on its being gone, then, once its owner has settled what the job left elsewhere,
+its files go. A second copy of a client key's job is set aside under ``.copy-<id>``, which no start runs. Loading
+clears a new job that never appeared, names each copy set aside and reports each record it cannot read, leaving those
+folders as they are; a job hidden but not yet removed is left for its owner to finish (:meth:`JobStore.retiring`). A
+job's id, its folder's name, begins with a mark of its client key, so a folder whose record cannot be read still
+says which key it holds.
 
 Both homes keep their jobs across restarts, so each step is flushed before the next, and both change the disk only
 through ``voices.store.durable``'s effects: one code path. Two steps are not flushed on their own: a stage's take or
@@ -33,7 +37,9 @@ RECORD = "job.json"
 RECORD_TEMPORARY = ".job.json.tmp"
 PROBE = ".probe"
 _JOB_ID = re.compile(r"[0-9a-f]{32}")
-_HIDDEN_JOB = re.compile(r"\.(?:new|gone)-[0-9a-f]{32}")
+_NEW_JOB = re.compile(r"\.new-[0-9a-f]{32}")
+_RETIRING = re.compile(r"\.gone-([0-9a-f]{32})")
+_SET_ASIDE = re.compile(r"\.copy-[0-9a-f]{32}")
 _BLOB_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*\.wav")
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
 
@@ -73,10 +79,12 @@ def unwritable(root: Path, error: OSError) -> JobStoreUnwritableError:
 
 @dataclass(frozen=True, slots=True)
 class LoadedJobs:
-    """Every job record found and, by job id, why each job folder's record cannot be read, in a few plain words."""
+    """Every job record found; by job id, why each job folder's record cannot be read, in a few plain words; and the
+    folders of second copies set aside."""
 
     jobs: tuple[Job, ...]
     damaged: Mapping[str, str]
+    set_aside: tuple[str, ...] = ()
 
 
 class JobStore:
@@ -86,21 +94,25 @@ class JobStore:
         self.root = root.expanduser().resolve(strict=False)
 
     def load(self) -> LoadedJobs:
-        """Read every job, creating the root when missing; clear hidden leftovers of interrupted steps."""
+        """Read every job, creating the root when missing; clear a new job that never appeared."""
         durable.make_directories(self.root, 0o700)
         jobs: list[Job] = []
         damaged: dict[str, str] = {}
+        set_aside: list[str] = []
         with self._root() as root_fd:
             for name in sorted(os.listdir(root_fd)):
-                if _HIDDEN_JOB.fullmatch(name) and durable.is_directory(durable.entry(root_fd, name)):
-                    durable.remove_tree(root_fd, name)  # A job that never appeared, or one being removed.
+                folder = durable.is_directory(durable.entry(root_fd, name))
+                if folder and _NEW_JOB.fullmatch(name):
+                    durable.remove_tree(root_fd, name)
                     self._flush_directory(root_fd)
+                elif folder and _SET_ASIDE.fullmatch(name):
+                    set_aside.append(name)
                 elif _JOB_ID.fullmatch(name):
                     try:
                         jobs.append(self._load(root_fd, name))
                     except JobRecordError as exc:
                         damaged[name] = str(exc)
-        return LoadedJobs(tuple(jobs), damaged)
+        return LoadedJobs(tuple(jobs), damaged, tuple(set_aside))
 
     def exists(self, job_id: str) -> bool:
         """Whether a job's folder is still there, readable or not."""
@@ -202,25 +214,47 @@ class JobStore:
     def sizes(self, job_id: str) -> dict[str, int]:
         """The bytes of each of a job's regular files, by name."""
         with self._job(job_id) as job_fd:
-            entries = {name: durable.entry(job_fd, name) for name in os.listdir(job_fd)}
-            return {
-                name: entry.st_size
-                for name, entry in entries.items()
-                if entry is not None and durable.is_regular_file(entry)
-            }
+            return _file_sizes(job_fd)
 
     def size(self, job_id: str) -> int:
         """Count the bytes of a job's regular files."""
         return sum(self.sizes(job_id).values())
 
-    def remove(self, job_id: str) -> None:
-        """Remove a job and its files: its name goes in one rename, then everything under it."""
-        hidden = f".gone-{job_id}"
+    def hide(self, job_id: str) -> None:
+        """Take a job out of sight in one rename, to ``.gone-<id>``; :meth:`flush` makes that durable."""
         with self._root() as root_fd:
-            durable.rename(root_fd, job_id, hidden)
+            durable.rename(root_fd, job_id, f".gone-{job_id}")
+
+    def set_aside(self, job_id: str) -> str:
+        """Rename a second copy of a job to ``.copy-<id>``, which no start runs, and return that name; :meth:`flush`
+        makes it durable."""
+        name = f".copy-{job_id}"
+        with self._root() as root_fd:
+            durable.rename(root_fd, job_id, name)
+        return name
+
+    def flush(self) -> None:
+        """Make the root's names durable: the jobs that appeared, were hidden or were set aside."""
+        with self._root() as root_fd:
             self._flush_directory(root_fd)
-            durable.remove_tree(root_fd, hidden)
-            self._flush_directory(root_fd)
+
+    def retiring(self) -> dict[str, int]:
+        """Each job hidden for removal whose files are still there, with their bytes."""
+        found: dict[str, int] = {}
+        with self._root() as root_fd:
+            for name in sorted(os.listdir(root_fd)):
+                hidden = _RETIRING.fullmatch(name)
+                if hidden and durable.is_directory(durable.entry(root_fd, name)):
+                    with _directory(root_fd, name, self.root / name) as job_fd:
+                        found[hidden[1]] = sum(_file_sizes(job_fd).values())
+        return found
+
+    def discard(self, job_id: str) -> None:
+        """Remove the files of a job :meth:`hide` hid, then flush the root."""
+        with self._root() as root_fd:
+            if durable.entry(root_fd, f".gone-{job_id}") is not None:
+                durable.remove_tree(root_fd, f".gone-{job_id}")
+                self._flush_directory(root_fd)
 
     def _load(self, root_fd: int, job_id: str) -> Job:
         """Read one job's record; refuse it, saying why in a few plain words, when it is not that job's whole record."""
@@ -277,6 +311,13 @@ def _directory(parent_fd: int, name: str, path: Path) -> Iterator[int]:
         yield fd
     finally:
         os.close(fd)
+
+
+def _file_sizes(folder_fd: int) -> dict[str, int]:
+    entries = {name: durable.entry(folder_fd, name) for name in os.listdir(folder_fd)}
+    return {
+        name: entry.st_size for name, entry in entries.items() if entry is not None and durable.is_regular_file(entry)
+    }
 
 
 def _blob_name(name: str) -> str:

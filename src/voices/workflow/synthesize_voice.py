@@ -18,8 +18,9 @@ from voices.domain.engine_contracts import Engine
 from voices.domain.errors import InputConflictError
 from voices.domain.revisions import require_model_revision
 from voices.domain.speech_contracts import SpeechModelIdentity, SpeechReferenceIdentity
+from voices.runtime_identity import RuntimeIdentity
 from voices.store import publication
-from voices.store.library_store import encode_wav, load_voice_snapshot
+from voices.store.library_store import VoiceSnapshot, encode_wav, load_voice_snapshot
 from voices.util.timestamps import utc_now
 
 
@@ -31,6 +32,81 @@ class PreparedSpeech:
     sample_rate: int
     voice: VoiceRecord
     output_draft: OutputDraft
+
+
+@dataclass(frozen=True, slots=True)
+class SpeechCapture:
+    """Everything one performance is generated from, captured and checked before any engine work."""
+
+    snapshot: VoiceSnapshot
+    text: str
+    language: str
+    model_id: str
+    revision: str
+
+
+def capture_speech(
+    *,
+    voice_id: str,
+    text: str,
+    language: str | None,
+    library: Path,
+    model_revision: str | None = None,
+    expected_reference: SpeechReferenceIdentity | None = None,
+    expected_model: SpeechModelIdentity | None = None,
+    expected_language: str | None = None,
+    checkpoints: Engine | ComputeSelection,
+) -> SpeechCapture:
+    """Validate a speech request, take one coherent reference snapshot and check the caller's preconditions."""
+    voice_id = require_voice_id(voice_id)
+    text = require_non_empty_text("text", text)
+    language = require_optional_supported_language(language)
+    expected_language = require_optional_supported_language(expected_language)
+    model_id, selected_revision = checkpoints.model("base", model_revision)
+    revision = require_model_revision(selected_revision)
+    assets = load_voice_snapshot(library, voice_id)
+    reference = SpeechReferenceIdentity(
+        reference_sha256=assets.record.reference_sha256, reference_text_sha256=assets.reference_text_sha256
+    )
+    model = SpeechModelIdentity(base_model_id=model_id, base_model_revision=revision)
+    if expected_reference is not None and reference != expected_reference:
+        raise InputConflictError("The reference changed. Refresh the voice library before retrying.")
+    if expected_model is not None and model != expected_model:
+        raise InputConflictError("The model changed. Refresh the model selection before retrying.")
+    resolved_language = language or assets.record.language
+    if expected_language is not None and resolved_language != expected_language:
+        raise InputConflictError("The language changed. Refresh the voice library before retrying.")
+    return SpeechCapture(assets, text, resolved_language, model_id, revision)
+
+
+def speak_captured(capture: SpeechCapture, engine: Engine) -> PreparedSpeech:
+    """Generate one performance from captured inputs; the library is not read again."""
+    generated = engine.speak(
+        text=capture.text,
+        language=capture.language,
+        reference_audio=capture.snapshot.reference_audio,
+        reference_text=capture.snapshot.reference_text,
+        revision=capture.revision,
+    )
+    return _prepared(capture, generated.samples, generated.sample_rate, generated.runtime)
+
+
+def _prepared(capture: SpeechCapture, audio: np.ndarray, sample_rate: int, runtime: RuntimeIdentity) -> PreparedSpeech:
+    """Bind generated audio to the captured inputs and the runtime that generated it."""
+    record = capture.snapshot.record
+    output_draft = OutputDraft(
+        voice_id=record.id,
+        created_at=utc_now(),
+        language=capture.language,
+        base_model_id=capture.model_id,
+        base_model_revision=capture.revision,
+        runtime=runtime,
+        text=capture.text,
+        reference_voice_id=record.id,
+        reference_sha256=record.reference_sha256,
+        reference_text_sha256=capture.snapshot.reference_text_sha256,
+    )
+    return PreparedSpeech(audio, sample_rate, record, output_draft)
 
 
 def prepare_speech(
@@ -47,62 +123,33 @@ def prepare_speech(
     compute: ComputeSelection = LOCAL_COMPUTE,
 ) -> PreparedSpeech:
     """Capture the immutable generation inputs before calling the runtime."""
-    voice_id = require_voice_id(voice_id)
-    text = require_non_empty_text("text", text)
-    language = require_optional_supported_language(language)
-    expected_language = require_optional_supported_language(expected_language)
-    # The legacy SSH lane keeps its own pins; everything else is this home's engine.
-    checkpoints = compute if compute.backend == "dgx" else engine
-    model_id, selected_revision = checkpoints.model("base", model_revision)
-    revision = require_model_revision(selected_revision)
-    assets = load_voice_snapshot(library, voice_id)
-    reference = SpeechReferenceIdentity(
-        reference_sha256=assets.record.reference_sha256, reference_text_sha256=assets.reference_text_sha256
-    )
-    model = SpeechModelIdentity(base_model_id=model_id, base_model_revision=revision)
-    if expected_reference is not None and reference != expected_reference:
-        raise InputConflictError("The reference changed. Refresh the voice library before retrying.")
-    if expected_model is not None and model != expected_model:
-        raise InputConflictError("The model changed. Refresh the model selection before retrying.")
-    resolved_language = language or assets.record.language
-    if expected_language is not None and resolved_language != expected_language:
-        raise InputConflictError("The language changed. Refresh the voice library before retrying.")
-    if compute.backend == "dgx":
-        result = execute(
-            compute,
-            "base",
-            text=text,
-            language=resolved_language,
-            audio=assets.reference_audio,
-            audio_format="wav",
-            reference_text=assets.reference_text,
-            revision=revision,
-        )
-        if result.audio is None or result.sample_rate is None:
-            raise InputConflictError("DGX synthesis did not return complete audio.")
-        audio, sample_rate, runtime = result.audio, result.sample_rate, result.runtime
-    else:
-        generated = engine.speak(
-            text=text,
-            language=resolved_language,
-            reference_audio=assets.reference_audio,
-            reference_text=assets.reference_text,
-            revision=revision,
-        )
-        audio, sample_rate, runtime = generated.samples, generated.sample_rate, generated.runtime
-    output_draft = OutputDraft(
+    capture = capture_speech(
         voice_id=voice_id,
-        created_at=utc_now(),
-        language=resolved_language,
-        base_model_id=model_id,
-        base_model_revision=revision,
-        runtime=runtime,
         text=text,
-        reference_voice_id=voice_id,
-        reference_sha256=assets.record.reference_sha256,
-        reference_text_sha256=assets.reference_text_sha256,
+        language=language,
+        library=library,
+        model_revision=model_revision,
+        expected_reference=expected_reference,
+        expected_model=expected_model,
+        expected_language=expected_language,
+        # The legacy SSH lane keeps its own pins; everything else is this home's engine.
+        checkpoints=compute if compute.backend == "dgx" else engine,
     )
-    return PreparedSpeech(audio, sample_rate, assets.record, output_draft)
+    if compute.backend != "dgx":
+        return speak_captured(capture, engine)
+    result = execute(
+        compute,
+        "base",
+        text=capture.text,
+        language=capture.language,
+        audio=capture.snapshot.reference_audio,
+        audio_format="wav",
+        reference_text=capture.snapshot.reference_text,
+        revision=capture.revision,
+    )
+    if result.audio is None or result.sample_rate is None:
+        raise InputConflictError("DGX synthesis did not return complete audio.")
+    return _prepared(capture, result.audio, result.sample_rate, result.runtime)
 
 
 def synthesize_to_memory(

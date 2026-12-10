@@ -1,0 +1,214 @@
+"""Where a home keeps its jobs: one folder per job, written so that a crash never leaves half a record.
+
+``<root>/<job_id>/job.json`` is a job's record. Beside it are the inputs captured at submit (``ref-<sha256>.wav``)
+and each stage's output (``stage-<index>.wav``), each read back only when its bytes still match the digest the
+record holds. A new job is written under a hidden name and appears in one rename; a record is replaced by renaming
+a hidden temporary over it; a removed job is renamed hidden before its files go. Loading clears what an interrupted
+step left hidden and reports each record it cannot read, leaving that folder as it is.
+
+The DGX Spark keeps jobs across restarts, so its store is ``durable``: each step is flushed before the next. The
+Mac keeps its jobs in a temporary folder for the life of its Studio and skips the flushes. Both change the disk only
+through ``voices.store.durable``'s effects: one code path.
+"""
+
+import hashlib
+import os
+import re
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
+from pathlib import Path
+
+from pydantic import ValidationError
+
+from voices.domain.errors import InvalidInputError, JobNotFoundError, JobRecordError
+from voices.jobs.model import Job
+from voices.store import durable
+
+RECORD = "job.json"
+RECORD_TEMPORARY = ".job.json.tmp"
+_JOB_ID = re.compile(r"[0-9a-f]{32}")
+_HIDDEN_JOB = re.compile(r"\.(?:new|gone)-[0-9a-f]{32}")
+_BLOB_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*\.wav")
+_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def stage_output_name(index: int) -> str:
+    """Name the file holding one stage's output audio."""
+    return f"stage-{index}.wav"
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedJobs:
+    """Every job record found, and a sentence for each job folder whose record cannot be read."""
+
+    jobs: tuple[Job, ...]
+    problems: tuple[str, ...]
+
+
+class JobStore:
+    """One home's job folders under ``root``; ``durable`` flushes every step (the Spark), or skips flushes (the Mac)."""
+
+    def __init__(self, root: Path, *, durable: bool) -> None:
+        self.root = root.expanduser().resolve(strict=False)
+        self.durable = durable
+
+    def load(self) -> LoadedJobs:
+        """Read every job, creating the root when missing; clear hidden leftovers of interrupted steps."""
+        durable.make_directories(self.root, 0o700)
+        jobs: list[Job] = []
+        problems: list[str] = []
+        with self._root() as root_fd:
+            for name in sorted(os.listdir(root_fd)):
+                if _HIDDEN_JOB.fullmatch(name) and durable.is_directory(durable.entry(root_fd, name)):
+                    durable.remove_tree(root_fd, name)  # A job that never appeared, or one being removed.
+                    self._flush_directory(root_fd)
+                elif _JOB_ID.fullmatch(name):
+                    try:
+                        jobs.append(self._load(root_fd, name))
+                    except JobRecordError as exc:
+                        problems.append(str(exc))
+        return LoadedJobs(tuple(jobs), tuple(problems))
+
+    def create(self, job: Job, blobs: Mapping[str, bytes]) -> None:
+        """Write a new job with its captured input files; it appears whole or not at all."""
+        hidden = f".new-{job.id}"
+        with self._root() as root_fd:
+            durable.make_directory(root_fd, hidden, 0o700)
+            try:
+                with _directory(root_fd, hidden, self.root / job.id) as job_fd:
+                    for name, data in blobs.items():
+                        self._write(job_fd, _blob_name(name), data)
+                    self._write(job_fd, RECORD, _encode(job))
+                    self._flush_directory(job_fd)
+                durable.rename(root_fd, hidden, job.id)
+            except Exception:
+                with suppress(OSError):
+                    durable.remove_tree(root_fd, hidden)  # Otherwise the next load clears it.
+                raise
+            self._flush_directory(root_fd)
+
+    def save(self, job: Job) -> None:
+        """Replace a job's record in one rename."""
+        with self._job(job.id) as job_fd:
+            if durable.entry(job_fd, RECORD_TEMPORARY) is not None:
+                durable.unlink(job_fd, RECORD_TEMPORARY)
+            self._write(job_fd, RECORD_TEMPORARY, _encode(job))
+            durable.rename(job_fd, RECORD_TEMPORARY, RECORD)
+            self._flush_directory(job_fd)
+
+    def write_blob(self, job_id: str, name: str, data: bytes) -> str:
+        """Write one file of a job, replacing an earlier attempt's; return its digest for the record."""
+        name = _blob_name(name)
+        with self._job(job_id) as job_fd:
+            if durable.entry(job_fd, name) is not None:
+                durable.unlink(job_fd, name)
+            self._write(job_fd, name, data)
+            self._flush_directory(job_fd)
+        return sha256(data)
+
+    def read_blob(self, job_id: str, name: str, digest: str) -> bytes:
+        """Read one file of a job; it must still be the bytes its record describes."""
+        name = _blob_name(name)
+        path = self.root / job_id / name
+        try:
+            with self._job(job_id) as job_fd:
+                fd = os.open(name, _READ_FLAGS, dir_fd=job_fd)
+                with os.fdopen(fd, "rb") as handle:
+                    if not durable.is_regular_file(os.fstat(handle.fileno())):
+                        raise OSError(f"{name} is not a regular file")
+                    data = handle.read()
+        except (OSError, JobNotFoundError) as exc:
+            raise JobRecordError(f"Job file {path} cannot be read: {exc}") from exc
+        if sha256(data) != digest:
+            raise JobRecordError(f"Job file {path} no longer holds the bytes its job recorded.")
+        return data
+
+    def remove_blob(self, job_id: str, name: str) -> None:
+        """Remove one file of a job when it exists, such as the output of an attempt that was discarded."""
+        name = _blob_name(name)
+        with self._job(job_id) as job_fd:
+            if durable.entry(job_fd, name) is not None:
+                durable.unlink(job_fd, name)
+                self._flush_directory(job_fd)
+
+    def remove(self, job_id: str) -> None:
+        """Remove a job and its files: its name goes in one rename, then everything under it."""
+        hidden = f".gone-{job_id}"
+        with self._root() as root_fd:
+            durable.rename(root_fd, job_id, hidden)
+            self._flush_directory(root_fd)
+            durable.remove_tree(root_fd, hidden)
+            self._flush_directory(root_fd)
+
+    def _load(self, root_fd: int, job_id: str) -> Job:
+        path = self.root / job_id / RECORD
+        try:
+            with _directory(root_fd, job_id, self.root / job_id) as job_fd:
+                if durable.is_regular_file(durable.entry(job_fd, RECORD_TEMPORARY)):
+                    durable.unlink(job_fd, RECORD_TEMPORARY)  # A rewrite cut short; the record it replaced is whole.
+                    self._flush_directory(job_fd)
+                fd = os.open(RECORD, _READ_FLAGS, dir_fd=job_fd)
+                with os.fdopen(fd, "rb") as handle:
+                    job = Job.model_validate_json(handle.read())
+        except (OSError, ValidationError, JobNotFoundError) as exc:
+            raise JobRecordError(
+                f"Job record {path} cannot be read, so its work was not resumed: {exc}. "
+                "Look at that folder, then remove it."
+            ) from exc
+        if job.id != job_id:
+            raise JobRecordError(f"Job record {path} names another job; its work was not resumed.")
+        return job
+
+    @contextmanager
+    def _root(self) -> Iterator[int]:
+        try:
+            fd = durable.open_directory(self.root)
+        except OSError as exc:
+            raise InvalidInputError(f"Job folder {self.root} must be a real directory, not a symlink.") from exc
+        try:
+            yield fd
+        finally:
+            os.close(fd)
+
+    @contextmanager
+    def _job(self, job_id: str) -> Iterator[int]:
+        with self._root() as root_fd, _directory(root_fd, job_id, self.root / job_id) as job_fd:
+            yield job_fd
+
+    def _write(self, dir_fd: int, name: str, data: bytes) -> None:
+        durable.write_file(dir_fd, name, data)
+        if self.durable:
+            durable.sync_file(dir_fd, name)
+
+    def _flush_directory(self, dir_fd: int) -> None:
+        if self.durable:
+            durable.sync_directory(dir_fd)
+
+
+@contextmanager
+def _directory(parent_fd: int, name: str, path: Path) -> Iterator[int]:
+    """Open one job's folder, never through a symlink."""
+    try:
+        fd = durable.open_directory(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        raise JobNotFoundError(f"Job folder {path} does not exist.") from None
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _blob_name(name: str) -> str:
+    """Accept only the plain file names a job writes, so a damaged record cannot name a path elsewhere."""
+    if _BLOB_NAME.fullmatch(name) is None:
+        raise JobRecordError(f"'{name}' is not the name of a job file.")
+    return name
+
+
+def _encode(job: Job) -> bytes:
+    return job.model_dump_json(indent=2).encode("utf-8") + b"\n"

@@ -31,11 +31,11 @@ Python manifests/lock and `web/package.json`/`web/pnpm-lock.yaml` own dependency
 
 | Boundary | Owner | Contract |
 | --- | --- | --- |
-| CLI ingress | `voices.cli`, `voices.cli_diagnostics`, `voices.cli_library`, `voices.cli_speech`, `voices.cli_create`, `voices.cli_clone`, `voices.cli_outputs`, `voices.cli_record`, `voices.cli_edge`, `voices.cli_align`, `voices.cli_transcribe` | Typer args and global output mode enter workflows and return human or JSON output. `voices.cli` owns the root app and callback; feature modules register commands. `voices.cli_edge` owns the read-only `edge get` probe. |
+| CLI ingress | `voices.cli`, `voices.cli_{diagnostics,library,speech,create,clone,outputs,record,edge,align,transcribe}` | Typer args and global output mode enter workflows and return human or JSON output. `voices.cli` owns the root app and callback; feature modules register commands. `voices.cli_edge` owns the read-only `edge get` probe. |
 | CLI JSON envelope | `voices.cli_json` | Owns `--json`, stdout JSON, and product-error envelopes. |
-| CLI human helpers | `voices.cli_support`, `voices.cli_review` | Own terminal rendering, playback, prompts, transcript approval, and human exits. |
-| Local HTTP ingress | `voices.edge.app`, `voices.edge.listener_gate`, `voices.edge.local_admission` | Own admission, response headers, body caps, upload slots and space, browser JSON contracts and errors. |
-| Studio orchestration | `voices.edge.service`, `voices.edge.storage` | Own edge contract mapping, temp spool, upload attempts, previews and review tokens. |
+| CLI human helpers | `voices.cli_{support,review}` | Own terminal rendering, playback, prompts, transcript approval, and human exits. |
+| Local HTTP ingress | `voices.edge.{app,listener_gate,local_admission}` | Own admission, response headers, body caps, upload slots and space, browser JSON contracts and errors. |
+| Studio orchestration | `voices.edge.{service,storage}` | Own edge contract mapping, temp spool, upload attempts, previews and review tokens. |
 | Browser studio | `web/src` | Owns launchpad, voice rail, audition workbench, Audition Board, transport/inspector, creation sheet, and palettes; [hook owners](#cli-projection-contracts) split its state. |
 | Studio bundle | `voices.studio_bundle`, `pyproject.toml` build targets | Select installed `voices/web_dist` or editable `web/dist`; package generated assets in wheel and sdist. Missing assets fail before launch; runtime never builds them. |
 | Engine and MLX adapters | `voices.domain.engine_contracts`, `voices.catalog`, `voices.engines`, `voices.adapter.{mlx_engine,mlx_runtime,mlx_qwen,mlx_stt,mlx_align,model_snapshot}` | Workflows reach models only through `Engine` and the home's catalogue. `home_engine()` is the Mac's `MlxEngine`, refused on a Spark; it alone calls the adapters, which own snapshot resolution, serialized inference and typed outputs. |
@@ -43,10 +43,11 @@ Python manifests/lock and `web/package.json`/`web/pnpm-lock.yaml` own dependency
 | Home | `voices.home`, `pyproject.toml` markers | Only `current_home()` maps the machine to `mac` (darwin arm64) or `spark` (Linux aarch64), else refuses; no switch. MLX, mlx-audio and Transformers are Mac-only; MLX adapters import them in calls, so all modules import on Spark. |
 | Runtime identity | `voices.runtime_identity` | Own each home's selected dependency and source-byte identity, shared by doctor and generation-time provenance. |
 | Alignment contract | `voices.domain.alignment_contracts` | Own audio/text/model identity, word timings, and explicit non-verification semantics. |
-| Transcription contract | `voices.domain.transcription_contracts`, `voices.domain.audio_contracts` | Recognized text/model/runtime; shared audio identity. No library writes. |
+| Transcription contract | `voices.domain.{transcription_contracts,audio_contracts}` | Recognized text/model/runtime; shared audio identity. No library writes. |
 | Audio adapter | `voices.adapter.ffmpeg_audio` | Owns import normalization, bounded upload decoding and FFmpeg microphone capture. |
-| Stores | `voices.store.{library_store,output_store}`, `voices.store.publication` | Read and locate schema-v2 voices and renders; `publication` makes every write and delete. |
-| Workflows | `voices.workflow.design_voice`, `voices.workflow.clone_voice`, `voices.workflow.synthesize_voice`, `voices.workflow.align_speech`, `voices.workflow.transcribe_speech` | Own design, clone review/save (uploads via the bounded decoder), synthesis, supplied-text alignment, and independent audio-only recognition. |
+| Stores | `voices.store.{library_store,output_store,publication}` | Read and locate schema-v2 voices and renders; `publication` makes every write and delete. |
+| Workflows | `voices.workflow.{design_voice,clone_voice,synthesize_voice,align_speech,transcribe_speech}` | Own design, clone review/save (uploads via the bounded decoder), synthesis, supplied-text alignment, and independent audio-only recognition. |
+| Jobs | `voices.jobs.{model,stages,store,book,runner,lane}` | Each home's one FIFO queue, one stage at a time on its `Engine` (on a Spark through a `Lane`). Speech references are captured at submit; each stage publishes once as `<job>.<stage>`. [Jobs](docs/jobs.md) owns states, cancel and recovery. |
 | Operator skill | `skills/voices-local-studio` | One canonical skill for portable/Claude plugins and explicit standalone sync; dev/release proof stays in docs/devtools. |
 | Public archives | `devtools/export_public.py`, `devtools/public-source-files.txt` | Export only named regular blobs from HEAD, excluding history, local state, historical release records and unadmitted media. |
 | Codex projection | `.codex/environments/environment.toml` | Owns app top-bar setup, build, gate, and safe CLI actions only. |

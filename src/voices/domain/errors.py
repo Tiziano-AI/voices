@@ -105,6 +105,27 @@ class PublicationRecoveryError(VoicesError):
     exit_code = EXIT_INTERNAL
 
 
+class JobNotFoundError(VoicesError):
+    """No job has this id in this home's job store; ended jobs are removed after they have been kept a while."""
+
+    code = "job_not_found"
+    exit_code = EXIT_MISSING
+
+
+class JobKeyConflictError(VoicesError):
+    """A submission reused a client key for a different request; nothing was submitted."""
+
+    code = "job_key_conflict"
+    exit_code = EXIT_INPUT
+
+
+class JobRecordError(VoicesError):
+    """A job's files cannot be read or no longer match what was recorded, so its work is not resumed."""
+
+    code = "job_record_damaged"
+    exit_code = EXIT_INTERNAL
+
+
 class GenerationError(VoicesError):
     """Voice generation failed after entering the MLX runtime boundary."""
 

@@ -33,11 +33,15 @@ def test_unmarked_existing_directory_is_refused_and_never_deleted(tmp_path, with
     report = inspect_engine(target)
     assert report.state == "damaged"
     assert "no Voices receipt or install marker" in report.problems[0]
+    refusal = report.refusal() or ""
+    assert f"Voices leaves it in place: inspect {target} and its owner" in refusal
+    assert f"remove {target}" not in refusal
     before, installer = tree(tmp_path), FakeInstaller()
 
-    with pytest.raises(EngineInstallError, match="no Voices receipt or install marker"):
+    with pytest.raises(EngineInstallError) as refused:
         install(target, wheels, PYTHON, run=installer, sync=noop)
 
+    assert str(refused.value) == refusal
     assert installer.calls == [] and tree(tmp_path) == before
 
 
@@ -78,11 +82,15 @@ def test_forged_or_mismatched_staging_marker_is_refused_untouched(tmp_path, kind
 
     report = inspect_engine(target)
     assert report.state == "damaged"
+    refusal = report.refusal() or ""
+    assert f"Voices leaves it in place: inspect {target} and its owner" in refusal
+    assert f"remove {target}" not in refusal
     before, installer = tree(tmp_path), FakeInstaller()
 
-    with pytest.raises(EngineInstallError):
+    with pytest.raises(EngineInstallError) as refused:
         install(target, wheels, PYTHON, run=installer, sync=noop)
 
+    assert str(refused.value) == refusal
     assert installer.calls == [] and tree(tmp_path) == before
 
 

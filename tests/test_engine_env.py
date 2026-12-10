@@ -96,7 +96,10 @@ def test_a_changed_shipped_lock_is_refused_as_needing_voices_reinstalled(tmp_pat
         shipped_lock.cache_clear()
     words = f"This Voices install's engine lock {changed} has been changed; reinstall Voices"
     assert (report.state, report.problems) == ("damaged", (words,))
-    assert f"does not match its lock: {words}. Voices replaces" in (report.refusal() or "")
+    assert f"cannot be verified as a Voices speech engine: {words}. Voices leaves it in place:" in (
+        report.refusal() or ""
+    )
+    assert f"remove {target}" not in (report.refusal() or "")
     assert str(refused.value) == f"{words}." and not target.exists()
 
 
@@ -235,9 +238,14 @@ def test_an_engine_that_differs_from_its_lock_is_refused_and_left_as_it_is(tmp_p
     with pytest.raises(EngineInstallError) as refused:
         install(target, wheels, PYTHON, run=installer, sync=noop)
 
-    assert str(refused.value).startswith(f"The speech engine at {target} does not match its lock: ")
+    if how in ("linked receipt", "receipt"):
+        assert str(refused.value).startswith(f"The path {target} cannot be verified as a Voices speech engine: ")
+        assert f"Voices leaves it in place: inspect {target} and its owner" in str(refused.value)
+        assert f"remove {target}" not in str(refused.value)
+    else:
+        assert str(refused.value).startswith(f"The speech engine at {target} does not match its lock: ")
+        assert f"stop the service, remove {target}, then run `voices engine install --wheelhouse" in str(refused.value)
     assert words in str(refused.value)
-    assert f"stop the service, remove {target}, then run `voices engine install --wheelhouse" in str(refused.value)
     assert installer.calls == [] and tree(tmp_path) == before
 
 

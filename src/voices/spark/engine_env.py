@@ -183,6 +183,12 @@ class EngineReport:
             return (
                 f"The speech engine at {self.path} is unfinished: an install stopped part way. `{INSTALL}` redoes it."
             )
+        if self.receipt is None:
+            return (
+                f"The path {self.path} cannot be verified as a Voices speech engine: {'; '.join(self.problems)}. "
+                f"Voices leaves it in place: inspect {self.path} and its owner, move or clear it only after "
+                f"confirming nothing else uses it, then run `{INSTALL}`."
+            )
         return (
             f"The speech engine at {self.path} does not match its lock: {'; '.join(self.problems)}. Voices replaces "
             f"only an unfinished engine by itself: stop the service, remove {self.path}, then run `{INSTALL}`."

@@ -99,11 +99,14 @@ engine's folder is written, apart from creating its parent folders.
 | --- | --- | --- | --- |
 | `installed` | Receipt, interpreter and packages as the lock names | Runs nothing: `already_installed` | Starts |
 | `missing` | Nothing | Builds it | Refuses, naming the command |
-| `incomplete` | A folder without a receipt: an install stopped part way | Removes it whole, builds it: `replaced_unfinished` | Refuses, naming the command |
-| `damaged` | A receipt, but another lock, an interpreter now elsewhere or gone, a package missing, extra or at another version, or a receipt Voices did not write | Refuses (exit 5) and leaves it as it is | Refuses: stop the service, remove the folder, install |
+| `incomplete` | A folder holding Voices' inode-bound install marker (`voices-engine.installing.json`) and no receipt: an install stopped part way | Removes it whole, builds it: `replaced_unfinished` | Refuses, naming the command |
+| `damaged` | Either a verified Voices receipt whose lock, interpreter or packages drifted, or an unidentified path (no receipt or valid install marker, a link, or unreadable) | Refuses (exit 5) and leaves it as it is | Refuses: for a verified Voices engine, stop the service, remove the folder and install; for an unidentified path, leave it in place and inspect what owns it before moving or clearing it |
 
-An install that fails removes what it built and exits 5 (`engine_install_failed`) with the failing step's last
-lines; one stopped from outside (killed, power lost) leaves an unfinished engine for the next install to replace.
+An install stages in a private random folder with its inode-bound marker first and publishes to the engine path without
+replacing any existing entry. An install that fails removes only the staging folder it verified as its own and exits 5
+(`engine_install_failed`) with the failing step's last lines; one stopped from outside (killed, power lost) leaves a
+marked unfinished engine for the next install to replace. A directory with no receipt and no valid install marker is
+never treated as disposable.
 Installs into one folder take turns through a lock on its parent; a second is refused at once. Each step has a
 bound (probe 30 s, `venv` and uninstall 300 s, the install 3600 s), after which its whole process group is ended.
 

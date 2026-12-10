@@ -1,9 +1,9 @@
 """Doctor on the DGX Spark home: what the service needs on this machine, and how the service stands.
 
-It reports the pinned checkpoints it finds by path in DGX's hub, the speech engine's environment against its lock,
-the worker's files, FFmpeg, the Studio's pages, the service's unit and listener and whether a GPU grant is recorded,
-plus the refusals that would stop ``voices serve`` now. It reads only: it asks the GPU host nothing, starts no worker,
-runs no engine interpreter and imports no Torch.
+It reports whether each pinned checkpoint it finds by path in DGX's hub is whole, the speech engine's environment
+against its lock, the worker's files, FFmpeg, the Studio's pages, the service's unit and listener and whether a GPU
+grant is recorded, plus the refusals that would stop ``voices serve`` now. It reads only: it asks the GPU host
+nothing, starts no worker, runs no engine interpreter and imports no Torch.
 """
 
 from voices.checkpoints import checkpoints_document
@@ -43,7 +43,7 @@ def spark_rows(readiness: Readiness, status: ServiceStatus) -> list[tuple[str, s
         ("engine", f"{engine.path} ({'ready' if engine.state == 'installed' else engine.state})"),
     ]
     for pin in readiness.checkpoints:
-        rows.append((ROLE_WORDS[pin.role], f"{pin.snapshot} ({'ready' if pin.present else 'missing'})"))
+        rows.append((ROLE_WORDS[pin.role], f"{pin.snapshot} ({'ready' if pin.present else pin.short()})"))
     rows += [("" if number else "service", line) for number, line in enumerate(status.lines())]
     rows += [("refusal", refusal) for refusal in readiness.refusals()]
     return rows

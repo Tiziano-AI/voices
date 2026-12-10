@@ -17,12 +17,13 @@ The service's side, `voices.spark.worker_process`, is [below](#the-service-side)
 
 ## Start
 
-The service runs `<engine python> -I -B <voices>/spark_worker/main.py <voices>/spark_worker/engines.py` directly
-(no shell or launcher), in its own process group, with the worker's root as working directory
-([how](#the-service-side)). The worker refuses
-to start, exit status 2 before any frame, without `-I` and `-B`, without the engines module as its one absolute
-argument, or when its root is not owned by its user with no group or other access. `-I` keeps the `voices`
-package and the user's site off the import path; that is why siblings are loaded by path.
+The service runs `<engine python> -I -B -S <voices>/spark_worker/main.py <voices>/spark_worker/engines.py`
+directly (no shell or launcher), in its own process group, with the worker's root as working directory
+([how](#the-service-side)). The worker refuses to start, exit status 2 before any frame, without `-I`, `-B` and
+`-S`, without the engines module as its one absolute argument, or when its root is not owned by its user with no
+group or other access. `-I` keeps the `voices` package and the user's site off the import path; that is why
+siblings are loaded by path. `-S` keeps the engine's site-packages from running anything at start: its `.pth` files
+and `sitecustomize` run only at `open`, where the worker initialises site just before it runs the engines module.
 
 Before anything reads a frame the worker moves its real stdout and stdin to private descriptors and points fd 1 at
 stderr and fd 0 at `/dev/null`, so whatever the engine prints or reads never reaches the protocol; engine output
@@ -31,12 +32,15 @@ SIGTERM ends it even mid-call.
 
 ## Barrier, open and requests
 
-A frame is one UTF-8 JSON object per line, at most 1 MiB with its newline, without NaN or Infinity, duplicate keys
-or keys its kind does not define. The bound is above the plan's 64 KiB because an alignment of the longest
-admitted upload (600 s) can produce more than 64 KiB of words.
+A frame is one UTF-8 JSON object per line, at most 1 MiB with its newline: string keys, at most 8 levels deep,
+finite numbers, integers of at most 20 digits, text without lone surrogates, no duplicate key and no key its kind
+does not define. Encoding or reading a frame that breaks this, in either direction, raises `protocol.FrameError` and
+nothing else; the service ends a worker that sends one (`broke_protocol`). The bound is above the plan's 64 KiB
+because an alignment of the longest admitted upload (600 s) can produce more than 64 KiB of words.
 
 1. The worker writes `{"v":1,"event":"hello","pid","pgid","python"}` and blocks on its pipe. It has imported only
-   the standard library and `protocol.py`; end of input here exits 0 without reading the engines module.
+   the standard library and `protocol.py`, and nothing of the engine's site has run; end of input here exits 0
+   without reading the engines module.
 2. After binding it, the service sends `{"op":"open","grant"}`. The worker runs the engines module, calls its
    `open_engine()` and answers `{"event":"ready","grant","executable","source_sha256","packages","cuda","device"}`,
    or `{"event":"fatal","code":"engine_unavailable","message"}` and exits 4. `source_sha256` hashes the bytes of
@@ -88,9 +92,10 @@ grammar or `ref-<sha256>.wav`, so none can be empty, hidden, `..` or nested. Und
 
 Every folder and file is opened from its parent's descriptor without following links (`O_NOFOLLOW`; inputs also
 `O_NONBLOCK`, so a FIFO cannot stall it), must be a directory or regular file, and inputs must match the SHA-256
-they were sent with. Snapshots are read-only model directories outside the root and are only checked for
-`config.json`. `main.py` starts no process, downloads nothing and retries nothing; what the engine's libraries do
-beside it is [below](#the-engines-module).
+they were sent with. Snapshots are read-only model directories outside the root; the worker checks only that one
+holds `config.json`, since the service starts only once each is whole ([checkpoints](spark-engine.md)). `main.py`
+starts no process, downloads nothing and retries nothing; what the engine's libraries do beside it is
+[below](#the-engines-module).
 
 ## The engines module
 

@@ -198,14 +198,14 @@ import threading
 from pathlib import Path
 from fastapi.testclient import TestClient
 from voices.catalog import SPARK
-from voices.checkpoints import snapshot_folder
 from voices.spark.places import SparkPlaces
 from voices.spark.service import ServiceParts, run_service
 from voices.spark.worker_process import ENGINES, MAIN
 tmp = Path(sys.argv[2])
+sys.path.append(sys.argv[3])
+from fakes import hub
 for pin in SPARK.pins.values():
-    snapshot_folder(tmp / "hub", pin).mkdir(parents=True)
-    (snapshot_folder(tmp / "hub", pin) / "config.json").write_text("{}")
+    hub.whole(tmp / "hub", pin)
 (tmp / "web").mkdir()
 (tmp / "web/index.html").write_text("<!doctype html>")
 places = SparkPlaces(
@@ -225,6 +225,7 @@ code = run_service(places, parts, threading.Event())
 print(json.dumps({"code": code, "seen": seen, "said": said}))
 """,
         str(tmp_path),
+        str(Path(__file__).parent),
         home=tmp_path,
     )
     assert result.returncode == 0, result.stderr

@@ -10,9 +10,10 @@ job API, the runner on the lane, the lane's watchdog and quiet period. It never 
 
 Each stage is said to systemd, whose status text ``voices service status`` reads, and to the journal; ``serving``
 only once the listener accepts. A refusal no restart can cure exits :data:`~voices.domain.errors.EXIT_REFUSED`,
-which the unit does not retry; anything else that ends it uncalled-for exits otherwise, and systemd restarts it. A
-stop (SIGTERM or SIGINT) puts the job in hand back in the queue, ends the worker, gives the grant back once if it
-can and exits 0; the unit's ``ExecStopPost`` settles what is left. ``docs/spark-service.md`` owns this.
+which the unit does not retry; state it cannot use for now exits :data:`~voices.domain.errors.EXIT_RETRY`, and
+anything else that ends it uncalled-for exits otherwise; systemd restarts it after either. A stop (SIGTERM or
+SIGINT) puts the job in hand back in the queue, ends the worker, gives the grant back once if it can and exits 0;
+the unit's ``ExecStopPost`` settles what is left. ``docs/spark-service.md`` owns this.
 """
 
 import errno
@@ -40,11 +41,13 @@ from voices.domain.errors import (
     ServiceControlError,
     ServiceRefusedError,
     SparkStateError,
+    SparkStateUnavailableError,
+    VoicesError,
 )
 from voices.edge.app import create_edge_app, studio_url
 from voices.edge.local_admission import LISTEN_HOST, PublicOrigin, parse_public_origins
 from voices.edge.service import StudioContext
-from voices.spark.grant import LOCK_EVERY, Grants, ServiceLock, SparkState, linux_boot_id
+from voices.spark.grant import LOCK_EVERY, Grants, ServiceLock, SparkState, lasting, linux_boot_id
 from voices.spark.handover import NoticeFile
 from voices.spark.lane import SlotLane
 from voices.spark.lane_setup import LaneClock, LaneSettings, WorkerSetup
@@ -63,6 +66,9 @@ STARTING: Final = "Checking this machine, then finishing interrupted saves and r
 STOPPED: Final = "Stopped. A job it was running waits to run again at the next start."
 LISTENER_ENDED: Final = "The Studio's listener ended by itself, so the service exits and systemd starts it again."
 PORT_TAKEN: Final = "Another program, or another Voices service, holds that port; systemd tries again in a few seconds."
+AGAIN: Final = "The service exits, and systemd starts it again in a few seconds."
+# What stops a start: refused (78) when the state is unsafe or a record unreadable, unless a passing error caused it.
+_CANNOT_START: Final = (SparkStateError, SparkStateUnavailableError, GrantRecordError)
 
 Say = Callable[[Stage, str], None]
 # Serve the app on the port until the event is set (True) or it ends by itself (False). Call the fourth once the
@@ -96,7 +102,8 @@ def run_service(
     """Start in the order above and serve until ``stop`` is set; return the exit status once stopped. The Studio
     admits ``public_origin`` besides 127.0.0.1 and localhost, when given.
 
-    Raise :class:`ServiceRefusedError` for what no restart can cure."""
+    Raise :class:`ServiceRefusedError` for what no restart can cure, and :class:`SparkStateUnavailableError` for
+    state it cannot use for now."""
     state = SparkState(places.state)
     try:
         state.prepare()
@@ -104,8 +111,8 @@ def run_service(
         if lock is None:
             parts.say("waiting", WAITING)
             lock = ServiceLock.take(state, stop, every=parts.lock_every)
-    except SparkStateError as error:
-        raise _refused(parts, str(error)) from error
+    except _CANNOT_START as error:
+        raise _cannot_start(parts, error) from error
     if lock is None:
         return EXIT_OK
     try:
@@ -116,8 +123,8 @@ def run_service(
             lane = SlotLane(cli, Grants(state, lock, cli, boot_id=parts.boot_id), setup, parts.memory,
                             clock=parts.clock, settings=parts.settings, jitter=parts.jitter,
                             notices=NoticeFile(places.notice, wall=parts.wall))  # fmt: skip
-        except GrantRecordError as error:
-            raise _refused(parts, str(error)) from error
+        except _CANNOT_START as error:
+            raise _cannot_start(parts, error) from error
         try:
             return _settle_then_serve(places, parts, stop, lane, public_origin)
         finally:
@@ -134,8 +141,8 @@ def _settle_then_serve(
         try:
             if not lane.settle(stop, report=lambda text: parts.say("settling", text)):
                 return EXIT_OK
-        except (SparkStateError, GrantRecordError) as error:
-            raise _refused(parts, str(error)) from error
+        except _CANNOT_START as error:
+            raise _cannot_start(parts, error) from error
     parts.say("starting", STARTING)
     missing = check(places, parts.which).refusals()
     if missing:
@@ -168,6 +175,19 @@ def _settle_then_serve(
 def _refused(parts: ServiceParts, text: str) -> ServiceRefusedError:
     parts.say("refused", text)
     return ServiceRefusedError(f"The Voices service cannot start, and a restart would not help: {text}")
+
+
+def _cannot_start(parts: ServiceParts, error: VoicesError) -> VoicesError:
+    """A refusal (78) for state that is unsafe or a record that does not read whole; a retryable exit for state it
+    could not use for now, a record an I/O error kept from being read included."""
+    cause = error.__cause__
+    passing = isinstance(error, SparkStateUnavailableError) or (
+        isinstance(error, GrantRecordError) and isinstance(cause, OSError) and not lasting(cause)
+    )
+    if not passing:
+        return _refused(parts, str(error))
+    parts.say("stopping", f"{error} {AGAIN}")
+    return SparkStateUnavailableError(f"The Voices service cannot start for now, and a restart may help: {error}")
 
 
 def listen_on_loopback(

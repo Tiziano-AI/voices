@@ -1,5 +1,5 @@
-"""Drive the real DGX Spark worker as the service will: a child started with `-I -B` in its own process group, its
-private root as working directory, frames on its stdin and its real stdout.
+"""Drive the real DGX Spark worker as the service will: a child started with `-I -B -S` in its own process group,
+its private root as working directory, frames on its stdin and its real stdout.
 
 The child runs on the interpreter running the tests, not the engine environment's CPython 3.14, and on the fake
 engines in `fakes/fake_engines.py` unless a test names the shipped `engines.py`.
@@ -16,7 +16,10 @@ import time
 from pathlib import Path
 from typing import Any
 
+from fakes import hub
+
 from voices.catalog import SPARK
+from voices.checkpoints import snapshot_folder
 from voices.spark_worker import protocol
 
 WORKER_DIR = Path(protocol.__file__).parent
@@ -50,13 +53,13 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def snapshot(tmp_path: Path, role: str, *, config: bool = True) -> Path:
-    """A local snapshot directory of the Spark's pinned checkpoint for a role, as the hub lays one out."""
+def snapshot(tmp_path: Path, role: str) -> Path:
+    """The whole snapshot of the Spark's pinned checkpoint for a role in ``tmp_path/hub``, laid out as the hub lays
+    one out (:mod:`fakes.hub`) the first time it is asked for."""
     pin = SPARK.pins[role]
-    folder = tmp_path / "hub" / f"models--{pin.model_id.replace('/', '--')}" / "snapshots" / pin.revision
-    folder.mkdir(parents=True, exist_ok=True)
-    if config:
-        (folder / "config.json").write_text("{}")
+    folder = snapshot_folder(tmp_path / "hub", pin)
+    if not folder.is_dir():
+        hub.whole(tmp_path / "hub", pin)
     return folder
 
 
@@ -118,7 +121,7 @@ class WorkerChild:
         *,
         engines: Path = FAKE_ENGINES,
         plan: dict[str, Any] | None = None,
-        flags: tuple[str, ...] = ("-I", "-B"),
+        flags: tuple[str, ...] = ("-I", "-B", "-S"),
         arguments: list[str] | None = None,
     ) -> None:
         if plan is not None:

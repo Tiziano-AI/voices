@@ -1,0 +1,174 @@
+"""Each row of `docs/spark-service.md#exit-statuses`: a start that cannot go on exits by its cause.
+
+A cause no restart can cure (state or lock that is a link, not a directory or regular file, or not this user's; no
+permission; a grant record that does not read whole; the wrong machine; a refused public origin; a missing
+prerequisite) is refused with 78, which systemd does not retry. A cause a later start may not meet (an I/O error, a
+full disk, a lock the kernel cannot give) exits 75 and systemd starts the service again. Faults are injected only
+into the module that meets them; every other part is the real service on the lane rig.
+"""
+
+import errno
+import fcntl as real_fcntl
+import os
+import stat
+from dataclasses import replace
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from spark_cli_rig import said
+from spark_lane_rig import Rig
+from spark_service_rig import Service, places, record_grant, studio
+
+from voices import cli_service
+from voices.domain.errors import EXIT_REFUSED, EXIT_RETRY, ServiceRefusedError, SparkStateUnavailableError
+from voices.spark import grant
+from voices.store import durable
+
+
+class FaultyOs:
+    """``os`` as ``voices.spark.grant`` alone sees it: ``open`` failing for one name, another user's id, or every
+    regular file another user's."""
+
+    def __init__(self, fail: dict[str, int] | None = None, uid: int | None = None, owner_of_files: int | None = None):
+        self._fail, self._uid, self._owner = fail or {}, uid, owner_of_files
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(os, name)
+
+    def getuid(self) -> int:
+        return os.getuid() if self._uid is None else self._uid
+
+    def open(self, path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        if str(path) in self._fail:
+            raise OSError(self._fail[str(path)], os.strerror(self._fail[str(path)]))
+        return os.open(path, flags, mode, dir_fd=dir_fd)
+
+    def fstat(self, fd: int) -> os.stat_result:
+        found = os.fstat(fd)
+        if self._owner is None or not stat.S_ISREG(found.st_mode):
+            return found
+        return os.stat_result((found.st_mode, found.st_ino, found.st_dev, found.st_nlink, self._owner,
+                               found.st_gid, found.st_size, 0, 0, 0))  # fmt: skip
+
+
+def refused(service: Service, **changes: Any) -> str:
+    with pytest.raises(ServiceRefusedError) as raised:
+        service.run(**changes)
+    assert raised.value.exit_code == EXIT_REFUSED == 78
+    assert service.stages[-1] == "refused"
+    return str(raised.value)
+
+
+def again(service: Service, **changes: Any) -> str:
+    with pytest.raises(SparkStateUnavailableError) as raised:
+        service.run(**changes)
+    assert raised.value.exit_code == EXIT_RETRY == 75
+    assert service.said[-1][0] == "stopping" and "systemd starts it again" in service.said[-1][1]
+    return str(raised.value)
+
+
+def test_a_state_root_the_service_has_no_permission_to_make_is_refused(rig: Rig):
+    parent = rig.tmp_path / "locked"
+    parent.mkdir(mode=0o500)
+    try:
+        words = refused(Service(rig, studio(lambda _client: None)), where=replace(places(rig), state=parent / "s"))
+    finally:
+        parent.chmod(0o700)
+    assert "Permission denied" in words and not (parent / "s").exists()
+
+
+def test_a_state_folder_of_another_user_is_refused(rig: Rig, monkeypatch):
+    monkeypatch.setattr(grant, "os", FaultyOs(uid=os.getuid() + 1))  # Every folder is now someone else's.
+    assert "must be this user's private directory" in refused(Service(rig, studio(lambda _client: None)))
+
+
+@pytest.mark.parametrize("planted", ["link", "directory", "fifo", "another user's"])
+def test_a_service_lock_that_is_not_this_users_regular_file_is_refused_and_left(rig: Rig, monkeypatch, planted):
+    lock = rig.state.spark / grant.LOCK
+    if planted == "link":
+        lock.symlink_to(rig.tmp_path / "elsewhere.lock")
+    elif planted == "directory":
+        lock.mkdir()
+    elif planted == "fifo":
+        os.mkfifo(lock)
+    else:
+        lock.touch()
+        monkeypatch.setattr(grant, "os", FaultyOs(owner_of_files=os.getuid() + 1))
+    words = refused(Service(rig, studio(lambda _client: None)))
+    assert str(lock) in words and rig.calls() == []
+    if planted == "link":
+        assert lock.is_symlink() and not (rig.tmp_path / "elsewhere.lock").exists()
+
+
+def test_a_full_disk_while_the_state_folder_is_made_exits_75(rig: Rig, monkeypatch):
+    def full(_dir_fd: int, _name: str, _mode: int) -> None:
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    where = replace(places(rig), state=rig.tmp_path / "new-state")
+    monkeypatch.setattr(durable, "make_directory", full)
+    words = again(Service(rig, studio(lambda _client: None)), where=where)
+    assert "No space left on device" in words and rig.calls() == []
+
+
+def test_an_io_error_opening_the_state_folder_exits_75(rig: Rig, monkeypatch):
+    real = durable.open_directory
+
+    def open_directory(name: Any, *, dir_fd: int | None = None) -> int:
+        if name == grant.SPARK:
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real(name, dir_fd=dir_fd)
+
+    monkeypatch.setattr(durable, "open_directory", open_directory)
+    assert "Input/output error" in again(Service(rig, studio(lambda _client: None)))
+
+
+@pytest.mark.parametrize(("where", "code"), [("open", errno.EIO), ("flock", errno.ENOLCK)])
+def test_a_lock_the_kernel_cannot_give_for_now_exits_75(rig: Rig, monkeypatch, where, code):
+    if where == "open":
+
+        def open_lock(_dir_fd: int, _name: str) -> int:
+            raise OSError(code, os.strerror(code))
+
+        monkeypatch.setattr(durable, "open_lock", open_lock)
+    else:
+
+        def flock(_fd: int, _operation: int) -> None:
+            raise OSError(code, os.strerror(code))
+
+        monkeypatch.setattr(grant, "fcntl", SimpleNamespace(flock=flock, LOCK_EX=real_fcntl.LOCK_EX,
+                                                            LOCK_NB=real_fcntl.LOCK_NB))  # fmt: skip
+    assert os.strerror(code) in again(Service(rig, studio(lambda _client: None)))
+
+
+def test_a_grant_record_an_io_error_keeps_from_being_read_exits_75_and_is_kept(rig: Rig, monkeypatch):
+    old = record_grant(rig)
+    monkeypatch.setattr(grant, "os", FaultyOs(fail={grant.RECORD: errno.EIO}))
+    assert "cannot be opened: Input/output error" in again(Service(rig, studio(lambda _client: None)))
+    monkeypatch.undo()
+    assert old in (rig.state.spark / grant.RECORD).read_text() and rig.calls() == []
+
+
+@pytest.mark.parametrize("record", ["link", "no permission"])
+def test_a_grant_record_that_is_a_link_or_unreadable_is_refused(rig: Rig, record):
+    path = rig.state.spark / grant.RECORD
+    if record == "link":
+        path.symlink_to(rig.tmp_path / "elsewhere.json")
+    else:
+        record_grant(rig)
+        path.chmod(0o000)
+    try:
+        assert "cannot be opened" in refused(Service(rig, studio(lambda _client: None)))
+    finally:
+        if record != "link":
+            path.chmod(0o600)
+
+
+@pytest.mark.parametrize("home", ["mac", "unsupported"])
+def test_serve_on_a_machine_that_is_no_spark_is_refused_with_78(monkeypatch, home):
+    def unsupported() -> str:
+        raise cli_service.UnsupportedHomeError("Voices runs on an Apple Silicon Mac or a DGX Spark, not here.")
+
+    monkeypatch.setattr(cli_service, "current_home", (lambda: "mac") if home == "mac" else unsupported)
+    status, lines = said("serve")
+    assert status == EXIT_REFUSED, lines

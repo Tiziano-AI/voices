@@ -1,15 +1,17 @@
 """Worker protocol v1: the frames between the DGX Spark service and its one GPU worker, and the files they name.
 
 The service imports this module as ``voices.spark_worker.protocol``; the worker, which runs on the engine
-environment's CPython 3.14 with ``-I -B`` and never imports Voices, loads it by path. So it imports only the
+environment's CPython 3.14 with ``-I -B -S`` and never imports Voices, loads it by path. So it imports only the
 standard library, stays valid Python 3.14, and both sides validate every frame with the same checks.
 
-A frame is one UTF-8 JSON object on one line of at most ``MAX_FRAME_BYTES`` with its newline: no NaN or Infinity,
-no duplicate key, no key its kind does not define. The worker says ``hello`` and blocks; once the service has bound
-it to a GPU-slot grant it sends ``open``, and only then does the worker import its engine and answer ``ready`` (or
-``fatal``). Each later request carries an ``id`` above the last and is answered before the next is read, with
-``ok: true`` and the result or ``ok: false`` and a code. Audio travels as files under the worker's root, named by
-base name only: a call's input and its ``out.wav`` in ``calls/<call>/``, references as ``refs/ref-<sha256>.wav``.
+A frame is one UTF-8 JSON object on one line of at most ``MAX_FRAME_BYTES`` with its newline: string keys, at most
+``MAX_DEPTH`` levels deep, finite numbers, integers of at most ``MAX_INTEGER_DIGITS`` digits, no duplicate key and no
+key its kind does not define. Anything else, in either direction, is a :class:`FrameError`. The worker says
+``hello`` and blocks; once the service has bound it to a GPU-slot grant it sends ``open``, and only then does the
+worker import its engine and answer ``ready`` (or ``fatal``). Each later request carries an ``id`` above the last and
+is answered before the next is read, with ``ok: true`` and the result or ``ok: false`` and a code. Audio travels as
+files under the worker's root, named by base name only: a call's input and its ``out.wav`` in ``calls/<call>/``,
+references as ``refs/ref-<sha256>.wav``.
 """
 
 import hashlib
@@ -26,6 +28,8 @@ Fact = str | int | float | bool | None
 
 VERSION = 1
 MAX_FRAME_BYTES = 1024 * 1024
+MAX_DEPTH = 8  # Containers within containers; the deepest frame, an alignment's words, nests three.
+MAX_INTEGER_DIGITS = 20  # No field admits more than 2**53, sixteen digits.
 MAX_AUDIO_BYTES = 64 * 1024 * 1024
 MAX_MESSAGE_CHARS = 1000
 CALLS = "calls"
@@ -109,11 +113,26 @@ def message(text: str) -> str:
     return text if len(text) <= MAX_MESSAGE_CHARS else text[: MAX_MESSAGE_CHARS - 3] + "..."
 
 
+def _plain(value: object, depth: int = 0) -> None:
+    """Refuse containers nested past ``MAX_DEPTH`` and keys that are not strings, which JSON would rewrite."""
+    if depth > MAX_DEPTH:
+        raise FrameError(f"frame nests deeper than {MAX_DEPTH} levels")
+    if isinstance(value, dict):
+        for key, item in cast(dict[object, object], value).items():
+            if not isinstance(key, str):
+                raise FrameError(f"frame has a key that is not a string: {key!r}")
+            _plain(item, depth + 1)
+    elif isinstance(value, (list, tuple)):
+        for item in cast(Sequence[object], value):
+            _plain(item, depth + 1)
+
+
 def encode(frame: Mapping[str, object]) -> bytes:
     """Return one frame as its line, refusing what JSON cannot carry exactly or a line over the bound."""
+    _plain(frame)
     try:
         line = json.dumps(frame, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8") + b"\n"
-    except (TypeError, ValueError) as error:  # UnicodeEncodeError is a ValueError.
+    except (TypeError, ValueError, OverflowError, RecursionError) as error:  # UnicodeEncodeError is a ValueError.
         raise FrameError(f"frame cannot be encoded: {error}") from error
     if len(line) > MAX_FRAME_BYTES:
         raise FrameTooLarge(f"frame of {len(line)} bytes exceeds {MAX_FRAME_BYTES}")
@@ -131,15 +150,37 @@ def _no_constant(name: str) -> object:
     raise FrameError(f"frame carries {name}")
 
 
+def _integer_literal(text: str) -> int:
+    if len(text.lstrip("-")) > MAX_INTEGER_DIGITS:
+        raise FrameError(f"frame carries an integer of more than {MAX_INTEGER_DIGITS} digits")
+    return int(text)
+
+
+def _float_literal(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise FrameError(f"frame carries {text[:20]}, which is not a finite number")
+    return value
+
+
 def decode(line: bytes) -> Frame:
     """Parse one line, newline included, into a frame object."""
     if len(line) > MAX_FRAME_BYTES or not line.endswith(b"\n"):
         raise FrameError("frame is not one bounded line")
     try:
-        value = json.loads(line.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_no_constant)
+        value = json.loads(
+            line.decode("utf-8"),
+            object_pairs_hook=_unique,
+            parse_constant=_no_constant,
+            parse_int=_integer_literal,
+            parse_float=_float_literal,
+        )
         json.dumps(value, ensure_ascii=False).encode("utf-8")  # A lone surrogate cannot be carried on.
-    except (UnicodeError, json.JSONDecodeError) as error:
+    except FrameError:
+        raise
+    except (ValueError, RecursionError, OverflowError, TypeError) as error:  # JSON and Unicode errors included.
         raise FrameError(f"frame is not UTF-8 JSON: {error}") from error
+    _plain(value)
     if not isinstance(value, dict):
         raise FrameError("frame is not an object")
     return cast(Frame, value)
@@ -175,12 +216,23 @@ def _integer(low: int, high: int) -> Check:
     return lambda value: type(value) is int and low <= value <= high
 
 
+def _utf8(value: object) -> bool:
+    """A string UTF-8 can carry: no lone surrogate."""
+    if not isinstance(value, str):
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _string(limit: int) -> Check:
-    return lambda value: isinstance(value, str) and len(value) <= limit
+    return lambda value: _utf8(value) and len(cast(str, value)) <= limit
 
 
 def _text(value: object) -> bool:
-    return isinstance(value, str) and bool(value.strip())
+    return _utf8(value) and bool(cast(str, value).strip())
 
 
 def _finite(value: object) -> bool:
@@ -283,7 +335,7 @@ _RESULTS: dict[str, dict[str, Check]] = {
     "load": {},
     "design": _AUDIO,
     "clone": {**_AUDIO, "ref_sha256": _SHA256, "ref_text_sha256": _SHA256},
-    "recognize": {"transcript": lambda value: isinstance(value, str), "audio_sha256": _SHA256},
+    "recognize": {"transcript": _utf8, "audio_sha256": _SHA256},
     "align": {"words": _words, "audio_sha256": _SHA256},
 }
 _ECHOES = ("ref_sha256", "ref_text_sha256", "audio_sha256")
@@ -314,7 +366,15 @@ _REFUSAL: dict[str, Check] = {
 }
 
 
+def _object(frame: object, kind: str) -> Frame:
+    """The frame as an object of string keys, or :class:`FrameError`."""
+    if not isinstance(frame, dict) or not all(isinstance(key, str) for key in cast(dict[object, object], frame)):
+        raise FrameError(f"{kind} is not an object of string keys")
+    return cast(Frame, frame)
+
+
 def _check(frame: Frame, fields: Mapping[str, Check], kind: str) -> Frame:
+    frame = _object(frame, kind)
     if frame.keys() != fields.keys():
         raise FrameError(f"{kind} must have exactly {sorted(fields)}, not {sorted(frame)}")
     for key, valid in fields.items():
@@ -325,7 +385,7 @@ def _check(frame: Frame, fields: Mapping[str, Check], kind: str) -> Frame:
 
 def check_request(frame: Frame) -> Frame:
     """Validate a request as the service sends it and as the worker receives it."""
-    op = frame.get("op")
+    op = _object(frame, "request").get("op")
     if not isinstance(op, str) or op not in _REQUESTS:
         raise FrameError(f"unknown request {op!r}")
     _check(frame, {"op": _exactly(op), **_REQUESTS[op]}, f"{op} request")
@@ -354,14 +414,14 @@ def check_fatal(frame: Frame) -> Frame:
 
 def check_open_answer(frame: Frame, grant: str) -> Frame:
     """Validate the answer to ``open``: ``ready`` for that grant, or a ``fatal`` event."""
-    if frame.get("event") == "fatal":
+    if _object(frame, "open answer").get("event") == "fatal":
         return check_fatal(frame)
     return _check(frame, {**_READY, "grant": _exactly(grant)}, "ready event")
 
 
 def check_reply(request: Frame, frame: Frame) -> Frame:
     """Validate the answer to one request: its result, a refusal, or a ``fatal`` event."""
-    if frame.get("event") == "fatal":
+    if _object(frame, "reply").get("event") == "fatal":
         return check_fatal(frame)
     answer = _exactly(request["id"])
     if frame.get("ok") is not True:
@@ -399,6 +459,8 @@ def split_float_wav(data: bytes) -> tuple[int, bytes]:
         raise FrameError("WAV holds no samples")
     fields = _WAV.unpack_from(data)
     rate, samples = fields[7], fields[14]
-    if not _RATE(rate) or data[: _WAV.size] != float_wav_header(samples, rate) or len(data) != _WAV.size + samples * 4:
+    if not (_RATE(rate) and samples <= MAX_AUDIO_BYTES // 4 and len(data) == _WAV.size + samples * 4):
+        raise FrameError("WAV is not the worker's mono float32 layout")
+    if data[: _WAV.size] != float_wav_header(samples, rate):
         raise FrameError("WAV is not the worker's mono float32 layout")
     return rate, data[_WAV.size :]

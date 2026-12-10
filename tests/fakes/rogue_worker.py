@@ -1,6 +1,6 @@
 """A DGX Spark worker that misbehaves on purpose, to test the service's side of the protocol against real processes.
 
-The service starts it exactly as it starts `main.py`: `<python> -I -B rogue_worker.py <engines.py>` in the worker's
+The service starts it exactly as it starts `main.py`: `<python> -I -B -S rogue_worker.py <engines.py>` in the worker's
 root. It ignores the engines module, speaks protocol v1 frames on its real stdout and does what `rogue-worker.json`
 in its root says, so a test can make it break the protocol in ways the real worker never does. At start it writes
 `rogue-start.json` (its process ids, environment and open descriptors, before it opens anything itself); it appends
@@ -15,14 +15,16 @@ Plan keys, all optional:
   long. `keeps_pipes` keeps the worker's frame pipes open, as a forked engine helper would; `closes_pipes` closes
   them, as a helper started with only its own descriptors would.
 - `hello`: `ok`, `wrong_pid`, `wrong_pgid`, `twice`, `noise_first` (a line that is not a frame, then hello),
-  `silent` (say nothing and wait) or an integer: exit with that status first.
+  `silent` (say nothing and wait), `{"raw": <hex>}` (exactly those bytes, then wait) or an integer: exit with that
+  status first.
 - `ready`: `ok` or `wrong_grant`.
 - `replies`: one behaviour per request after `open`, in order, then `ok`: `ok`, `wrong_id`, `twice`, `noise_first`,
   `stray_later` (answer, then a stray line a moment later), `ok_then_exit` (answer, then exit 0 a moment later,
   while nothing is asked), `silent`, `cut` (half a frame, then exit 3), `huge` (over 1 MiB with no newline),
   `close_stdout` (close the frames and keep running), `fatal_stay` (a `cuda_fatal` reply, then keep running),
-  `fatal_exit` (a `cuda_fatal` reply, then exit 5), `fatal_event` (a `bad_frame` event, then exit 3), or an
-  integer: exit with that status without answering.
+  `fatal_exit` (a `cuda_fatal` reply, then exit 5), `fatal_event` (a `bad_frame` event, then exit 3),
+  `{"raw": <hex>}` (exactly those bytes as the answer, then keep running), or an integer: exit with that status
+  without answering.
 
 An `ok` answer is a valid result of a `load`, the one request these tests send.
 """
@@ -91,6 +93,9 @@ def _hello() -> None:
     behaviour = PLAN.get("hello", "ok")
     if isinstance(behaviour, int):
         os._exit(behaviour)
+    if isinstance(behaviour, dict):
+        _send(bytes.fromhex(str(behaviour["raw"])))
+        _forever()
     if behaviour == "silent":
         _forever()
     pid, pgid = os.getpid(), os.getpgid(0)
@@ -120,6 +125,9 @@ def _answer(behaviour: object, request: dict[str, object]) -> None:
     ok = {"id": request["id"], "ok": True, "seconds": 0.0, "facts": {}}
     if isinstance(behaviour, int):
         os._exit(behaviour)
+    if isinstance(behaviour, dict):
+        _send(bytes.fromhex(str(behaviour["raw"])))
+        _forever()
     if behaviour == "silent":
         _forever()
     if behaviour == "cut":

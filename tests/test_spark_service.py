@@ -93,7 +93,7 @@ def test_what_this_machine_lacks_is_refused_with_78_after_settling_and_before_an
     elif missing == "worker":
         where = replace(where, worker_engines=rig.tmp_path / "gone.py")
     elif missing == "checkpoint":
-        (snapshot_folder(rig.hub, SPARK.pins["asr"]) / "config.json").unlink()
+        (snapshot_folder(rig.hub, SPARK.pins["asr"]) / "model-00002-of-00002.safetensors").unlink()  # Cut short.
     else:
         (where.web_dist / "index.html").unlink()
     listened: list[str] = []

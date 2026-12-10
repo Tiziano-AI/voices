@@ -1,6 +1,6 @@
 """The DGX Spark worker as a real child process: barrier, opening, one request at a time, stdout hygiene, exits.
 
-Every case starts `src/voices/spark_worker/main.py` with `-I -B` on the interpreter running the tests, in its own
+Every case starts `src/voices/spark_worker/main.py` with `-I -B -S` on the interpreter running the tests, in its own
 process group, and drives it with the fake engines; no Torch, CUDA, model or audio device is involved.
 """
 
@@ -260,12 +260,13 @@ def test_the_shipped_engines_module_without_torch_refuses_to_open(spawn):
 @pytest.mark.parametrize(
     ("flags", "arguments"),
     [
-        (("-B",), None),
-        (("-I",), None),
-        (("-I", "-B"), ["fake_engines.py"]),
-        (("-I", "-B"), []),
+        (("-B", "-S"), None),
+        (("-I", "-S"), None),
+        (("-I", "-B"), None),
+        (("-I", "-B", "-S"), ["fake_engines.py"]),
+        (("-I", "-B", "-S"), []),
     ],
-    ids=["not-isolated", "writes-bytecode", "relative-engines", "no-engines"],
+    ids=["not-isolated", "writes-bytecode", "runs-site", "relative-engines", "no-engines"],
 )
 def test_a_worker_started_outside_its_contract_exits_before_hello(spawn, flags, arguments):
     child = spawn(flags=flags, arguments=arguments)

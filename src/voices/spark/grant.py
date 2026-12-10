@@ -11,6 +11,7 @@ Everything stays outside ``~/.local/state/voices/compute``: until DGX retires it
 ``~/.local/state/voices`` to be this user's with mode exactly 0700, so a folder that is not is refused, not repaired.
 """
 
+import errno
 import fcntl
 import json
 import os
@@ -26,7 +27,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, Literal
 
-from voices.domain.errors import GrantRecordError, GrantUnsettledError, SparkStateError
+from voices.domain.errors import GrantRecordError, GrantUnsettledError, SparkStateError, SparkStateUnavailableError
 from voices.spark.slot_cli import GRANT, MAX_PID, Released, SlotCli, SlotUncertain, Wait, json_line
 from voices.store import durable
 
@@ -44,6 +45,9 @@ _BOOT: Final = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9
 _KEYS: Final = frozenset(("schema", "grant", "recorded_at", "boot_id", "service_pid"))
 _READ_FLAGS: Final = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _UNSETTLED: Final = "A GPU-slot grant is still recorded; it must be settled before another is recorded."
+# What an OS error says about a path that no later try changes: a link, not a directory or file of the kind needed,
+# or not this user's to use.
+_LASTING: Final = frozenset((errno.ELOOP, errno.ENOTDIR, errno.EISDIR, errno.EEXIST, errno.EACCES, errno.EPERM))
 
 
 def new_grant() -> str:
@@ -58,6 +62,19 @@ def linux_boot_id() -> str:
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
+
+
+def lasting(error: OSError) -> bool:
+    """Whether an OS error shows a path unsafe or not this user's to use, which no later try cures. Any other (an
+    I/O error, a full disk, a busy or exhausted resource) may not come again."""
+    return error.errno in _LASTING
+
+
+def _state_error(doing: str, error: OSError) -> SparkStateError | SparkStateUnavailableError:
+    words = "it is a link" if error.errno == errno.ELOOP else (error.strerror or str(error))
+    if lasting(error):
+        return SparkStateError(f"{doing}: {words}.")
+    return SparkStateUnavailableError(f"{doing}: {words}. A later try may succeed.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,7 +108,7 @@ class SparkState:
             with _private(self.root, None) as root_fd:
                 _make_private(root_fd, SPARK)
         except OSError as exc:
-            raise SparkStateError(f"Cannot prepare {self.spark}: {exc.strerror or exc}.") from exc
+            raise _state_error(f"Cannot prepare {self.spark}", exc) from exc
         with self.directory():
             pass
 
@@ -114,14 +131,25 @@ class ServiceLock:
 
     @classmethod
     def try_take(cls, state: SparkState) -> "ServiceLock | None":
-        """Take the lock without waiting; None while another process (or an earlier worker) holds it."""
+        """Take the lock without waiting; None while another process (or an earlier worker) holds it. A lock that is
+        a link, not a regular file or not this user's is refused (:class:`SparkStateError`)."""
+        path = state.spark / LOCK
         with state.directory() as spark_fd:
-            fd = durable.open_lock(spark_fd, LOCK)
+            try:
+                fd = durable.open_lock(spark_fd, LOCK)
+            except OSError as exc:
+                raise _state_error(f"Cannot open the service lock {path}", exc) from exc
         try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                raise SparkStateError(f"The service lock {path} must be a regular file of this user's.")
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             os.close(fd)
             return None
+        except OSError as exc:
+            os.close(fd)
+            raise _state_error(f"Cannot take the service lock {path}", exc) from exc
         except BaseException:
             os.close(fd)
             raise
@@ -289,7 +317,7 @@ def _private(path: Path, parent_fd: int | None) -> Iterator[int]:
     try:
         fd = durable.open_directory(path if parent_fd is None else path.name, dir_fd=parent_fd)
     except OSError as exc:
-        raise SparkStateError(f"{path} is not a directory Voices can use: {exc.strerror or exc}.") from exc
+        raise _state_error(f"Cannot open the directory {path}", exc) from exc
     try:
         info = os.fstat(fd)
         if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:

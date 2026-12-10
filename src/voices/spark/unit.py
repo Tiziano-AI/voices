@@ -10,15 +10,19 @@ serve``, made only of characters systemd reads literally. ``docs/spark-service.m
 
 import os
 import re
+import secrets
+import stat
 import sys
 import textwrap
 from collections.abc import Mapping
+from contextlib import suppress
 from pathlib import Path
 from typing import Final
 
 from voices.domain.errors import EXIT_REFUSED, ServiceControlError
 from voices.edge.local_admission import PublicOrigin, parse_public_origin
 from voices.spark.places import PORT
+from voices.store import durable
 
 UNIT: Final = "voices.service"
 STOP_WITHIN: Final = 30  # Seconds systemd gives the stop, and then the settle after it, before it kills.
@@ -27,6 +31,7 @@ _PLAIN_PATH: Final = re.compile(r"/[A-Za-z0-9/._+-]+")  # Needs no quoting or es
 # One word systemd reads literally: no space, quote, backslash, `%` specifier, `$` variable or `;`.
 _PLAIN_ORIGIN: Final = re.compile(r"https://[a-z0-9.-]+(?::[0-9]{1,5})?", re.ASCII)
 _EXEC_START: Final = re.compile(r"ExecStart=\S+ serve(?: --public-origin (\S+))?")
+_NEW: Final = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
 def voices_executable() -> Path:
@@ -126,8 +131,51 @@ def _plain_origin(public_origin: PublicOrigin | None) -> str | None:
 
 
 def write_unit(path: Path, text: str) -> None:
-    """Put the unit in place whole: written beside it, then renamed over any earlier one."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    written = path.with_name(f".{path.name}.new")
-    written.write_text(text, encoding="utf-8")
-    os.replace(written, path)
+    """Put the unit in place whole: a new file of an unguessable name beside it, created exclusively and never
+    through a link, flushed, renamed over the earlier unit, and the folder flushed. A link or anything but this
+    user's regular file at the unit's name, or anything at all at the new name, is refused and left as it is."""
+    try:
+        durable.make_directories(path.parent)
+        folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError as error:
+        raise ServiceControlError(f"Cannot make {path.parent}: {error.strerror or error}.") from error
+    try:
+        _replaceable(folder, path)
+        temporary = f".{path.name}.{_token()}.new"
+        try:
+            fd = os.open(temporary, _NEW, 0o644, dir_fd=folder)
+        except FileExistsError as error:
+            raise ServiceControlError(f"Something is already at {path.parent / temporary}; it is left.") from error
+        try:
+            try:
+                view = memoryview(text.encode("utf-8"))
+                while view:
+                    view = view[os.write(fd, view) :]
+            finally:
+                os.close(fd)
+            durable.sync_file(folder, temporary)
+            _replaceable(folder, path)
+            durable.rename(folder, temporary, path.name)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(temporary, dir_fd=folder)
+            raise
+        durable.sync_directory(folder)
+    except OSError as error:
+        raise ServiceControlError(f"Cannot write the unit {path}: {error.strerror or error}.") from error
+    finally:
+        os.close(folder)
+
+
+def _token() -> str:
+    return secrets.token_hex(16)
+
+
+def _replaceable(folder: int, path: Path) -> None:
+    """Refuse to replace anything at the unit's name but a regular file of this user's: an earlier unit."""
+    found = durable.entry(folder, path.name)
+    if found is None or (stat.S_ISREG(found.st_mode) and found.st_uid == os.getuid()):
+        return
+    kind = "a link" if stat.S_ISLNK(found.st_mode) else "a directory" if stat.S_ISDIR(found.st_mode) else (
+        "another user's file" if stat.S_ISREG(found.st_mode) else "not a regular file")  # fmt: skip
+    raise ServiceControlError(f"{path} is {kind}, not a unit file of this user's; Voices leaves it and writes nothing.")

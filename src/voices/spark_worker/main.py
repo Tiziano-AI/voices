@@ -1,11 +1,12 @@
 """The DGX Spark GPU worker: the one process that imports Torch, serving the service one call at a time.
 
-The service starts it as ``<engine python> -I -B main.py <engines.py>`` in its own process group, with the
+The service starts it as ``<engine python> -I -B -S main.py <engines.py>`` in its own process group, with the
 worker's private root as working directory. Until ``open`` it has imported only the standard library and this
-folder's ``protocol.py``, loaded by path because ``-I`` puts no Voices code on the path, so nothing in it can open
-CUDA: it says ``hello`` and blocks on its pipe while the service binds it to its GPU-slot grant. End of input there
-exits 0 without reading the engines module. After ``open`` it runs that module and answers requests in order until
-end of input, ``cuda_fatal``, a misbehaving engine or a bad frame. It installs no signal handler: SIGTERM ends it.
+folder's ``protocol.py``, loaded by path because ``-I`` puts no Voices code on the path, and ``-S`` keeps the engine
+environment's site packages (their ``.pth`` files and ``sitecustomize``) from running, so nothing can open CUDA: it
+says ``hello`` and blocks on its pipe while the service binds it to its GPU-slot grant. End of input there exits 0
+without reading the engines module. After ``open`` it initialises site, runs that module and answers requests in
+order until end of input, ``cuda_fatal``, a misbehaving engine or a bad frame. It installs no signal handler.
 
 The real stdin and stdout carry frames alone. They move to private descriptors first; fd 1 then points at stderr
 and fd 0 at /dev/null, so whatever an engine prints or reads never touches a frame. A call's files are opened by
@@ -18,6 +19,7 @@ import io
 import os
 import platform
 import signal
+import site
 import stat
 import sys
 import time
@@ -300,7 +302,9 @@ class Worker:
 
 
 def _open_engine(path: str, grant: str) -> tuple[protocol.Engine, bytes]:
-    """Run the engines module, open its engine and return it with the ``ready`` line naming what it runs on."""
+    """Initialise site, which ``-S`` deferred to here, then run the engines module, open its engine and return it with
+    the ``ready`` line naming what it runs on."""
+    site.main()  # The engine environment's site-packages, its .pth files and sitecustomize: only now.
     module = _load(path, "spark_worker_engines")
     engine = cast(Callable[[], protocol.Engine], getattr(module, "open_engine"))()
     identity = dict(engine.identity())
@@ -314,8 +318,8 @@ def _open_engine(path: str, grant: str) -> tuple[protocol.Engine, bytes]:
 
 
 def _usage() -> str | None:
-    if not (sys.flags.isolated and sys.flags.dont_write_bytecode):
-        return "start it with -I -B"
+    if not (sys.flags.isolated and sys.flags.dont_write_bytecode and sys.flags.no_site):
+        return "start it with -I -B -S"
     if len(sys.argv) != 2 or not os.path.isabs(sys.argv[1]):
         return "pass the engines module as its one argument, by absolute path"
     return None

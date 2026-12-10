@@ -1,18 +1,26 @@
-"""Each home's pinned checkpoints on disk: where each snapshot is, whether it is there, and fetching the missing ones.
+"""Each home's pinned checkpoints on disk: where each snapshot is, whether it is whole, and completing the rest.
 
 A home reads its checkpoints, at the full commits its catalogue (:mod:`voices.catalog`) pins, from one Hugging Face
 hub folder: the Mac from the shared Hugging Face cache, the DGX Spark by path and offline from DGX's hub,
-``~/.local/share/dgx/models/hub``. A checkpoint is present when ``models--<org>--<name>/snapshots/<revision>/`` there
-holds its ``config.json``. :func:`fetch_missing` fetches each missing one at exactly its pinned commit into that same
-folder, never a branch such as ``main``; it is what ``voices model fetch --download`` runs, the one command by which
-Voices fetches checkpoints on purpose. On the Spark that folder is DGX's, so it is never created there.
-``docs/spark-engine.md`` owns this.
+``~/.local/share/dgx/models/hub``. When the Hugging Face client begins fetching a revision it records in
+``models--<org>--<name>/trees/<revision>.json`` every file that revision has and its size. A checkpoint is whole
+(``complete``) when ``snapshots/<revision>/`` there holds each of those files at that size, ``incomplete`` when it
+lacks some, ``unrecorded`` when the snapshot is there but no usable record says what it should hold, and
+``missing`` when there is no snapshot. Voices reads that record only through the client and never writes one.
+
+:func:`complete_snapshots` runs the client again, at exactly the pinned commit and never a branch such as ``main``,
+for each checkpoint that is not whole: it records the revision if it is not recorded and fetches only the files the
+snapshot lacks, keeping every file already there; nothing else in the hub is touched. It is what
+``voices model fetch --download`` runs, the one command by which Voices fetches checkpoints on purpose. On the Spark
+that folder is DGX's, so it is never created there. ``docs/spark-engine.md`` owns this.
 """
 
+import os
+import stat
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 
 import huggingface_hub.constants
 
@@ -22,21 +30,65 @@ from voices.domain.errors import InvalidInputError, ModelFetchError
 from voices.home import Home
 
 SPARK_HUB: Final = Path("~/.local/share/dgx/models/hub")
-CONFIG: Final = "config.json"
+NAMED: Final = 3  # Files named in words; the JSON names every one.
 
 # Fetch one checkpoint at one full commit into a hub folder; return the snapshot folder it landed in.
 Download = Callable[[str, str, Path], Path]
+State = Literal["complete", "incomplete", "unrecorded", "missing"]
 
 
 @dataclass(frozen=True, slots=True)
 class Checkpoint:
-    """One pinned checkpoint, where its snapshot is in the hub, and whether that holds its ``config.json``."""
+    """One pinned checkpoint, where its snapshot is in the hub, and how much of it is there. ``recorded`` is the
+    number of files the hub records for the revision and ``missing_files`` those the snapshot does not hold whole
+    (absent, a link to nothing, or not the recorded size); both are None unless the snapshot is there and recorded.
+    """
 
     role: Role
     model_id: str
     revision: str
     snapshot: Path
-    present: bool
+    state: State
+    recorded: int | None = None
+    missing_files: tuple[str, ...] | None = None
+
+    @property
+    def present(self) -> bool:
+        """Whether the snapshot is whole, so the engine can load it."""
+        return self.state == "complete"
+
+    def short(self) -> str:
+        """The state in a few words, for a list of checkpoints."""
+        match self.state:
+            case "complete":
+                return "complete"
+            case "incomplete":
+                return f"incomplete: lacks {len(self.missing_files or ())} of {self.recorded} files"
+            case "unrecorded":
+                return "not recorded: cannot be checked"
+            case "missing":
+                return "missing"
+
+    def lacking(self) -> str:
+        """Which recorded files an incomplete snapshot lacks, as words: ``2 of the 3 files ... (a, b)``."""
+        names = self.missing_files or ()
+        shown = ", ".join(names[:NAMED]) + (f" and {len(names) - NAMED} more" if len(names) > NAMED else "")
+        return f"{len(names)} of the {self.recorded} files the hub records for that revision ({shown})"
+
+    def refusal(self, words: str, hub: Path) -> str:
+        """Why the engine cannot load this checkpoint, and the command that fixes it; ``words`` names its role."""
+        named = f"The {words} checkpoint {self.model_id} at revision {self.revision}"
+        match self.state:
+            case "incomplete":
+                return (f"{named} is incomplete in {hub}: {self.snapshot} lacks {self.lacking()}. `voices model fetch "
+                        "--download` completes it in place.")  # fmt: skip
+            case "unrecorded":
+                return (f"{named} cannot be checked in {hub}: {self.snapshot} is there, but the hub holds no usable "
+                        "record of the files that revision has. `voices model fetch --download` records it and fetches "
+                        "what it lacks.")  # fmt: skip
+            case _:
+                return (f"{named} is not in {hub}: there is no {self.snapshot}. `voices model fetch --download` "
+                        "fetches it.")  # fmt: skip
 
 
 def snapshot_folder(hub: Path, pin: ModelPin) -> Path:
@@ -53,13 +105,20 @@ def home_hub(home: Home) -> Path:
 
 
 def find_checkpoints(catalogue: Catalogue, hub: Path) -> tuple[Checkpoint, ...]:
-    """Each role's pinned checkpoint and whether its snapshot is in ``hub``. Reads only."""
-    found: list[Checkpoint] = []
-    for role in ROLES:
-        pin = catalogue.pins[role]
-        snapshot = snapshot_folder(hub, pin)
-        found.append(Checkpoint(role, pin.model_id, pin.revision, snapshot, (snapshot / CONFIG).is_file()))
-    return tuple(found)
+    """Each role's pinned checkpoint and how much of its snapshot is in ``hub``. Reads only, and offline."""
+    return tuple(find_checkpoint(role, catalogue.pins[role], hub) for role in ROLES)
+
+
+def find_checkpoint(role: Role, pin: ModelPin, hub: Path) -> Checkpoint:
+    snapshot = snapshot_folder(hub, pin)
+    if not snapshot.is_dir():
+        return Checkpoint(role, pin.model_id, pin.revision, snapshot, "missing")
+    recorded = _recorded(hub, pin)
+    if recorded is None:
+        return Checkpoint(role, pin.model_id, pin.revision, snapshot, "unrecorded")
+    lacks = tuple(name for name, size in sorted(recorded.items()) if not _whole(snapshot / name, size))
+    state: State = "incomplete" if lacks else "complete"
+    return Checkpoint(role, pin.model_id, pin.revision, snapshot, state, len(recorded), lacks)
 
 
 def checkpoints_document(hub: Path, checkpoints: tuple[Checkpoint, ...]) -> dict[str, object]:
@@ -72,19 +131,20 @@ def checkpoints_document(hub: Path, checkpoints: tuple[Checkpoint, ...]) -> dict
                 "revision": pin.revision,
                 "snapshot": str(pin.snapshot),
                 "present": pin.present,
+                "state": pin.state,
+                "missing_files": None if pin.missing_files is None else list(pin.missing_files),
             }  # fmt: skip
             for pin in checkpoints
         },
     }
 
 
-def fetch_missing(
+def complete_snapshots(
     catalogue: Catalogue, hub: Path, download: Download, *, create_hub: bool, say: Callable[[Checkpoint], None]
 ) -> tuple[tuple[Checkpoint, ...], tuple[Role, ...]]:
-    """Fetch each checkpoint whose snapshot is not in ``hub``, at exactly its pin, into ``hub``; a snapshot already
-    there is not touched. ``create_hub`` is False where the folder is another owner's: then a missing one is refused.
-    Return every checkpoint as found afterwards, and the roles fetched. ``say`` hears each one before it is fetched.
-    """
+    """Fetch, at exactly its pin and into ``hub``, what each checkpoint that is not whole lacks; a whole snapshot is
+    not touched. ``create_hub`` is False where the folder is another owner's: then a missing one is refused. Return
+    every checkpoint as found afterwards, and the roles fetched. ``say`` hears each one before it is fetched."""
     if not create_hub and not hub.is_dir():
         raise InvalidInputError(
             f"The model hub {hub} is not on this machine. Voices fetches into it, never elsewhere, and does not create "
@@ -95,12 +155,13 @@ def fetch_missing(
         if checkpoint.present:
             continue
         say(checkpoint)
+        doing = f"Fetching {checkpoint.model_id} at {checkpoint.revision}"
         landed = download(checkpoint.model_id, checkpoint.revision, hub)
-        if landed.absolute() != checkpoint.snapshot.absolute() or not (landed / CONFIG).is_file():
-            raise ModelFetchError(
-                f"Fetching {checkpoint.model_id} at {checkpoint.revision} ended in {landed}, not in its pinned "
-                f"snapshot {checkpoint.snapshot} with its {CONFIG}."
-            )
+        if landed.absolute() != checkpoint.snapshot.absolute():
+            raise ModelFetchError(f"{doing} ended in {landed}, not in its pinned snapshot {checkpoint.snapshot}.")
+        after = find_checkpoint(checkpoint.role, catalogue.pins[checkpoint.role], hub)
+        if not after.present:
+            raise ModelFetchError(f"{doing} ended with {after.snapshot} {_still(after)}.")
         fetched.append(checkpoint.role)
     return find_checkpoints(catalogue, hub), tuple(fetched)
 
@@ -108,3 +169,46 @@ def fetch_missing(
 def downloads_disabled() -> bool:
     """Whether ``HF_HUB_OFFLINE`` is set for this process, which keeps the Hugging Face client off the network."""
     return bool(huggingface_hub.constants.HF_HUB_OFFLINE)
+
+
+def _recorded(hub: Path, pin: ModelPin) -> dict[str, int] | None:
+    """Each file the client recorded for the pinned revision and its size, read offline through the client; None
+    when there is no record, or one Voices cannot trust: empty, a path leaving the snapshot, or a size not a count."""
+    from huggingface_hub import get_cached_repo_tree  # The client's file layer, imported only when reading.
+    from huggingface_hub.errors import CachedRepoTreeNotFoundError
+
+    try:
+        files = get_cached_repo_tree(pin.model_id, revision=pin.revision, cache_dir=hub)
+    except CachedRepoTreeNotFoundError:
+        return None
+    recorded: dict[str, int] = {}
+    for entry in files:
+        path, size = entry.path, entry.size
+        inside = isinstance(path, str) and "\0" not in path and all(p not in ("", ".", "..") for p in path.split("/"))
+        if not inside or type(size) is not int or size < 0:
+            return None
+        recorded[path] = size
+    return recorded or None
+
+
+def _whole(path: Path, size: int) -> bool:
+    """Whether the snapshot's entry leads, through its link, to a regular file of the recorded size."""
+    try:
+        info = os.stat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_size == size
+
+
+def _still(after: Checkpoint) -> str:
+    match after.state:
+        case "incomplete":
+            names = after.missing_files or ()
+            there = [name for name in names if os.path.lexists(after.snapshot / name)]
+            kept = (f"; {', '.join(there)} {'is' if len(there) == 1 else 'are'} there but not the size the hub records,"
+                    " and the client does not fetch again a file the snapshot holds") if there else ""  # fmt: skip
+            return f"still lacking {after.lacking()}{kept}"
+        case "unrecorded":
+            return "there, but the hub still holds no usable record of the files that revision has"
+        case _:
+            return "still not there"

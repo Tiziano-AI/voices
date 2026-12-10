@@ -97,12 +97,7 @@ class Readiness:
         for path, present in self.worker_files:
             if not present:
                 missing.append(f"This Voices install lacks the worker's file {path}; reinstall Voices.")
-        for pin in self.checkpoints:
-            if not pin.present:
-                missing.append(
-                    f"The {ROLE_WORDS[pin.role]} checkpoint {pin.model_id} at revision {pin.revision} is not in "
-                    f"{places.hub}: {pin.snapshot} holds no config.json. `voices model fetch --download` fetches it."
-                )
+        missing += [pin.refusal(ROLE_WORDS[pin.role], places.hub) for pin in self.checkpoints if not pin.present]
         if not self.studio_bundle:
             missing.append(f"This Voices install lacks the Studio's pages ({places.web_dist}); reinstall Voices.")
         return missing
@@ -110,7 +105,7 @@ class Readiness:
 
 def check(places: SparkPlaces, which: Callable[[str], str | None] = shutil.which) -> Readiness:
     """Look for FFmpeg (as Voices runs it, by name on ``PATH``), the speech engine installed against its lock, the
-    worker's files, each pinned snapshot and the Studio's pages. Reads only; runs nothing and asks the GPU host
+    worker's files, each pinned snapshot whole and the Studio's pages. Reads only; runs nothing and asks the GPU host
     nothing."""
     return Readiness(
         places=places,

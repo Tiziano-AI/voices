@@ -213,7 +213,7 @@ def test_a_mac_studio_answering_there_is_not_taken_for_the_service(spark: FakeSy
 def test_on_the_mac_each_refuses_and_names_the_macs_own_studio(monkeypatch, command):
     monkeypatch.setattr(cli_service, "current_home", lambda: "mac")
     status, doc = run(*command)
-    assert status == 2 and doc["error"]["code"] == "wrong_home"
+    assert status == (78 if command == ["serve"] else 2) and doc["error"]["code"] == "wrong_home"  # serve: the unit's.
     assert "`voices ui`" in doc["error"]["message"]
 
 

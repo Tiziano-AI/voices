@@ -15,10 +15,12 @@ import typer
 from voices.cli_json import context_from_typer, emit_json, run_cli_action
 from voices.cli_support import PublicOriginOption, console
 from voices.domain.errors import (
+    EXIT_REFUSED,
     GrantUnsettledError,
     InvalidInputError,
     ServiceControlError,
     ServiceRunningError,
+    UnsupportedHomeError,
     WrongHomeError,
 )
 from voices.edge.local_admission import parse_public_origins
@@ -60,7 +62,10 @@ def register_service_commands(root: typer.Typer) -> None:
         context = context_from_typer(ctx)
 
         def run() -> None:
-            _on_spark("serve")
+            try:
+                _on_spark("serve")
+            except (WrongHomeError, UnsupportedHomeError) as error:  # The unit would start on the same machine.
+                raise type(error)(str(error), exit_code=EXIT_REFUSED) from None
             if context.json_output:
                 raise InvalidInputError("JSON mode does not run the service; `voices --json service status` shows it.")
             raise SystemExit(service.serve(public_origin))

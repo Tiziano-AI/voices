@@ -2,9 +2,10 @@
 
 On a DGX Spark ``engine install`` builds the worker's locked CPython 3.14.9 environment at the one path the service
 uses, offline, from a folder of wheels; doctor reports it against its lock. On a Mac it refuses: the Mac's engine is
-MLX inside this Voices install. ``model fetch`` says, for this home's pinned checkpoints, whether each snapshot is in
-the hub folder this home reads, and changes nothing; with ``--download`` it fetches the missing ones there at exactly
-their pinned commits. Neither runs as a client of the Spark's service. ``docs/spark-engine.md`` owns both.
+MLX inside this Voices install. ``model fetch`` says, for this home's pinned checkpoints, whether each snapshot is whole
+in the hub folder this home reads, and changes nothing; with ``--download`` it fetches there what each one lacks, at
+exactly its pinned commit, keeping every file already there. Neither runs as a client of the Spark's service.
+``docs/spark-engine.md`` owns both.
 """
 
 from pathlib import Path
@@ -17,8 +18,8 @@ from voices.catalog import catalogue
 from voices.checkpoints import (
     Checkpoint,
     checkpoints_document,
+    complete_snapshots,
     downloads_disabled,
-    fetch_missing,
     find_checkpoints,
     home_hub,
 )
@@ -78,10 +79,11 @@ def model_fetch(
     ctx: typer.Context,
     download: Annotated[
         bool,
-        typer.Option("--download", help="Fetch the missing checkpoints, at exactly their pinned commits; online."),
+        typer.Option("--download", help="Fetch what the checkpoints lack, at exactly their pinned commits; online."),
     ] = False,
 ) -> None:
-    """Say whether each pinned checkpoint is in the hub folder this home reads; change nothing unless --download."""
+    """Say whether each pinned checkpoint is whole in the hub folder this home reads; with --download, fetch what
+    each lacks. Nothing changes without it."""
     context = context_from_typer(ctx)
 
     def run() -> None:
@@ -94,7 +96,7 @@ def model_fetch(
             )
         if download:
             say = _quiet if context.json_output else _fetching
-            found, fetched = fetch_missing(pins, hub, _download, create_hub=home == "mac", say=say)
+            found, fetched = complete_snapshots(pins, hub, _download, create_hub=home == "mac", say=say)
         else:
             found, fetched = find_checkpoints(pins, hub), ()
         missing = [checkpoint.role for checkpoint in found if not checkpoint.present]
@@ -103,13 +105,13 @@ def model_fetch(
                        "fetched": list(fetched), "missing": missing})  # fmt: skip
             return
         for checkpoint in found:
-            state = "fetched now" if checkpoint.role in fetched else "present" if checkpoint.present else "missing"
+            state = "fetched now" if checkpoint.role in fetched else checkpoint.short()
             _say(f"{ROLE_WORDS[checkpoint.role]}: {checkpoint.model_id} at {checkpoint.revision}, {state}.")
         if not missing:
-            _say(f"Every pinned checkpoint is in {hub}.")
+            _say(f"Every pinned checkpoint is whole in {hub}.")
         else:
-            _say(f"{len(missing)} of {len(found)} pinned checkpoints are not in {hub}: `voices model fetch "
-                 "--download` fetches them there.")  # fmt: skip
+            _say(f"{len(missing)} of {len(found)} pinned checkpoints are not whole in {hub}: `voices model fetch "
+                 "--download` fetches what they lack.")  # fmt: skip
 
     run_cli_action(context, run)
 

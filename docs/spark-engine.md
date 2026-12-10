@@ -3,15 +3,16 @@
 The DGX Spark's worker runs on its own CPython 3.14.9 environment, the engine, never on the service's: Torch,
 Transformers and the Qwen engines live there and Voices does not. It loads the pinned checkpoints by path from DGX's
 Hugging Face hub. Two commands put them in place: `voices engine install` builds the engine, offline, and
-`voices model fetch` reports each home's pinned checkpoints and, with `--download`, fetches the missing ones. Doctor
-reports both, and the [service](spark-service.md#start) refuses to start (exit 78) without them, naming the command.
-Neither command is a [client of the service](spark-cli.md): each runs in the command's own process.
+`voices model fetch` reports whether each home's pinned checkpoints are whole and, with `--download`, fetches what
+they lack. Doctor reports both, and the [service](spark-service.md#start) refuses to start (exit 78) without them,
+naming the command. Neither command is a [client of the service](spark-cli.md): each runs in the command's own
+process.
 
 | Module | Contract |
 | --- | --- |
 | `voices.spark.engine_env` | `ENGINE_ID`, `PYTHON_VERSION`, `LOCK_SHA256`, `ENGINE`; `parse_lock(data, path) -> Lock`, `shipped_lock()`; `inspect_engine(path, lock=None) -> EngineReport` (`state`, `problems`, `refusal()`, `document()`), which reads and never runs anything. |
 | `voices.spark.engine_install` | `install(target, wheelhouse, python, *, run, say, lock=None, sync) -> Installed`; `run_installer(argv, env, cwd, within) -> Ran`, the one place a process starts; `pip_install`, `installer_environment`. |
-| `voices.checkpoints` | `home_hub(home)`, `snapshot_folder(hub, pin)`, `find_checkpoints(catalogue, hub)`, `fetch_missing(catalogue, hub, download, *, create_hub, say)`, `checkpoints_document`, `downloads_disabled()`. |
+| `voices.checkpoints` | `home_hub(home)`, `snapshot_folder(hub, pin)`, `find_checkpoints(catalogue, hub)` and `find_checkpoint(role, pin, hub) -> Checkpoint` (`state`, `present`, `missing_files`, `refusal(words, hub)`), `complete_snapshots(catalogue, hub, download, *, create_hub, say)`, `checkpoints_document`, `downloads_disabled()`. |
 | `voices.adapter.model_snapshot` | `download_snapshot(model_id, revision, hub)`: the one network fetch. |
 | `voices.cli_engine` | `voices engine install`, `voices model fetch`. |
 
@@ -118,22 +119,38 @@ not start the interpreter, so it cannot show that Torch imports or that CUDA wor
 ## `voices model fetch [--download]`
 
 Each home reads its catalogue's checkpoints from one hub folder: the Mac from the shared Hugging Face cache
-(`HF_HUB_CACHE`), a Spark from DGX's `~/.local/share/dgx/models/hub`. A checkpoint is present when
-`models--<org>--<name>/snapshots/<revision>/config.json` is there, as the service and worker read it.
+(`HF_HUB_CACHE`), a Spark from DGX's `~/.local/share/dgx/models/hub`. When the Hugging Face client begins fetching a
+revision it records every file that revision has, with its size, in `models--<org>--<name>/trees/<revision>.json`;
+Voices reads that record offline through the client (`huggingface_hub.get_cached_repo_tree`) and never writes,
+guesses or completes one. Each checkpoint is in one state:
 
-Without `--download` it reads only. With it, each missing checkpoint, and only those, is fetched with
-`huggingface_hub.snapshot_download(repo_id, revision=<its full commit>, cache_dir=<the hub>)`: a commit writes no
-ref, `main` is never asked for, files already there are kept, and the folder it lands in must be the pinned snapshot
-with its `config.json`, or the command exits 5 (`model_fetch_failed`). On a Spark the hub is DGX's: a missing hub
-is refused (`invalid_input`, exit 2), never created, and nothing there is cleaned or rewritten. On a Mac the cache
-is created when missing. `HF_HUB_OFFLINE` set refuses `--download` in words. Only `--download` reaches the network.
+| State | When | `present` |
+| --- | --- | --- |
+| `complete` | `snapshots/<revision>/` holds every recorded file, through its link, as a regular file of the recorded size | true |
+| `incomplete` | It lacks some: absent, a link to no blob, or another size. `missing_files` names them | false |
+| `unrecorded` | The snapshot is there but no usable record of the revision is: fetched by an older client, or the record is empty, damaged or names a path outside the snapshot. Nothing says what it should hold | false |
+| `missing` | No snapshot | false |
+
+Only `complete` is ready: the service refuses (exit 78) anything else, naming the command.
+
+Without `--download` it reads only. With it, each checkpoint that is not complete, and only those, is fetched again
+with `huggingface_hub.snapshot_download(repo_id, revision=<its full commit>, cache_dir=<the hub>)`: a commit writes
+no ref and `main` is never asked for. The client records the revision if it is not recorded, then fetches only the
+files the snapshot lacks; a file already there is kept as it is, and no other snapshot is touched. The folder it
+lands in must be the pinned snapshot, and the snapshot must then be complete, or the command exits 5
+(`model_fetch_failed`) naming what it still lacks; what did arrive stays for the next run. A file there of another
+size than recorded is not fetched again by the client, so it is named as such and left for a person. On a Spark the
+hub is DGX's: a missing hub is refused (`invalid_input`, exit 2), never created, and nothing there is cleaned or
+rewritten. On a Mac the cache is created when missing. `HF_HUB_OFFLINE` set refuses `--download` in words. Only
+`--download` reaches the network.
 
 `--json` writes `{"home", "download", "hub", "checkpoints", "fetched", "missing"}`: each role's `model_id`,
-`revision`, `snapshot` and `present`, then the roles fetched now and those still missing. Doctor's `models` is the
-same `hub` and `checkpoints`.
+`revision`, `snapshot`, `present`, `state` and `missing_files` (null unless the snapshot is there and recorded),
+then the roles fetched now and those still not complete. Doctor's `models` is the same `hub` and `checkpoints`.
 
-Limits: a snapshot whose fetch stopped after `config.json` arrived counts as present, since no per-file manifest
-ships; the Hugging Face client may keep its own download caches (such as Xet's) outside the hub.
+Limits: a file is checked by its size, not its hash, so a damaged file of the right size counts as whole; a hub that
+an older client filled is `unrecorded` until `--download` records it, which asks the Hub for the revision's listing;
+the Hugging Face client may keep its own download caches (such as Xet's) outside the hub.
 
 ## Tests
 
@@ -142,6 +159,8 @@ ships; the Hugging Face client may keep its own download caches (such as Xet's) 
 | The lock read as data, shipped as the trial's, and refused once changed; the exact installer processes and environment; receipt last; a repeat runs nothing; unfinished replaced whole; failed or stopped installs removed; differing engines refused untouched; interpreter and wheelhouse refused first; one install at a time; both homes' CLI | `test_engine_env.py` |
 | The runner's real child: exactly its environment, folder and arguments, its whole group ended on a timeout; this interpreter's real `venv` and pip installing a one-wheel lock offline and refusing a wheel of another hash | `test_engine_processes.py` |
 | The worker's engine against recording stand-ins: load order (on the CPU, cloned, moved, warmed), exact call arguments in both loops, the short and long talker caches, facts, every refusal and `cuda_fatal` | `test_worker_engines.py` |
-| Each home's report changes nothing; `--download` fetches only the missing pins, at their commits, into the hub; wrong landings, DGX's missing hub and offline mode refused; the client asked for exactly the commit and hub | `test_model_fetch.py` |
+| Each home's hub; `--download` asks for each pin not complete at its commit; landing elsewhere, DGX's missing hub and offline mode refused; the client asked for exactly the commit and hub | `test_model_fetch.py` |
+| Each state on stand-in hub folders (whole; config only; partial weights; a link to no blob; another size; unrecorded; none), in doctor's and the command's words and JSON; `--download` completing in place, keeping every file there; a cut fetch; the real client asking only for the files a snapshot lacks; nothing downloaded without `--download` | `test_checkpoint_snapshots.py` |
 
-The installer's processes are `tests/fakes/engine_installer.py`, which acts on disk as `venv` and pip do.
+The installer's processes are `tests/fakes/engine_installer.py`, which acts on disk as `venv` and pip do; the hub
+folders are `tests/fakes/hub.py`, laid out as the Hugging Face client lays them out, with made-up files.

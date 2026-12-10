@@ -9,6 +9,7 @@ EXIT_INPUT = 2
 EXIT_MISSING = 3
 EXIT_GENERATION = 4
 EXIT_INTERNAL = 5
+EXIT_RETRY = 75  # The DGX Spark service cannot start for now; a later start may succeed (EX_TEMPFAIL).
 EXIT_REFUSED = 78  # The DGX Spark service refuses to start for a reason no restart can cure (EX_CONFIG).
 EXIT_INTERRUPTED = 130  # A person pressed Ctrl-C (128 + SIGINT).
 
@@ -172,10 +173,19 @@ class PublicationUnfinishedError(VoicesError):
 
 
 class SparkStateError(VoicesError):
-    """The DGX Spark service's state folder is not a private directory of this user, so nothing is kept there."""
+    """The DGX Spark service's state folder or lock is not this user's private directory or file, so nothing is kept
+    there; no later try cures it."""
 
     code = "spark_state_unsafe"
     exit_code = EXIT_INTERNAL
+
+
+class SparkStateUnavailableError(VoicesError):
+    """The DGX Spark service's state folder, lock or grant record could not be used just now (an I/O error, a full
+    disk, a resource the kernel could not give), though nothing shows it unsafe: a later try may succeed."""
+
+    code = "spark_state_unavailable"
+    exit_code = EXIT_RETRY
 
 
 class GrantRecordError(VoicesError):

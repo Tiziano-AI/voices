@@ -1,6 +1,6 @@
 """The DGX Spark service's one GPU worker: started behind its barrier, asked one request at a time, and ended.
 
-:func:`spawn` execs ``<python> -I -B <main.py> <engines.py>`` directly, as a child leading its own process group,
+:func:`spawn` execs ``<python> -I -B -S <main.py> <engines.py>`` directly, as a child leading its own process group,
 in the worker's private root, with only :func:`~voices.spark.worker_root.worker_environment` and, beyond the
 standard three, only the service lock's descriptor; it returns at the barrier after a valid ``hello``.
 :meth:`WorkerProcess.open` alone opens the barrier. Any other ending of a worker reaches the lane as
@@ -75,7 +75,7 @@ def spawn(
     prepare_root(root)
     try:
         process = subprocess.Popen(
-            [str(python), "-I", "-B", str(main), str(engines)],
+            [str(python), "-I", "-B", "-S", str(main), str(engines)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=stderr,

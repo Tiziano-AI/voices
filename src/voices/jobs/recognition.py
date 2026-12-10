@@ -77,14 +77,17 @@ class HeardStageInput(Contract):
 
 
 def capture_heard(request: TranscribeJob | AlignJob, audio: bytes | None, context: StageContext) -> Capture:
-    """Check the decoded WAV against its digest, the model pin and the language, and capture the one stage."""
+    """Check the decoded WAV against its digest, the model pin and the language (for alignment, that this home can
+    align it), and capture the one stage."""
     if audio is None or sha256(audio) != request.input_sha256:
         raise InvalidInputError(f"A {request.kind} job needs the decoded audio it names, submitted with it.")
     role: Role = "asr" if isinstance(request, TranscribeJob) else "align"
     model_id, revision = context.engine.model(role, request.model_revision)
+    language = require_supported_language(request.language)
     text = None
     if isinstance(request, AlignJob):
         require_non_empty_text("Text", request.text)
+        context.engine.require_alignment(language)  # Refused now, before a worker or model is ever asked for.
         text = request.text  # Kept as sent: the result names the text exactly as the caller supplied it.
     name = f"audio-{request.input_sha256}.wav"
     stage = HeardStageInput(
@@ -92,7 +95,7 @@ def capture_heard(request: TranscribeJob | AlignJob, audio: bytes | None, contex
         input_sha256=request.input_sha256,
         audio_name=request.audio_name,
         audio_sha256=request.audio_sha256,
-        language=require_supported_language(request.language),
+        language=language,
         model_id=model_id,
         revision=require_model_revision(revision),
         text=text,

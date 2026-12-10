@@ -195,7 +195,7 @@ class SlotLane(LaneHold):
             attempt.wait("dgx_handover", said.notice_fault(self._notices.path, fault.why))
             self._pause(attempt, self._clock.now() + self._settings.notice_every)
         ready = self._exchange(attempt, lambda: worker.open(grant, self._settings.open_within))
-        self._runtime = worker_identity(worker.hello, ready)  # Only for a worker still held: see _exchange.
+        self._identity = worker_identity(worker.hello, ready)  # Only for a worker still held: see _exchange.
         self._phase = "bound"
 
     def _load(self, attempt: Attempt, role: Role) -> None:

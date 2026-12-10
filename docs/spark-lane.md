@@ -164,10 +164,13 @@ catalogue without a worker; the Spark admits only its pinned revisions. Each oth
 - removes the call folder. `WorkerSetup.start()` clears `calls/`, `refs/` and `tmp/` before each worker.
 
 A transcript becomes a one-segment draft; an empty one is a `GenerationError`. Alignment words are validated as
-`AlignmentWord`. Japanese and Korean alignment are refused (`missing_dependency`): the Spark's engine has no
-`nagisa` or `soynlp`. Results carry the worker's interpreter, executable, source hash and packages from `hello` and
-`ready`, with `source_scope` `dgx-worker-source-at-execution`; its CUDA and device are not kept, because the record
-has no key for them.
+`AlignmentWord`. Japanese and Korean alignment are refused (`missing_dependency`) by `require_alignment`, which
+the job's submit asks before any worker or model and `align` asks again: the Spark's engine has no `nagisa` or
+`soynlp`. `lane.identity` is the open worker's `WorkerIdentity` from `hello` and `ready`; each result's runtime
+is the worker's interpreter, executable, source hash and packages, with `source_scope`
+`dgx-worker-source-at-execution`, and a `compute` in the shape the legacy DGX lane fills: `backend` `dgx`, the
+call's id as `invocation`, the checkpoint and its revision, the engine environment's folder as `image`, Torch's
+CUDA version (`cuda_compiled`) and the GPU's name as `cuda`, and the call's facts as `controls`.
 
 ## Giving the GPU back
 

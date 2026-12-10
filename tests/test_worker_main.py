@@ -247,13 +247,13 @@ def test_sigterm_ends_the_worker_at_its_barrier_and_inside_a_call(spawn, worker_
     assert time.monotonic() - started < 5
 
 
-def test_the_shipped_engines_module_refuses_to_open(spawn):
+def test_the_shipped_engines_module_without_torch_refuses_to_open(spawn):
     child = spawn(engines=SHIPPED_ENGINES)
     protocol.check_hello(child.frame())
     child.send({"op": "open", "grant": GRANT})
     fatal = protocol.check_open_answer(child.frame(), GRANT)
     assert (fatal["event"], fatal["code"]) == ("fatal", "engine_unavailable")
-    assert "no DGX Spark speech engine" in fatal["message"]
+    assert fatal["message"] == "ModuleNotFoundError: No module named 'torch'"  # This Mac has no Torch.
     assert child.finish() == protocol.EXIT_ENGINE_UNAVAILABLE
 
 

@@ -4,7 +4,8 @@
 lane's call for its job: it writes the call's input into a fresh private ``calls/<call>/`` folder of the worker's
 root (a reference goes to ``refs/ref-<sha256>.wav`` once), sends one request through the lane, reads what the worker
 wrote back without following links, checks it against the reply, and removes the folder. A refusal from the worker
-or engine is a :class:`~voices.domain.errors.GenerationError`; how the worker ended is the lane's to say.
+or engine is a :class:`~voices.domain.errors.GenerationError`; how the worker ended is the lane's to say. Each
+result's runtime names the call, its checkpoint, the worker's CUDA and engine, and the facts the engine reported.
 ``docs/spark-worker.md`` owns the files and frames.
 """
 
@@ -44,22 +45,29 @@ class WorkerEngine:
     def model(self, role: Role, revision: str | None = None) -> ModelPin:
         return self._catalogue.model(role, revision)
 
+    def require_alignment(self, language: str) -> None:
+        tokenizer = OPTIONAL_ALIGNMENT_TOKENIZERS.get(language)
+        if tokenizer is not None:
+            raise MissingDependencyError(
+                f"{language} alignment needs the '{tokenizer}' tokenizer, which the DGX Spark's engine does not have."
+            )
+
     def design(self, *, text: str, instruct: str, language: str) -> EngineAudio:
-        self.model("design")
-        return self._speech({"op": "design", "text": text, "instruct": instruct, "language": language})
+        pin = self.model("design")
+        return self._speech({"op": "design", "text": text, "instruct": instruct, "language": language}, pin)
 
     def speak(
         self, *, text: str, language: str, reference_audio: bytes, reference_text: str, revision: str
     ) -> EngineAudio:
-        self.model("base", revision)
+        pin = self.model("base", revision)
         digest = hashlib.sha256(reference_audio).hexdigest()
         self._reference(reference_audio, digest)
         frame: Frame = {"op": "clone", "text": text, "language": language, "ref": f"ref-{digest}.wav"}
         frame |= {"ref_sha256": digest, "ref_text": reference_text, "ref_text_sha256": _sha(reference_text.encode())}
-        return self._speech(frame)
+        return self._speech(frame, pin)
 
     def recognize(self, *, audio16k: np.ndarray, language: str, revision: str) -> EngineTranscript:
-        self.model("asr", revision)
+        pin = self.model("asr", revision)
         with self._call(audio16k) as (call, digest, _):
             frame = {"op": "recognize", "audio": INPUT, "audio_sha256": digest, "language": language}
             reply = self._ask({**frame, "call": call})
@@ -74,15 +82,11 @@ class WorkerEngine:
             )
         except ValidationError as error:
             raise GenerationError(f"Speech recognition returned an unusable transcript: {error}") from error
-        return EngineTranscript(draft, self._lane.runtime)
+        return EngineTranscript(draft, self._lane.identity.result(call, pin, reply["facts"]))
 
     def align(self, *, audio16k: np.ndarray, text: str, language: str, revision: str) -> EngineAlignment:
-        tokenizer = OPTIONAL_ALIGNMENT_TOKENIZERS.get(language)
-        if tokenizer is not None:
-            raise MissingDependencyError(
-                f"{language} alignment needs the '{tokenizer}' tokenizer, which the DGX Spark's engine does not have."
-            )
-        self.model("align", revision)
+        self.require_alignment(language)
+        pin = self.model("align", revision)
         with self._call(audio16k) as (call, digest, _):
             frame = {"op": "align", "audio": INPUT, "audio_sha256": digest, "text": text, "language": language}
             reply = self._ask({**frame, "call": call})
@@ -90,13 +94,13 @@ class WorkerEngine:
             words = tuple(AlignmentWord.model_validate(word) for word in reply["words"])
         except ValidationError as error:
             raise GenerationError(f"Word alignment returned unusable word times: {error}") from error
-        return EngineAlignment(words, self._lane.runtime)
+        return EngineAlignment(words, self._lane.identity.result(call, pin, reply["facts"]))
 
-    def _speech(self, frame: Frame) -> EngineAudio:
+    def _speech(self, frame: Frame, pin: ModelPin) -> EngineAudio:
         with self._call(None) as (call, _, folder):
             reply = self._ask({**frame, "call": call})
             samples = _audio(folder, reply)
-        return EngineAudio(samples, reply["sample_rate"], self._lane.runtime)
+        return EngineAudio(samples, reply["sample_rate"], self._lane.identity.result(call, pin, reply["facts"]))
 
     def _ask(self, frame: Frame) -> Frame:
         try:

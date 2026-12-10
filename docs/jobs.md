@@ -32,7 +32,8 @@ A job captures at submit everything its stages use. A speech stage keeps the voi
 it read (`ref-<sha256>.wav` in the job folder) with the resolved language and model pin, so it speaks with what the
 caller saw even if the voice is replaced or deleted before it runs. A design row is validated and checked against
 the library. A voice or row that cannot be captured becomes a `failed` stage carrying its error while the others
-run; a request that is invalid as a whole (blank text, no voices, no rows) is refused and nothing is queued.
+run; a request that is invalid as a whole (blank text, no voices, no rows, an alignment language the home's engine
+cannot split into words) is refused and nothing is queued.
 
 ## States and reasons
 

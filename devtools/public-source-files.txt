@@ -189,6 +189,7 @@ tests/fakes/clock.py
 tests/fakes/crashing_disk.py
 tests/fakes/engine.py
 tests/fakes/engine_installer.py
+tests/fakes/engine_libraries.py
 tests/fakes/fake_engines.py
 tests/fakes/fake_gpu_slot.py
 tests/fakes/filling_store.py
@@ -301,6 +302,7 @@ tests/test_studio_bundle.py
 tests/test_timestamps.py
 tests/test_transcription.py
 tests/test_unit_text.py
+tests/test_worker_engines.py
 tests/test_worker_group.py
 tests/test_worker_main.py
 tests/test_worker_paths.py

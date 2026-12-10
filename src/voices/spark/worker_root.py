@@ -21,11 +21,13 @@ def worker_environment(root: Path) -> dict[str, str]:
     """The worker's whole environment: nothing from the service's, so no token, path or preload reaches it.
 
     Home, caches and temporary files stay in the worker's root; the Hugging Face libraries stay offline, since
-    checkpoints are read by path and the worker downloads nothing; the locale is fixed to UTF-8.
+    checkpoints are read by path and the worker downloads nothing; the locale is fixed to UTF-8. Numba, which
+    librosa uses, would otherwise write its compiled cache beside librosa inside the engine environment.
     """
     return {
         "HOME": str(root / HOME),
         "XDG_CACHE_HOME": str(root / CACHE),
+        "NUMBA_CACHE_DIR": str(root / CACHE / "numba"),
         "TMPDIR": str(root / TMP),
         "HF_HUB_OFFLINE": "1",
         "TRANSFORMERS_OFFLINE": "1",

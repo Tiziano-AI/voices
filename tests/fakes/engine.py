@@ -95,6 +95,9 @@ class FakeEngine:
     def model(self, role: Role, revision: str | None = None) -> ModelPin:
         return self.catalogue.model(role, revision)
 
+    def require_alignment(self, language: str) -> None:
+        """Every language aligns here."""
+
     def design(self, *, text: str, instruct: str, language: str) -> EngineAudio:
         return self._call("design", lambda **_: self.audio(), text=text, instruct=instruct, language=language)
 

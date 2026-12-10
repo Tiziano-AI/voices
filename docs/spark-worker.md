@@ -9,7 +9,7 @@ Its three files ship in the Voices wheel under `voices/spark_worker/` but run on
 | --- | --- |
 | `protocol.py` | Protocol v1: frames, their exact shapes in both directions, codes, exit statuses, the WAV layout, and the `Engine` interface. The service imports it as `voices.spark_worker.protocol`; the worker loads it by path. |
 | `main.py` | The process: descriptors, start checks, the barrier, loading the engines module after `open`, the request loop and every file it touches. |
-| `engines.py` | The Torch calls. This version has none: opening it refuses with `engine_unavailable`. |
+| `engines.py` | The [speech engine](spark-engine.md#the-workers-speech-engine): each role on the GPU, its calls, facts and refusals. |
 
 All three import only the standard library at import time, never `voices.*`, and stay valid Python 3.14: Ruff and
 basedpyright check that folder as 3.14 while the package is 3.15. Importing them as package modules has no effect.
@@ -89,7 +89,8 @@ grammar or `ref-<sha256>.wav`, so none can be empty, hidden, `..` or nested. Und
 Every folder and file is opened from its parent's descriptor without following links (`O_NOFOLLOW`; inputs also
 `O_NONBLOCK`, so a FIFO cannot stall it), must be a directory or regular file, and inputs must match the SHA-256
 they were sent with. Snapshots are read-only model directories outside the root and are only checked for
-`config.json`. The worker starts no process, downloads nothing and retries nothing.
+`config.json`. `main.py` starts no process, downloads nothing and retries nothing; what the engine's libraries do
+beside it is [below](#the-engines-module).
 
 ## The engines module
 
@@ -97,6 +98,12 @@ they were sent with. Snapshots are read-only model directories outside the root 
 `clone(...)`, `recognize(...)` and `align(...)`. Audio goes in and out as float32 little-endian bytes. To refuse a
 call it raises an exception whose `code` attribute is an engine refusal code or `cuda_fatal`. It may import
 Torch only inside `open_engine` and what that returns.
+
+`engines.py` is the speech engine: how it loads, warms and runs each role, what each call reports and what it
+refuses are in [Speech engine](spark-engine.md#the-workers-speech-engine). Importing qwen-tts imports the `sox`
+package, which runs `sox -h` once through `/bin/sh` to look for SoX; that child ends and is waited for before the
+import returns. Numba compiles some of librosa's functions and keeps its cache in the root's `cache/numba`
+([environment](#the-service-side)).
 
 `tests/fakes/fake_engines.py` is a standard-library engines module for tests: driven by `fake-engine.json` in the
 worker's root, it prints noise, sleeps, refuses, dies mid-call, ignores SIGTERM or returns malformed output on
@@ -115,8 +122,9 @@ signals or reaps a worker, and nothing else in the service may reap the service'
   but the standard three and `lock_fd`, the service lock, which must be close-on-exec in the service. It returns
   once a `hello` from that very process and group arrives within `hello_within` seconds, barrier still closed; the
   lane binds its `pid`.
-- The environment is exactly `worker_environment(root)`: `HOME`, `XDG_CACHE_HOME` and `TMPDIR` in the root,
-  `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, `LC_ALL=C.UTF-8`. Nothing of the service's environment reaches the
+- The environment is exactly `worker_environment(root)`: `HOME`, `XDG_CACHE_HOME`, `NUMBA_CACHE_DIR`
+  (`cache/numba`, where Numba would otherwise write beside librosa in the engine environment) and `TMPDIR` in the
+  root, `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, `LC_ALL=C.UTF-8`. Nothing of the service's environment reaches the
   engine; macOS adds `__CF_USER_TEXT_ENCODING` to every process.
 - `open(grant, timeout=120)` sends the one `open` and returns `ready`. The lane calls it only after the host has bound
   this worker to the grant; nothing else sends `open`.

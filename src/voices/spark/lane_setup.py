@@ -3,8 +3,8 @@
 The lane itself is :mod:`voices.spark.lane`. Everything here is fixed for one service: its cadences (an ask 10 to
 20 seconds after any wait, a bind retried every 2 seconds for 10, a release retried every 10, or every quarter second
 while the host reclaims the GPU or a studio waits for it), its quiet period, the bounds on a worker's requests, where
-the worker lives and which checkpoints it loads by path, and the sentences a person at the Studio reads while a job
-waits.
+the worker lives and which checkpoints it loads by path, what its results record, and the sentences a person at the
+Studio reads while a job waits.
 """
 
 import os
@@ -13,14 +13,16 @@ import threading
 import time
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Final, Literal, Protocol
+
+from pydantic import JsonValue
 
 from voices.catalog import SPARK, Catalogue
 from voices.checkpoints import snapshot_folder
-from voices.domain.engine_contracts import Role
+from voices.domain.engine_contracts import ModelPin, Role
 from voices.domain.errors import MissingDependencyError
-from voices.runtime_identity import RuntimeIdentity
+from voices.runtime_identity import ComputeRuntimeIdentity, RuntimeIdentity
 from voices.spark.memory import HOST_FLOOR, gib
 from voices.spark.slot_cli import SlotUncertain, Wait
 from voices.spark.worker_process import ENGINES, MAIN, TERM_GRACE, WorkerProcess, spawn
@@ -122,16 +124,40 @@ class WorkerSetup:
         return {**frame, "snapshot": os.path.normpath(snapshot.absolute())}
 
 
-def worker_identity(hello: Frame, ready: Frame) -> RuntimeIdentity:
-    """Where a Spark result was made: the worker's interpreter, executable, source and packages, on this host.
+@dataclass(frozen=True, slots=True)
+class WorkerIdentity:
+    """An open worker as its ``hello`` and ``ready`` describe it: what each of its results records.
 
-    The CUDA and device the worker reports in ``ready`` are not kept: the record has no key for them.
+    ``runtime`` is the worker's interpreter, executable, source and packages on this host; ``engine`` the folder of
+    the engine environment its interpreter belongs to; ``cuda`` Torch's CUDA version and the device it reported.
     """
+
+    runtime: RuntimeIdentity
+    engine: str
+    cuda: dict[str, JsonValue]
+
+    def result(self, call: str, pin: ModelPin, facts: Frame) -> RuntimeIdentity:
+        """The runtime one call's result records: the worker's, with the checkpoint, CUDA and engine that made it,
+        in the record the legacy DGX lane fills, and the call's facts (settings applied, what it saw) as controls."""
+        compute = ComputeRuntimeIdentity(
+            backend="dgx",
+            invocation=call,
+            model_id=pin.model_id,
+            model_revision=pin.revision,
+            image=self.engine,
+            cuda=self.cuda,
+            controls=dict(facts),
+        )
+        return self.runtime.model_copy(update={"compute": compute})
+
+
+def worker_identity(hello: Frame, ready: Frame) -> WorkerIdentity:
+    """Where a Spark result is made: the worker's ``hello`` and ``ready``, on this host."""
     try:
         voices_version = version("voices")
     except PackageNotFoundError as error:
         raise MissingDependencyError(f"Cannot establish the installed Voices version: {error}") from error
-    return RuntimeIdentity(
+    runtime = RuntimeIdentity(
         python=hello["python"],
         executable=ready["executable"],
         platform=platform.platform(),
@@ -140,6 +166,8 @@ def worker_identity(hello: Frame, ready: Frame) -> RuntimeIdentity:
         source_scope="dgx-worker-source-at-execution",
         packages=ready["packages"],
     )
+    engine = PurePosixPath(ready["executable"]).parent.parent.name  # <engine>/bin/python
+    return WorkerIdentity(runtime, engine, {"cuda_compiled": ready["cuda"], "device": ready["device"]})
 
 
 def _empty(root: int, name: str) -> None:

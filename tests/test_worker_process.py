@@ -107,6 +107,7 @@ def test_the_worker_sees_only_the_allow_listed_environment(start_worker, worker_
         == {
             "HOME": str(worker_root / "home"),
             "XDG_CACHE_HOME": str(worker_root / "cache"),
+            "NUMBA_CACHE_DIR": str(worker_root / "cache" / "numba"),
             "TMPDIR": str(worker_root / "tmp"),
             "HF_HUB_OFFLINE": "1",
             "TRANSFORMERS_OFFLINE": "1",

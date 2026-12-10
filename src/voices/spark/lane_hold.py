@@ -20,7 +20,6 @@ from voices.domain.engine_contracts import Role
 from voices.domain.errors import EngineStoppedError, VoicesError, WorkerExitAmbiguousError
 from voices.jobs.lane import Attempt, LaneInterruption
 from voices.jobs.model import WaitCode
-from voices.runtime_identity import RuntimeIdentity
 from voices.spark import lane_setup as said
 from voices.spark.grant import GrantRecord, Grants
 from voices.spark.handover import (
@@ -74,7 +73,7 @@ class LaneHold:
         self._worker: WorkerProcess | None = None
         self._unreaped: Callable[[float], int] | None = None  # The stop of a worker that never said hello, not reaped.
         self._loaded: set[Role] = set()
-        self._runtime: RuntimeIdentity | None = None
+        self._identity: said.WorkerIdentity | None = None
         self._next_ask = float("-inf")
         self._tried = float("-inf")  # When the last release went, or the last stop that could not reap.
         self._next_status = float("-inf")
@@ -100,12 +99,12 @@ class LaneHold:
         return self._phase
 
     @property
-    def runtime(self) -> RuntimeIdentity:
+    def identity(self) -> said.WorkerIdentity:
         """The identity of the worker that gave the call under way its answers, which stand even once that worker is
         gone; a worker has none until it is open, and a new one replaces it."""
-        if self._runtime is None:
+        if self._identity is None:
             raise RuntimeError("The lane has no open worker.")
-        return self._runtime
+        return self._identity
 
     @property
     def setup(self) -> WorkerSetup:
@@ -257,7 +256,7 @@ class LaneHold:
         """Hold a new worker, which has loaded nothing and is not open yet, or None once the last is reaped."""
         if worker is not None:
             self._loaded.clear()
-            self._runtime = None
+            self._identity = None
         self._worker = worker
         self._gate.serve(worker)
 

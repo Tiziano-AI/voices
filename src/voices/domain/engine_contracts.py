@@ -63,6 +63,11 @@ class Engine(Protocol):
         """Return this home's checkpoint for a role, at its pin or at a caller's full commit where allowed."""
         ...
 
+    def require_alignment(self, language: str) -> None:
+        """Refuse with `MissingDependencyError` a language this home's aligner cannot split into words, before any
+        model loads; callers ask at submit, and `align` asks again."""
+        ...
+
     def design(self, *, text: str, instruct: str, language: str) -> EngineAudio:
         """Speak `text` in a new voice that `instruct` describes, with the pinned VoiceDesign checkpoint."""
         ...

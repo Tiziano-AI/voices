@@ -63,11 +63,15 @@ class MlxEngine:
         draft = transcribe_audio(audio16k, language, model_id=model.model_id, model_revision=model.revision)
         return EngineTranscript(draft, runtime)
 
-    def align(self, *, audio16k: np.ndarray, text: str, language: str, revision: str) -> EngineAlignment:
-        """Estimate supplied-word times with the forced aligner at one commit, refusing before any model work."""
+    def require_alignment(self, language: str) -> None:
+        """Refuse a language whose optional word splitter is not installed here."""
         tokenizer = OPTIONAL_ALIGNMENT_TOKENIZERS.get(language)
         if tokenizer and find_spec(tokenizer) is None:
             raise MissingDependencyError(f"{language} forced alignment requires the optional '{tokenizer}' tokenizer.")
+
+    def align(self, *, audio16k: np.ndarray, text: str, language: str, revision: str) -> EngineAlignment:
+        """Estimate supplied-word times with the forced aligner at one commit, refusing before any model work."""
+        self.require_alignment(language)
         model = self.model("align", revision)
         runtime = get_runtime_identity()
         words = align_audio(audio16k, text, language, model.revision, model_id=model.model_id)

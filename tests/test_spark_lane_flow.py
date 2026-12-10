@@ -3,7 +3,11 @@ record, ask, start, bind, open, load, call, and give the GPU back once the queue
 
 import hashlib
 import json
+import re
+import sys
 import threading
+import time
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -11,8 +15,12 @@ from spark_lane_rig import BOOT, Reports, Rig, alive, attempt, eventually, watch
 
 from voices.catalog import SPARK
 from voices.domain.errors import EngineStoppedError, GenerationError, MissingDependencyError
+from voices.jobs.kind import StageContext
 from voices.jobs.lane import LaneInterruption
+from voices.jobs.recognition import AlignJob, capture_heard
+from voices.runtime_identity import RuntimeIdentity
 from voices.spark.worker_engine import WorkerEngine
+from voices.spark.worker_root import prepare_root
 
 
 def test_a_job_gets_a_worker_under_a_recorded_grant_and_the_idle_queue_gives_it_back(rig: Rig):
@@ -38,7 +46,13 @@ def test_a_job_gets_a_worker_under_a_recorded_grant_and_the_idle_queue_gives_it_
 
     assert audio.sample_rate == 24_000 and audio.samples.dtype == np.float32 and len(audio.samples) == 2_400
     assert audio.runtime.source_scope == "dgx-worker-source-at-execution"
-    assert audio.runtime.packages == {"fake-torch": "0.0"} and audio.runtime.compute is None
+    assert audio.runtime.packages == {"fake-torch": "0.0"}
+    compute = audio.runtime.compute  # Which call, checkpoint, CUDA, device and engine made it, and the engine's facts.
+    assert compute is not None and re.fullmatch("[0-9a-f]{32}", compute.invocation)
+    assert (compute.model_id, compute.model_revision) == SPARK.pins["design"]
+    assert compute.image == Path(sys.executable).parent.parent.name  # The engine folder its interpreter is in.
+    assert compute.cuda == {"cuda_compiled": "fake", "device": "fake device"} and compute.controls == {"fake": True}
+    assert RuntimeIdentity.model_validate_json(audio.runtime.model_dump_json()) == audio.runtime
     assert list((rig.root / "calls").iterdir()) == []
 
     lane.idle()
@@ -83,13 +97,24 @@ def test_each_call_runs_on_the_worker_with_its_inputs_and_checked_outputs(rig: R
     assert [(word.text, word.start, word.end) for word in placed.words] == [("one", 0.0, 0.5), ("two", 0.5, 1.0)]
     assert len(spoken.samples) == 2_400
     assert list((rig.root / "calls").iterdir()) == []
+    computes = [result.runtime.compute for result in (spoken, heard, placed)]
+    assert [(compute.model_id, compute.model_revision) for compute in computes if compute] == [
+        SPARK.pins[role] for role in ("base", "asr", "align")
+    ]
+    assert len({compute.invocation for compute in computes if compute}) == 3  # One per call.
 
 
-def test_japanese_alignment_is_refused_before_any_worker_call(rig: Rig):
+@pytest.mark.parametrize(("language", "splitter"), [("Japanese", "nagisa"), ("Korean", "soynlp")])
+def test_japanese_and_korean_alignment_are_refused_at_submit_before_any_worker_or_model(rig: Rig, language, splitter):
     engine = WorkerEngine(rig.lane())
-    with pytest.raises(MissingDependencyError, match="nagisa"):
-        engine.align(audio16k=np.zeros(16, np.float32), text="a", language="Japanese", revision="0" * 40)
-    assert rig.calls() == []
+    audio = b"decoded wav"
+    job = AlignJob(input_sha256=hashlib.sha256(audio).hexdigest(), audio_name="a.wav", audio_sha256="0" * 64,
+                   language=language, text="a")  # fmt: skip
+    with pytest.raises(MissingDependencyError, match=splitter):
+        capture_heard(job, audio, StageContext(engine, rig.root / "library", rig.root / "outputs"))
+    with pytest.raises(MissingDependencyError, match=splitter):  # The engine asks again at call time.
+        engine.align(audio16k=np.zeros(16, np.float32), text="a", language=language, revision="0" * 40)
+    assert rig.calls() == [] and rig.engine_events() == []
 
 
 @pytest.mark.parametrize("fault", [{"raise": "output_refused"}, {"output": "nan_samples"}])
@@ -176,3 +201,19 @@ def test_a_service_stopping_while_a_job_waits_for_the_gpu_puts_it_back_and_takes
     eventually(lambda: lane.phase == "idle")
     assert [call["operation"] for call in rig.calls()] == ["reserve", "status", "release"]
     assert not rig.recorded()
+
+
+def test_each_worker_starts_without_what_an_earlier_one_left_in_calls_refs_and_tmp(rig: Rig):
+    rig.take_lock()
+    prepare_root(rig.root)
+    for folder in ("calls", "refs", "tmp", "home", "cache"):
+        (rig.root / folder / "left").mkdir(mode=0o700)
+        (rig.root / folder / "left" / "inside").write_bytes(b"x")
+        (rig.root / folder / "file").write_bytes(b"x")
+    worker = rig.setup().start()
+    try:
+        assert [list((rig.root / folder).iterdir()) for folder in ("calls", "refs", "tmp")] == [[], [], []]
+        for folder in ("home", "cache"):  # The engine's own home and caches stay, as they would across restarts.
+            assert sorted(path.name for path in (rig.root / folder).iterdir()) == ["file", "left"]
+    finally:
+        worker.stop(time.monotonic() + 5)

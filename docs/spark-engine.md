@@ -26,6 +26,51 @@ lock is refused with "reinstall Voices".
 The engine lives at `~/.local/share/voices/engines/f-5151-d72545d4dfa8/`: the engine's name and the first 12 hex of
 its lock's SHA-256, so another lock is another folder. The worker runs its `bin/python`.
 
+## The worker's speech engine
+
+`voices/spark_worker/engines.py` is what the [worker](spark-worker.md#the-engines-module) runs on this engine after
+`open`. It refuses to open (`engine_unavailable`) unless Torch sees a CUDA GPU. Its `identity()` gives the versions
+of the packages on the inference path (Torch, cuDNN, Transformers, Accelerate, tokenizers, safetensors, Hugging Face
+Hub, qwen-tts, faster-qwen3-tts, NumPy, soundfile, librosa), Torch's CUDA version and the GPU's name; `ready`'s
+`executable` is this engine's `bin/python`, whose folder names the engine. Its choices follow the Spark B speed
+tests of 10 December 2026:
+
+- **Loading.** A role loads from its snapshot with `device_map="cpu"`, bfloat16, `sdpa` attention and
+  `local_files_only`; each parameter and buffer is cloned out of the checkpoint's memory map, and only then does
+  the model move to `cuda:0` (for speech, the model and its codec, whose `device` is then the GPU). Straight from
+  the map the copy ran at 0.10 to 0.15 GiB/s (24.5 to 30.8 s for Base); this way it took 0.85 s. One tiny call
+  then warms the role: "Hi." for speech (Base takes a 1 s 220 Hz tone as reference), half a second of that tone
+  for recognition and alignment. The faster loop captures its CUDA graphs first. A load's facts give the loop,
+  the controls below, the talker cache, the seconds to read, move and warm, and the GPU memory Torch holds.
+- **Speech.** `loop` picks `faster` (faster-qwen3-tts's CUDA graphs) or `stock` (qwen-tts's own loop), both here.
+  Both are non-streaming (`non_streaming_mode=True`), clone in context from the reference and its text, pad the
+  reference with 0.5 s of silence (faster's `append_silence=True`; the stock loop reads the file and pads it the
+  same way), and sample, unseeded, at temperature 0.9, top-k 50, top-p 1.0 and repetition penalty 1.05 (the code
+  predictor at the same temperature, top-k and top-p), for at most 2048 frames (164 s; the stock checkpoints' own
+  default is 8192).
+- **Talker cache.** The faster loop decodes with a cache of 1024 positions, prompt plus frames: 7 % faster than
+  2048 on the Spark. A prompt that leaves less room than six frames per text token goes, before decoding, to a cache
+  of 2048, built and captured when a line first needs it and then kept; a line the short cache cut off after all is
+  generated again, once, with the long one. A prompt the long cache cannot hold is `input_refused`.
+- **Refused, never returned** (`output_refused`, in words a person can act on): a take of one sample (what the
+  faster loop returns when it generated nothing), samples that are not numbers, a take that never reaches -60 dBFS,
+  and a line cut off at its limit (the long cache's end, or 2048 frames in the stock loop). Recognition stops at
+  1024 new tokens and is refused when it reaches them without ending; word times that are not numbers are refused.
+  Japanese and Korean alignment are `unsupported` before the aligner is touched: the lock has neither `nagisa` nor
+  `soynlp`, and the service already refuses such a job at submit. A failure Torch reports as a CUDA error or out of
+  memory is `cuda_fatal`, which ends the worker.
+- **Facts.** Every call reports `dtype`, `attention`, `offline`, `non_streaming_mode` and `cudnn_enabled`. Speech
+  adds the loop, the sampling values, `seed`, `append_silence`, the cache, its frame limits, text tokens, prompt
+  length, frames and peak; recognition its cap, `do_sample` and tokens; alignment its word count. The service
+  keeps them in the result's runtime as `compute.controls` ([lane](spark-lane.md#the-engine)).
+- cuDNN keeps Torch's default, on: in this pip Torch it works and decodes the codec 26 to 28 % faster. Nothing
+  pins the process to CPUs or memory; efficiency cores alone made the stock loop 3.3 times slower.
+
+The tests drive it against stand-ins written from the locked wheels' source. Only a run on a Spark shows what the
+real libraries do with these calls: the load times, that the cloned weights give the same audio, what the tiny call
+saves, real frames per text token against the estimate of six, the GPU memory of the two caches, the words Torch's
+CUDA errors carry, and whether `sox` and Numba behave as read ([worker](spark-worker.md#the-engines-module)).
+
 ## `voices engine install --wheelhouse DIR --python PATH`
 
 On a Mac it refuses with `wrong_home` (exit 2): the Mac's engine is MLX inside Voices. On a Spark, before anything
@@ -96,6 +141,7 @@ ships; the Hugging Face client may keep its own download caches (such as Xet's) 
 | --- | --- |
 | The lock read as data, shipped as the trial's, and refused once changed; the exact installer processes and environment; receipt last; a repeat runs nothing; unfinished replaced whole; failed or stopped installs removed; differing engines refused untouched; interpreter and wheelhouse refused first; one install at a time; both homes' CLI | `test_engine_env.py` |
 | The runner's real child: exactly its environment, folder and arguments, its whole group ended on a timeout; this interpreter's real `venv` and pip installing a one-wheel lock offline and refusing a wheel of another hash | `test_engine_processes.py` |
+| The worker's engine against recording stand-ins: load order (on the CPU, cloned, moved, warmed), exact call arguments in both loops, the short and long talker caches, facts, every refusal and `cuda_fatal` | `test_worker_engines.py` |
 | Each home's report changes nothing; `--download` fetches only the missing pins, at their commits, into the hub; wrong landings, DGX's missing hub and offline mode refused; the client asked for exactly the commit and hub | `test_model_fetch.py` |
 
 The installer's processes are `tests/fakes/engine_installer.py`, which acts on disk as `venv` and pip do.

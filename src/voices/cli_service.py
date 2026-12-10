@@ -1,12 +1,13 @@
 """``voices serve``, ``voices service ...`` and ``voices release``: the DGX Spark home's service, and looking after it.
 
-``serve`` runs the service in this process, as its systemd user unit does. ``service`` installs that unit, starts,
-stops and describes it, settles a GPU grant a stopped service left, and removes the unit. ``release`` asks the
-running service to let the GPU go. On the Mac each refuses and names ``voices ui``, which runs the Studio itself.
-``docs/spark-service.md`` owns the commands and their documents.
+``serve`` is the service itself, run only by its systemd user unit. ``service`` installs that unit, starts, stops
+and describes it, settles a GPU grant a stopped service left (``--after-stop`` is the unit's own settle after every
+stop), and removes the unit. ``release`` asks the running service to let the GPU go. On the Mac each refuses and
+names ``voices ui``, which runs the Studio itself. ``docs/spark-service.md`` owns the commands and their documents.
 """
 
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Final
 
@@ -27,10 +28,12 @@ from voices.edge.local_admission import parse_public_origins
 from voices.home import current_home
 from voices.spark import service
 from voices.spark.client import ServiceClient
-from voices.spark.grant import SparkState, peek, settle_after_stop
+from voices.spark.custody.seam import Kernel
+from voices.spark.custody.settle import RECOVER, Kept, Refused, Settled, settle_after_stop, settle_by_operator
+from voices.spark.grant import SparkState, peek
 from voices.spark.places import PORT, SparkPlaces
 from voices.spark.service_status import ServiceStatus, read_status
-from voices.spark.slot_cli import SlotCli, SlotUncertain, Wait
+from voices.spark.slot_cli import SlotCli
 from voices.spark.systemctl import UserUnit
 from voices.spark.unit import (
     SETTLE_WITHIN,
@@ -46,6 +49,7 @@ START_WITHIN: Final = 10.0  # How long `service start` watches for the service's
 WATCH_EVERY: Final = 0.25
 _monotonic = time.monotonic  # The watch's clock and pause, which tests replace.
 _sleep = time.sleep
+_kernel: Callable[[], Kernel] = Kernel  # The service's place and the kernel's records of it, which tests replace.
 _ENDED: Final = frozenset(("failed", "stopped", "restarting"))
 _JOURNAL: Final = f"`journalctl --user -u {UNIT}` says why."
 
@@ -68,7 +72,7 @@ def register_service_commands(root: typer.Typer) -> None:
                 raise type(error)(str(error), exit_code=EXIT_REFUSED) from None
             if context.json_output:
                 raise InvalidInputError("JSON mode does not run the service; `voices --json service status` shows it.")
-            raise SystemExit(service.serve(public_origin))
+            service.serve(public_origin)
 
         run_cli_action(context, run)
 
@@ -103,6 +107,12 @@ def install(ctx: typer.Context, public_origin: PublicOriginOption = None) -> Non
     def run() -> None:
         _on_spark("service install")
         origin = parse_public_origins(public_origin)
+        recorded = peek(SparkState(SparkPlaces.default().state))
+        if recorded is not None:  # The unit that recorded it settles it; a new one could not be told apart from it.
+            raise GrantUnsettledError(
+                f"A GPU grant ({recorded.grant}) is still recorded, so {UNIT} stays as it is: `voices service "
+                "settle` gives it back first; then install again."
+            )
         voices, path = voices_executable(), unit_path()
         if not voices.is_file():
             raise ServiceControlError(f"There is no `voices` command at {voices} for the unit to run.")
@@ -181,35 +191,58 @@ def settle(
     within: Annotated[
         float, typer.Option("--within", min=0.0, help="Seconds to keep asking while the DGX host answers wait.")
     ] = SETTLE_WITHIN,
+    after_stop: Annotated[
+        bool,
+        typer.Option(
+            "--after-stop",
+            help="Run as the unit's own settle after every stop or crash (its ExecStopPost): end what is left of the "
+            "service, prove it gone and give the GPU back.",
+        ),
+    ] = False,
 ) -> None:
-    """Give back a GPU grant a stopped service left: refused while the service, or its speech engine, still runs."""
+    """Give back a GPU grant a stopped service left: refused while the service runs."""
     context = context_from_typer(ctx)
 
     def run() -> None:
         _on_spark("service settle")
         places = SparkPlaces.default()
-        outcome, answer = settle_after_stop(
-            SparkState(places.state), SlotCli(places.serve_py, places.slot_python), within
-        )
-        if outcome == "lock_held":
-            raise ServiceRunningError(
-                "The Voices service, or a speech engine it left, still runs and gives its GPU grant back itself. "
-                "`voices service stop` stops it."
-            )
-        if outcome == "kept":
-            reason = f" The DGX host says: {answer.reason}" if isinstance(answer, Wait | SlotUncertain) else ""
-            raise GrantUnsettledError(
-                "The DGX host has not confirmed the GPU is back, so the grant stays recorded for the next start "
-                f"or another `voices service settle`.{reason}"
-            )
-        grant = None if answer is None else answer.grant
+        state, cli = SparkState(places.state), SlotCli(places.serve_py, places.slot_python)
+        if after_stop:
+            outcome = settle_after_stop(_kernel(), state, cli, within=within)
+            if isinstance(outcome, Refused):
+                raise ServiceControlError(f"`--after-stop` is {UNIT}'s own settle after a stop. {outcome.reason}")
+        else:
+            outcome = settle_by_operator(_kernel(), state, cli, within=within)
+            if isinstance(outcome, Refused):
+                raise ServiceRunningError(outcome.reason)
+            if isinstance(outcome, Kept):
+                raise GrantUnsettledError(_kept(outcome))
         if context.json_output:
-            emit_json({"outcome": outcome, "grant": grant})
+            emit_json(_settle_document(outcome))
             return
-        released = f"Gave the GPU back to the DGX host (grant {grant})."
-        console.print(released if outcome == "released" else "No GPU grant is recorded.")
+        line = _settled(outcome) if isinstance(outcome, Settled) else _kept(outcome)
+        console.print(line, markup=False, highlight=False, soft_wrap=True)
 
     run_cli_action(context, run)
+
+
+def _settle_document(outcome: Settled | Kept) -> dict[str, object]:
+    if isinstance(outcome, Kept):
+        return {"outcome": "kept", "grant": outcome.grant, "reason": outcome.reason, "recover": RECOVER}
+    named = "nothing_recorded" if outcome.grant is None else "released"
+    return {"outcome": named, "grant": outcome.grant, "cleanup": outcome.cleanup}
+
+
+def _settled(outcome: Settled) -> str:
+    if outcome.grant is None:
+        return "No GPU grant is recorded."
+    left = "" if outcome.cleanup is None else f" Its record stays until {RECOVER} removes it: {outcome.cleanup}."
+    return f"Gave the GPU back to the DGX host (grant {outcome.grant}).{left}"
+
+
+def _kept(outcome: Kept) -> str:
+    grant = "The GPU grant" if outcome.grant is None else f"The GPU grant {outcome.grant}"
+    return f"{grant} stays recorded, because {outcome.reason}. Recover it with {RECOVER}."
 
 
 @service_app.command("uninstall")

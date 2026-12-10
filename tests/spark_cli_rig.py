@@ -3,7 +3,8 @@
 systemd keeps the unit's state and records every ``systemctl --user`` call; nothing runs ``systemctl``. The listener
 answers apart from systemd's state, as a real one can lag behind it: after ``start`` each look at the service takes
 the next :class:`Shown` of ``after_start`` (the last one stays). ``HOME`` is a temporary folder, so the unit, the
-state folder and the host's ``serve.py`` are the test's own; ``service start``'s watch runs on a clock that moves
+state folder and the host's ``serve.py`` are the test's own; the kernel's records of the unit's place are a made-up
+tree (``custody_tree.Tree``) in which the unit holds nothing; ``service start``'s watch runs on a clock that moves
 only when the watch pauses, so no test waits for real.
 """
 
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from custody_tree import Tree
 from typer.testing import CliRunner
 
 from voices import cli_service
@@ -76,8 +78,10 @@ class WatchClock:
 class FakeSystemd:
     """This user's systemd manager and the service's listener as far as the commands see them."""
 
-    def __init__(self, unit_file: Path) -> None:
+    def __init__(self, unit_file: Path, tree: Tree) -> None:
         self.unit_file = unit_file
+        self.tree = tree
+        self.control: tuple[int, str] | None = None  # The control process running now, and its invocation.
         self.calls: list[list[str]] = []
         self.now, self.enabled = STOPPED, "disabled"
         self.after_start: list[Shown] = [SERVING]
@@ -96,7 +100,11 @@ class FakeSystemd:
                 "SubState": now.sub, "UnitFileState": self.enabled,
                 "MainPID": "4242" if now.active == "active" else "0", "ExecMainStatus": str(now.exit_status),
                 "Result": now.result, "StatusText": now.says, "NRestarts": str(now.restarts),
+                "ControlPID": str(self.control[0] if self.control else 0),
+                "InvocationID": self.control[1] if self.control else "",
             }  # fmt: skip
+            asked = next(word for word in words if word.startswith("--property=")).removeprefix("--property=")
+            shown = {key: shown[key] for key in asked.split(",")}
             return systemctl.Ran(0, "".join(f"{key}={value}\n" for key, value in shown.items()), "")
         if words[0] == "start":
             self._script = list(self.after_start)
@@ -129,7 +137,8 @@ def spark_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeSystemd:
     voices.parent.mkdir(parents=True)
     voices.write_text("#!/bin/sh\n")
     monkeypatch.setattr(cli_service, "voices_executable", lambda: voices)
-    systemd = FakeSystemd(home / ".config/systemd/user/voices.service")
+    systemd = FakeSystemd(home / ".config/systemd/user/voices.service", Tree(tmp_path))
+    monkeypatch.setattr(cli_service, "_kernel", lambda: systemd.tree.kernel)
     monkeypatch.setattr(systemctl, "run_systemctl", systemd.run)
     monkeypatch.setattr(service_status, "probe", systemd.listener)
     monkeypatch.setattr(service_status, "lingering", lambda: True)

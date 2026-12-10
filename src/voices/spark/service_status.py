@@ -2,9 +2,11 @@
 
 Five sources, each read once and never changed: systemd's view of the unit, with the status text the service last
 gave it (``<stage>: <words>``, which :func:`status_line` writes); whether the listener answers, and which public
-origin it admits; the public origin the installed unit names; whether a GPU grant is recorded (read without the
-service lock); and whether this user's manager lingers, which keeps the service up while nobody is logged in. It
-says ``serving`` only while the listener answers. No GPU-slot command runs. ``docs/spark-service.md`` owns this.
+origin it admits; the public origin the installed unit names; whether a GPU grant is recorded and how the last settle
+left it (both read without the service lock); and whether this user's manager lingers, which keeps the service up
+while nobody is logged in. It says ``serving`` only while the listener answers, and a service that is not running is
+in one of two states: stopped with the GPU given back, or stopped with its grant kept, why, and what recovers it. No
+GPU-slot command runs. ``docs/spark-service.md`` owns this.
 """
 
 import os
@@ -16,15 +18,17 @@ from typing import Final, Literal, get_args
 
 from voices.domain.errors import EXIT_REFUSED, VoicesError
 from voices.spark.client import Listener, probe
+from voices.spark.custody.grant_store import last_settle
+from voices.spark.custody.settle import RECOVER, Stopped, stopped
 from voices.spark.grant import GrantRecord, SparkState, peek
 from voices.spark.places import SparkPlaces
 from voices.spark.systemctl import UnitState, UserUnit
 from voices.spark.unit import UNIT, named_origin, unit_path
 
-Stage = Literal["waiting", "settling", "starting", "serving", "stopping", "refused"]
+Stage = Literal["settling", "starting", "serving", "stopping", "refused"]
 State = Literal[
-    "not_installed", "stopped", "starting", "waiting", "settling", "serving", "not_answering", "stopping",
-    "restarting", "failed", "unknown",
+    "not_installed", "stopped", "starting", "settling", "serving", "not_answering", "stopping", "restarting", "failed",
+    "unknown",
 ]  # fmt: skip
 LINGER: Final = Path("/var/lib/systemd/linger")
 _STAGES: Final[dict[str, Stage]] = {stage: stage for stage in get_args(Stage)}
@@ -66,6 +70,7 @@ class ServiceStatus:
     grant_problem: str | None
     linger: bool | None
     unit_origin: str | None = None
+    stopped: Stopped | None = None  # How the GPU stands, once the service is stopped or failed.
 
     @property
     def admitted_origin(self) -> str | None:
@@ -95,12 +100,18 @@ class ServiceStatus:
                 "service_pid": None if self.grant is None else self.grant.service_pid,
                 "problem": self.grant_problem,
             },
+            "stopped": None if (gone := self.stopped) is None else {
+                "given_back": gone.given_back, "grant": gone.grant, "reason": gone.reason, "says": gone.describe(),
+                "recover": None if gone.given_back and gone.grant is None else RECOVER,
+            },
             "linger": self.linger,
         }  # fmt: skip
 
     def lines(self) -> list[str]:
         """The status in words, one fact a line."""
         words = _WORDS.get(self.state, self.state)
+        if self.state == "stopped" and self.stopped is not None:
+            words = "stopped, GPU given back" if self.stopped.given_back else "stopped, grant kept"
         lines = [f"{UNIT}: {words}" + (f". {self.says}" if self.says else "")]
         unit = self.unit
         if self.systemd_problem is not None:
@@ -119,6 +130,8 @@ class ServiceStatus:
         lines += self._origin_lines()
         if self.grant_problem is not None:
             lines.append(f"GPU grant: {self.grant_problem}")
+        elif self.stopped is not None:
+            lines.append(_gpu(self.stopped))
         elif self.grant is None:
             lines.append("GPU grant: none recorded.")
         else:
@@ -166,16 +179,23 @@ def read_status(
     except VoicesError as error:
         shown, problem = None, str(error)
     listener = ask(places.port)
+    state_root = SparkState(places.state)
     try:
-        record, grant_problem = peek(SparkState(places.state)), None
+        record, grant_problem = peek(state_root), None
     except VoicesError as error:
         record, grant_problem = None, str(error)
     installed = path.is_file()
     stage, says = stage_of(shown.says) if shown is not None and shown.says else (None, None)
     state = _state(installed, shown, stage, listener.answering)
+    gone = None
+    if state in ("stopped", "failed") and grant_problem is None:
+        try:
+            gone = stopped(record, last_settle(state_root))
+        except VoicesError as error:
+            grant_problem = str(error)
     return ServiceStatus(
         state, says, path, installed, shown, problem, listener, record, grant_problem, linger(),
-        unit_origin=_unit_origin(path) if installed else None,
+        unit_origin=_unit_origin(path) if installed else None, stopped=gone,
     )  # fmt: skip
 
 
@@ -186,13 +206,15 @@ def _state(installed: bool, unit: UnitState | None, stage: Stage | None, answeri
     if not installed and unit.load == "not-found":
         return "not_installed"
     if unit.active == "active":
-        if stage in ("waiting", "settling", "stopping"):
+        if stage == "stopping":
             return stage
         if answering:
             return "serving"
         return "not_answering" if stage == "serving" else "starting"
-    if unit.active == "activating":
-        return "restarting" if unit.sub == "auto-restart" else "starting"
+    if unit.active == "activating":  # Until it says it is ready, once its Studio answers.
+        if unit.sub == "auto-restart":
+            return "restarting"
+        return stage if stage in ("settling", "stopping") else "starting"
     if unit.active == "deactivating":
         return "stopping"
     return "failed" if unit.active == "failed" else "stopped"
@@ -203,6 +225,16 @@ def _unit_origin(path: Path) -> str | None:
         return named_origin(path.read_text(encoding="utf-8"))
     except OSError, UnicodeDecodeError:
         return None
+
+
+def _gpu(gone: Stopped) -> str:
+    """How a stopped service left the GPU, in one line."""
+    if not gone.given_back:
+        why = gone.reason or "no settle has said why yet"
+        return f"GPU grant: {gone.grant} kept, because {why}. Recover it with {RECOVER}."
+    if gone.grant is None:
+        return "GPU: given back to the DGX host; no grant is recorded."
+    return f"GPU: given back to the DGX host; the record of {gone.grant} was left behind, and {RECOVER} removes it."
 
 
 def _failure(unit: UnitState, restarting: bool) -> str:

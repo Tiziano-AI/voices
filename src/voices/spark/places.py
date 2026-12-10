@@ -17,11 +17,10 @@ from voices.catalog import SPARK
 from voices.checkpoints import SPARK_HUB, Checkpoint, find_checkpoints
 from voices.config import get_library_path
 from voices.spark import grant
+from voices.spark.custody.sentinel import DGX_STATE, NOTICE
 from voices.spark.engine_env import ENGINE, EngineReport, inspect_engine
-from voices.spark.handover import NOTICE
-from voices.spark.lane_setup import ROLE_WORDS
+from voices.spark.lane_setup import ENGINES, MAIN, ROLE_WORDS
 from voices.spark.slot_cli import PYTHON, SERVE_PY
-from voices.spark.worker_process import ENGINES, MAIN
 from voices.studio_bundle import studio_bundle_path
 
 PORT: Final = 8765
@@ -57,7 +56,7 @@ class SparkPlaces:
             hub=SPARK_HUB.expanduser(),
             serve_py=SERVE_PY.expanduser(),
             slot_python=PYTHON,
-            notice=NOTICE.expanduser(),
+            notice=(DGX_STATE / NOTICE).expanduser(),
             worker_main=MAIN,
             worker_engines=ENGINES,
             web_dist=studio_bundle_path(),

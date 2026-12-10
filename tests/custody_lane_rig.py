@@ -38,7 +38,7 @@ from voices.spark.custody.sentinel import NoticeReader
 from voices.spark.grant import GrantRecord, ServiceLock, SparkState, new_grant, peek
 from voices.spark.lane_setup import WorkerSetup
 from voices.spark.memory import GIB, MemoryReading
-from voices.spark.slot_cli import CommandResult, SlotCli
+from voices.spark.slot_cli import CommandResult, Runner, SlotCli
 from voices.spark_worker import protocol
 
 WORKER = Path(__file__).with_name("custody_worker.py")
@@ -197,8 +197,16 @@ class LaneRig:
         self.spawned.append(process.pid)
         return process
 
-    def lane(self, *, times: Times = FAST, holds: tuple[float, float] = (0.0, 0.0), start: bool = True) -> CustodyLane:
-        cli = SlotCli(self.host.serve_py, Path(sys.executable), run=guarded(self.run, exit=self.exit))
+    def lane(
+        self,
+        *,
+        times: Times = FAST,
+        holds: tuple[float, float] = (0.0, 0.0),
+        start: bool = True,
+        run: Runner | None = None,
+    ) -> CustodyLane:
+        """A lane on the rig; ``run`` runs the host's command (in this process, timed in ``commands``, by default)."""
+        cli = SlotCli(self.host.serve_py, Path(sys.executable), run=guarded(run or self.run, exit=self.exit))
         lane = CustodyLane(
             cli, self.store, self.state, self.setup, self.memory, self.tree.kernel, times=times,
             notices=NoticeReader(self.host.directory), courtesy=courtesy(holds=holds),

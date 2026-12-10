@@ -4,8 +4,8 @@
 listener, with a :class:`FakeEngine` behind a :class:`FakeLane` (the GPU lane's stand-in, whose behaviours report
 waits or hold a job), its library, outputs and jobs under ``tmp_path``. :func:`as_spark` makes this process a DGX
 Spark for the command line and points its client at that port; :func:`decoders` stands in for FFmpeg on both
-homes. ``restart`` stops the listener and serves a new app on the same port and job folder, as systemd restarts
-the service.
+homes. ``restart`` ends the service as its process's end would, then serves a new app on the same port and job
+folder, as systemd restarts the service.
 """
 
 import io
@@ -32,6 +32,7 @@ from voices.spark import places
 from voices.spark.service import listen_on_loopback
 
 runner = CliRunner()
+LISTENER = "voices-listener"  # The name ``listen_on_loopback`` gives its server's thread.
 PCM = (np.arange(16_000, dtype=np.int64) % 2000 - 1000).astype("<i2")  # One second at 16 kHz.
 
 
@@ -70,6 +71,7 @@ class ServiceRig:
         self.app: FastAPI | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._listeners: list[threading.Thread] = []
 
     def start(self) -> None:
         self.app = create_edge_app(
@@ -82,17 +84,26 @@ class ServiceRig:
         )
         self._stop = threading.Event()
         serving = threading.Event()
+        before = set(threading.enumerate())
+        stopping = self.lane.stop if self.lane is not None else lambda: None  # As the service stops its lane.
         self._thread = threading.Thread(
-            target=listen_on_loopback, args=(self.app, self.port, self._stop, serving.set, lambda: None), daemon=True
+            target=listen_on_loopback, args=(self.app, self.port, self._stop, serving.set, stopping), daemon=True
         )
         self._thread.start()
         assert serving.wait(20), "the service never answered"
+        started = set(threading.enumerate()) - before
+        self._listeners = [thread for thread in started if thread.name == LISTENER]
 
     def stop(self) -> None:
+        """End the service as its process's end would. The service's listener waits for nothing as it stops, so wait
+        here for its server's thread to end and let go of the port; then end the old app's job runner too."""
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(30)
-            assert not self._thread.is_alive(), "the service did not stop"
+        for thread in (self._thread, *self._listeners):
+            if thread is not None:
+                thread.join(30)
+                assert not thread.is_alive(), "the service did not stop"
+        if self.app is not None:
+            self.app.state.context.close()  # A repeat of a close the server's teardown began does nothing more.
 
     def restart(self, *, engine: FakeEngine | None = None, lane: FakeLane | None = None) -> None:
         """Stop, then serve a new app on the same port, library, outputs and jobs, as systemd's restart does."""

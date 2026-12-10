@@ -1,7 +1,7 @@
 """The DGX Spark service's start order, its refusals and their exit status, how it stops, and what it tells systemd.
 
-Each service runs its real start order on a lane rig: the stand-in host, a private state folder, real worker
-children on the fake engines, scripted memory and the rig's clock (``spark_service_rig.py``).
+Each service runs its real start order on the living lane's rig: the made-up tree it must be alone in, the stand-in
+host, a private state folder, stand-in worker children and scripted memory (``spark_service_rig.py``).
 """
 
 import json
@@ -14,53 +14,69 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from custody_lane_rig import LaneRig, alive, eventually
 from fakes import slot_host
 from fastapi.testclient import TestClient
-from spark_lane_rig import SETTINGS, Rig, eventually
-from spark_service_rig import DESIGN_ROW, Service, design, places, record_grant, studio
+from spark_service_rig import (
+    DESIGN_ROW,
+    Service,
+    design,
+    places,
+    record_grant,
+    service_rig,
+    settle_after_the_stop,
+    studio,
+)
 from studio_app import finished, submit
 
 from voices.catalog import SPARK
 from voices.checkpoints import snapshot_folder
-from voices.domain.errors import EXIT_REFUSED, ServiceRefusedError
+from voices.domain.errors import EXIT_REFUSED, EXIT_RETRY, ServiceRefusedError, SparkStateUnavailableError
+from voices.spark.custody.settle import Settled
+from voices.spark.custody.systemd import take_notify
 from voices.spark.engine_env import INSTALLING, RECEIPT, SITE_PACKAGES, InstallingMarker, shipped_lock
+from voices.spark.grant import ServiceLock
 from voices.spark.service import LISTENER_ENDED, SystemdStatus
 
 HOST_WAITS = "The shared LLM is restoring."
 
 
-def test_the_service_settles_an_old_grant_first_retrying_each_wait_in_process_and_only_then_listens(rig: Rig):
-    old = record_grant(rig)
+@pytest.fixture
+def rig(tmp_path: Path) -> Iterator[LaneRig]:
+    built = service_rig(tmp_path)
+    yield built
+    built.close()
+
+
+def test_the_service_settles_an_old_grant_first_then_serves_and_only_then_tells_systemd_it_is_ready(rig: LaneRig):
+    where, old = places(rig), record_grant(rig)
     rig.host.inject("release", slot_host.wait("host_changing", HOST_WAITS), slot_host.wait("gpu_in_use", HOST_WAITS))
-    released: list[float] = []
-    rig.on_call(lambda call: released.append(rig.clock.now()) if call["operation"] == "release" else None)
-    at_listen: list[list[str]] = []
+    at_listen: list[tuple[list[str], list[str]]] = []
     jobs: list[dict[str, object]] = []
 
     def script(client: TestClient) -> None:
-        at_listen.append([call["operation"] for call in rig.calls()])
+        at_listen.append(([call["operation"] for call in rig.host.calls()], list(rig.notified)))
         jobs.append(design(client))
+        eventually(lambda: "WATCHDOG=1" in rig.notified)  # Its lane tells the watchdog it is alive.
 
     service = Service(rig, studio(script))
     assert service.run() == 0
 
-    assert at_listen == [["release", "release", "release"]]  # Two waits retried in process, then released.
-    assert service.stages[:4] == ["settling", "settling", "settling", "starting"]
-    assert service.stages[4:] == ["serving", "stopping"]
-    assert HOST_WAITS in service.said[1][1]
-    every = SETTINGS.release_every  # Each wait was retried at the release cadence, not an exit.
-    assert released[:3] == [released[0], released[0] + every, released[0] + 2 * every]
+    ((calls, notified),) = at_listen
+    assert calls == ["reserve", "release", "release", "release"]  # The old grant, then two waits retried in turn.
+    assert notified[:1] == ["READY=1"] and set(notified) <= {"READY=1", "WATCHDOG=1"}
+    assert service.stages == ["settling", "starting", "serving", "stopping"]
     (job,) = jobs
     assert job["state"] == "done", job
-    assert [event["event"] for event in rig.engine_events()][:3] == ["imported", "opened", "load"]
-    reserves = rig.calls("reserve")
-    assert reserves and all(old not in call["args"] for call in reserves)  # Settled, never adopted.
-    assert (Path(rig.tmp_path) / "library" / "spark_voice").is_dir()
-    assert not rig.recorded()  # The quiet period let the worker go, and the grant went back.
+    assert old not in rig.grants("reserve")[1:]  # Settled, never adopted.
+    assert (where.library / "spark_voice").is_dir()
+    # The stop ended nothing and gave nothing back: the unit's stop-time settle does.
+    assert rig.recorded() is not None and alive(rig.spawned[-1])
 
 
 @pytest.mark.parametrize(
@@ -75,7 +91,9 @@ def test_the_service_settles_an_old_grant_first_retrying_each_wait_in_process_an
         ("studio", "lacks the Studio's pages"),
     ],
 )
-def test_what_this_machine_lacks_is_refused_with_78_after_settling_and_before_any_listener(rig: Rig, missing, words):
+def test_what_this_machine_lacks_is_refused_with_78_after_settling_and_before_any_listener(
+    rig: LaneRig, missing, words
+):
     record_grant(rig)
     where, changes = places(rig), {}
     if missing == "ffmpeg":
@@ -91,9 +109,9 @@ def test_what_this_machine_lacks_is_refused_with_78_after_settling_and_before_an
         (numpy,) = (where.engine / SITE_PACKAGES).glob("numpy-*.dist-info")
         shutil.rmtree(numpy)
     elif missing == "worker":
-        where = replace(where, worker_engines=rig.tmp_path / "gone.py")
+        where = replace(where, worker_engines=where.hub.parent / "gone.py")
     elif missing == "checkpoint":
-        (snapshot_folder(rig.hub, SPARK.pins["asr"]) / "model-00002-of-00002.safetensors").unlink()  # Cut short.
+        (snapshot_folder(where.hub, SPARK.pins["asr"]) / "model-00002-of-00002.safetensors").unlink()  # Cut short.
     else:
         (where.web_dist / "index.html").unlink()
     listened: list[str] = []
@@ -107,24 +125,41 @@ def test_what_this_machine_lacks_is_refused_with_78_after_settling_and_before_an
     assert listened == []
     assert service.stages == ["settling", "starting", "refused"]
     assert not rig.recorded()  # The grant went back before the check refused.
-    assert [call["operation"] for call in rig.calls()] == ["release"]
+    assert rig.calls() == ["reserve", "release"]
 
 
-@pytest.mark.parametrize("unsafe", ["mode", "link"])
-def test_an_unsafe_state_folder_is_refused_with_78_and_never_repaired(rig: Rig, unsafe):
-    spark = rig.state.spark
-    if unsafe == "mode":
-        rig.state.root.chmod(0o755)
-    else:
-        spark.rename(rig.tmp_path / "elsewhere")
-        spark.symlink_to(rig.tmp_path / "elsewhere")
+def test_a_start_that_is_not_the_units_main_process_alone_in_its_place_is_refused_before_the_lock(rig: LaneRig):
+    record_grant(rig)
+    rig.tree.cgroup("service", os.getpid(), 4100)  # A process beside it, as a terminal's `voices serve` would be.
     service = Service(rig, studio(lambda _client: None))
 
     with pytest.raises(ServiceRefusedError) as refused:
         service.run()
 
     assert refused.value.exit_code == EXIT_REFUSED
-    assert service.stages == ["refused"]
+    assert "Start the service with `voices service start`" in str(refused.value)
+    assert service.stages == ["settling", "refused"]
+    assert rig.calls() == ["reserve"] and rig.recorded() is not None
+    lock = ServiceLock.try_take(rig.state)  # Never taken.
+    assert lock is not None
+    lock.close()
+
+
+@pytest.mark.parametrize("unsafe", ["mode", "link"])
+def test_an_unsafe_state_folder_is_refused_with_78_and_never_repaired(rig: LaneRig, unsafe):
+    spark = rig.state.spark
+    if unsafe == "mode":
+        rig.state.root.chmod(0o755)
+    else:
+        spark.rename(rig.state.root.parent / "elsewhere")
+        spark.symlink_to(rig.state.root.parent / "elsewhere")
+    service = Service(rig, studio(lambda _client: None))
+
+    with pytest.raises(ServiceRefusedError) as refused:
+        service.run()
+
+    assert refused.value.exit_code == EXIT_REFUSED
+    assert service.stages == ["settling", "refused"]
     assert rig.calls() == []
     if unsafe == "mode":
         assert stat.S_IMODE(rig.state.root.stat().st_mode) == 0o755
@@ -132,7 +167,7 @@ def test_an_unsafe_state_folder_is_refused_with_78_and_never_repaired(rig: Rig, 
         assert spark.is_symlink()
 
 
-def test_a_grant_record_that_does_not_read_whole_is_refused_with_78_and_kept(rig: Rig):
+def test_a_grant_record_that_does_not_read_whole_is_refused_with_78_and_kept(rig: LaneRig):
     record = rig.state.spark / "grant.json"
     record.write_text('{"schema": 1, "grant": ')
     record.chmod(0o600)
@@ -147,7 +182,25 @@ def test_a_grant_record_that_does_not_read_whole_is_refused_with_78_and_kept(rig
     assert rig.calls() == []
 
 
-def test_a_save_it_cannot_finish_is_shown_while_it_serves_rather_than_refused(rig: Rig):
+def test_a_start_while_a_process_of_an_earlier_one_holds_the_lock_exits_75_having_asked_the_host_nothing(
+    rig: LaneRig,
+):
+    lock = ServiceLock.try_take(rig.state)
+    assert lock is not None
+    holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], pass_fds=(lock.fileno(),))
+    lock.close()
+    try:
+        service = Service(rig, studio(lambda _client: None))
+        with pytest.raises(SparkStateUnavailableError) as kept:
+            service.run()
+    finally:
+        holder.kill()
+        holder.wait()
+    assert kept.value.exit_code == EXIT_RETRY == 75
+    assert service.stages == ["settling", "stopping"] and rig.calls() == []
+
+
+def test_a_save_it_cannot_finish_is_shown_while_it_serves_rather_than_refused(rig: LaneRig):
     record = places(rig).outputs / ".publications" / "job-7.0.json"
     record.parent.mkdir(parents=True)
     record.write_bytes(b"{not a record")
@@ -165,7 +218,7 @@ def test_a_save_it_cannot_finish_is_shown_while_it_serves_rather_than_refused(ri
     assert record.read_bytes() == b"{not a record"
 
 
-def test_a_listener_that_ends_by_itself_exits_otherwise_so_systemd_restarts_the_service(rig: Rig):
+def test_a_listener_that_ends_by_itself_exits_otherwise_so_systemd_restarts_the_service(rig: LaneRig):
     service = Service(rig, lambda _app, _port, _stop, _serving, _stopping: False)
 
     status = service.run()
@@ -174,38 +227,15 @@ def test_a_listener_that_ends_by_itself_exits_otherwise_so_systemd_restarts_the_
     assert service.said[-1] == ("stopping", LISTENER_ENDED)
 
 
-def test_a_stop_while_it_settles_exits_0_without_listening_and_keeps_the_grant(rig: Rig):
-    record_grant(rig)
-    rig.host.inject("release", *[slot_host.wait("gpu_in_use", HOST_WAITS)] * 50)
+def test_a_stop_before_it_serves_exits_0_without_listening_or_asking_for_the_gpu(rig: LaneRig):
     listened: list[str] = []
     service = Service(rig, studio(lambda _client: None, listened))
-    rig.clock.real.add("voices-service")  # Its settle cadence waits in real time, so a stop ends it.
-    service.start()
-    eventually(lambda: service.stages.count("settling") >= 2)
-
     service.stop.set()
 
-    assert service.join() == 0
-    assert listened == [] and rig.recorded()
-    assert "starting" not in service.stages
+    assert service.run() == 0
 
-
-def test_a_stop_while_an_earlier_worker_holds_the_lock_exits_0_having_asked_the_host_nothing(rig: Rig):
-    lock = rig.take_lock()
-    holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], pass_fds=(lock.fileno(),))
-    lock.close()
-    rig.lock = None
-    try:
-        service = Service(rig, studio(lambda _client: None))
-        service.start()
-        eventually(lambda: service.stages == ["waiting"])
-        time.sleep(0.2)
-        service.stop.set()
-        assert service.join() == 0
-    finally:
-        holder.kill()
-        holder.wait()
-    assert rig.calls() == []
+    assert listened == [] and service.stages == ["settling", "starting", "stopping"]
+    assert rig.calls() == [] and rig.notified == []
 
 
 def running(client: TestClient, job: dict[str, object]) -> dict[str, object]:
@@ -217,51 +247,44 @@ def running(client: TestClient, job: dict[str, object]) -> dict[str, object]:
     return job
 
 
-def test_a_stop_puts_the_running_job_back_in_the_queue_and_the_next_start_runs_it(rig: Rig):
-    places(rig)
-    rig.plan(faults={"design": {"sleep": 60}})
+def test_a_stop_mid_call_ends_nothing_itself_and_the_stop_time_settle_gives_the_gpu_back_for_the_next_start(
+    rig: LaneRig,
+):
+    where = places(rig)
+    rig.plan(call="hang")
     first: list[dict[str, object]] = []
 
-    def stop_mid_call(client: TestClient) -> None:
-        first.append(running(client, submit(client, "design", {"rows": [DESIGN_ROW]})))
+    def stop_mid_call(app, port, stop, serving, stopping) -> bool:
+        def script(client: TestClient) -> None:
+            first.append(running(client, submit(client, "design", {"rows": [DESIGN_ROW]})))
+            stopping()  # SIGTERM: the service admits nothing new and exits at once.
+            time.sleep(0.2)
+            assert rig.calls("release") == [] and alive(rig.spawned[-1])  # It ends and gives back nothing itself.
+            os.kill(rig.spawned[-1], signal.SIGKILL)  # The process's end cuts the call: systemd kills what is left.
+
+        return studio(script)(app, port, stop, serving, stopping)
 
     began = time.monotonic()
-    assert Service(rig, studio(stop_mid_call)).run() == 0
-    assert time.monotonic() - began < 20  # The design call under way was ended, not awaited.
+    assert Service(rig, stop_mid_call).run() == 0
+    assert time.monotonic() - began < 20  # The design call under way was cut, not awaited.
     (job,) = first
-    stored = json.loads((places(rig).jobs / str(job["id"]) / "job.json").read_text())
-    assert stored["state"] == "queued" and stored["reason"]["code"] == "service_restarted"
-    assert not rig.recorded()  # The worker was ended and the grant given back on the way out.
+    assert rig.recorded() is not None
 
+    outcome = settle_after_the_stop(rig)  # systemd's ExecStopPost, once the service is gone.
+
+    assert isinstance(outcome, Settled) and outcome.grant is not None and outcome.cleanup is None
+    assert rig.calls("release") == ["release"] and not rig.recorded()
+    stored = json.loads((where.jobs / str(job["id"]) / "job.json").read_text())
+    assert stored["state"] == "queued" and stored["reason"]["code"] == "service_restarted"
     rig.plan()
     again: list[dict[str, object]] = []
-    assert (
-        Service(
-            rig,
-            studio(
-                lambda client: again.append(finished(client, client.get(f"/api/jobs/{job['id']}").json(), timeout=30))
-            ),
-        ).run()
-        == 0
-    )
+
+    def finish(client: TestClient) -> None:
+        again.append(finished(client, client.get(f"/api/jobs/{job['id']}").json(), timeout=30))
+
+    assert Service(rig, studio(finish)).run() == 0
     assert again[0]["state"] == "done"
-    assert (rig.tmp_path / "library" / "spark_voice").is_dir()
-
-
-def test_a_worker_systemd_ends_with_sigterm_puts_its_job_back_rather_than_failing_it(rig: Rig):
-    places(rig)
-    rig.plan(faults={"design": {"sleep": 60}})
-    ended: list[dict[str, object]] = []
-
-    def terminate_mid_call(client: TestClient) -> None:
-        job = running(client, submit(client, "design", {"rows": [DESIGN_ROW]}))
-        rig.plan()  # The next worker designs at once.
-        os.kill(rig.worker_pids()[-1], signal.SIGTERM)  # What a stop of the unit sends every process in it.
-        ended.append(finished(client, job, timeout=30))
-
-    assert Service(rig, studio(terminate_mid_call)).run() == 0
-    assert ended[0]["state"] == "done", ended[0]
-    assert len(rig.worker_pids()) == 2
+    assert (where.library / "spark_voice").is_dir()
 
 
 def test_systemd_hears_each_stage_on_its_socket_and_no_child_inherits_the_socket():
@@ -269,8 +292,10 @@ def test_systemd_hears_each_stage_on_its_socket_and_no_child_inherits_the_socket
         address = os.path.join(folder, "notify")
         systemd.bind(address)
         environ = {"NOTIFY_SOCKET": address, "HOME": "/home/voices"}
-        say = SystemdStatus.take(environ)
-        say("settling", "Giving back the GPU.\nThe DGX host says: busy.")
+        notify = take_notify(environ)
+        assert environ == {"HOME": "/home/voices"}  # Taken before any helper or worker starts.
+        SystemdStatus(notify)("settling", "Giving back the GPU.\nThe DGX host says: busy.")
         assert systemd.recv(4096) == b"STATUS=settling: Giving back the GPU. The DGX host says: busy."
-    assert environ == {"HOME": "/home/voices"}
-    SystemdStatus.take({})("serving", "Serving.")  # Outside a unit it only writes the journal line.
+        assert notify("READY=1") is True and systemd.recv(4096) == b"READY=1"
+    assert take_notify({})("READY=1") is False
+    SystemdStatus(take_notify({}))("serving", "Serving.")  # Outside a unit it only writes the journal line.

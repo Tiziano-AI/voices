@@ -1,13 +1,15 @@
 """The DGX Spark worker as a real child process: barrier, opening, one request at a time, stdout hygiene, exits.
 
 Every case starts `src/voices/spark_worker/main.py` with `-I -B -S` on the interpreter running the tests, in its own
-process group, and drives it with the fake engines; no Torch, CUDA, model or audio device is involved.
+process group, through the stand-in for the kernel records its confinement reads (`worker_launch.py`), and drives it
+with the fake engines; no Torch, CUDA, model or audio device is involved.
 """
 
 import hashlib
 import os
 import platform
 import signal
+import subprocess
 import sys
 import sysconfig
 import time
@@ -15,6 +17,7 @@ from pathlib import Path
 
 import pytest
 from worker_child import (
+    CGROUP,
     FAKE_ENGINES,
     GRANT,
     SHIPPED_ENGINES,
@@ -38,6 +41,7 @@ def test_the_worker_says_hello_from_its_own_group_and_leaves_at_end_of_input_wit
     child = spawn(plan={"noisy": True})
     hello = protocol.check_hello(child.frame())
     assert hello["pid"] == hello["pgid"] == child.process.pid
+    assert child.procs.read_text() == str(child.process.pid)  # It placed itself before it said anything.
     assert hello["python"] == platform.python_version()
     time.sleep(0.2)  # Blocked at the barrier: still nothing has read the engines module.
     assert child.process.poll() is None
@@ -57,6 +61,7 @@ def test_the_engine_module_runs_only_after_open_and_finds_only_the_standard_libr
     ours = {
         "__main__": str(WORKER),
         "spark_worker_protocol": str(WORKER.parent / "protocol.py"),
+        "spark_worker_confine": str(WORKER.parent / "confine.py"),
         "spark_worker_engines": str(FAKE_ENGINES),
     }
     assert {name: origins.pop(name) for name in ours} == ours
@@ -64,7 +69,8 @@ def test_the_engine_module_runs_only_after_open_and_finds_only_the_standard_libr
     assert not {"voices", "numpy", "torch"} & set(events[0]["modules"])
     assert ready["executable"] == sys.executable
     assert (ready["packages"], ready["cuda"], ready["device"]) == ({"fake-torch": "0.0"}, "fake", "fake device")
-    executed = WORKER.read_bytes() + (WORKER.parent / "protocol.py").read_bytes() + FAKE_ENGINES.read_bytes()
+    executed = b"".join(path.read_bytes() for path in (WORKER, WORKER.with_name("protocol.py"), WORKER.with_name(
+        "confine.py"), FAKE_ENGINES))  # fmt: skip
     assert ready["source_sha256"] == hashlib.sha256(executed).hexdigest()
     child.close_input()
     assert child.finish() == 0
@@ -263,15 +269,43 @@ def test_the_shipped_engines_module_without_torch_refuses_to_open(spawn):
         (("-B", "-S"), None),
         (("-I", "-S"), None),
         (("-I", "-B"), None),
-        (("-I", "-B", "-S"), ["fake_engines.py"]),
+        (("-I", "-B", "-S"), ["fake_engines.py", "{fd}", CGROUP]),
         (("-I", "-B", "-S"), []),
+        (("-I", "-B", "-S"), [str(FAKE_ENGINES), "{fd}"]),
+        (("-I", "-B", "-S"), [str(FAKE_ENGINES), "procs", CGROUP]),
+        (("-I", "-B", "-S"), [str(FAKE_ENGINES), "{fd}", CGROUP.lstrip("/")]),
     ],
-    ids=["not-isolated", "writes-bytecode", "runs-site", "relative-engines", "no-engines"],
-)
+    ids=["not-isolated", "writes-bytecode", "runs-site", "relative-engines", "no-engines", "no-cgroup", "no-descriptor",
+         "relative-cgroup"],
+)  # fmt: skip
 def test_a_worker_started_outside_its_contract_exits_before_hello(spawn, flags, arguments):
     child = spawn(flags=flags, arguments=arguments)
     assert child.finish() == protocol.EXIT_USAGE
     assert "Voices Spark worker not started" in child.stderr()
+    assert child.procs.read_text() == ""  # It never placed itself.
+
+
+def test_a_worker_that_cannot_place_itself_exits_before_hello_and_before_its_engine(spawn, worker_root):
+    child = spawn(procs_flags=os.O_RDONLY)  # Its cgroup's cgroup.procs refuses the write.
+    assert child.finish() == protocol.EXIT_USAGE
+    assert "it could not place and confine itself" in child.stderr()
+    assert engine_log(worker_root) == []
+
+
+def test_the_worker_refuses_to_run_where_the_kernel_cannot_show_it_confined(worker_root, tmp_path):
+    procs = tmp_path / "cgroup.procs"
+    procs.write_text("")
+    fd = os.open(procs, os.O_WRONLY)
+    try:  # No stand-in here: on this Mac there is no /proc to read; on Linux the test's own cgroup is not CGROUP.
+        done = subprocess.run(
+            [sys.executable, "-I", "-B", "-S", str(WORKER), str(FAKE_ENGINES), str(fd), CGROUP], cwd=worker_root,
+            stdin=subprocess.DEVNULL, capture_output=True, pass_fds=(fd,), env={}, timeout=20, check=False,
+        )  # fmt: skip
+    finally:
+        os.close(fd)
+    assert (done.returncode, done.stdout) == (protocol.EXIT_USAGE, b"")
+    assert b"it could not place and confine itself" in done.stderr
+    assert engine_log(worker_root) == []
 
 
 def test_a_worker_whose_root_others_can_enter_exits_before_hello(spawn, worker_root):

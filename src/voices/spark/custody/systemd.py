@@ -11,12 +11,14 @@ it added anyone.
 
 import os
 import socket
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import dataclass
+from functools import partial
 from typing import Final
 
+from voices.spark import systemctl
 from voices.spark.custody.seam import CONTROL, SERVICE, UNIT, Kernel, Unreadable
-from voices.spark.systemctl import Systemctl, run_systemctl
+from voices.spark.systemctl import Systemctl
 
 _INVOCATION: Final = "INVOCATION_ID"
 _EXEC_PID: Final = "SYSTEMD_EXEC_PID"
@@ -43,6 +45,12 @@ def notify(state: str, environ: Mapping[str, str] = os.environ) -> bool:
     return True
 
 
+def take_notify(environ: MutableMapping[str, str] = os.environ) -> Callable[[str], bool]:
+    """Take ``NOTIFY_SOCKET`` out of the environment, so no helper or worker inherits it, and return :func:`notify`
+    bound to it: the one way the service speaks to its manager from then on."""
+    return partial(notify, environ={"NOTIFY_SOCKET": environ.pop("NOTIFY_SOCKET", "")})
+
+
 @dataclass(frozen=True, slots=True)
 class UnitFacts:
     """What the user manager says of ``voices.service`` now: its main and control process (None when it has none)
@@ -56,9 +64,10 @@ class UnitFacts:
 Facts = Callable[[], "UnitFacts | Unreadable"]
 
 
-def unit_facts(run: Systemctl = run_systemctl) -> UnitFacts | Unreadable:
-    """Ask the user manager for the unit's main and control process and its invocation id."""
-    ran = run(["show", UNIT, f"--property={','.join(_SHOWN)}"])
+def unit_facts(run: Systemctl | None = None) -> UnitFacts | Unreadable:
+    """Ask the user manager for the unit's main and control process and its invocation id; ``run`` is the seam
+    (``systemctl.run_systemctl`` by default, as for :class:`~voices.spark.systemctl.UserUnit`)."""
+    ran = (run or systemctl.run_systemctl)(["show", UNIT, f"--property={','.join(_SHOWN)}"])
     if ran.status != 0:
         return Unreadable(f"systemd cannot be asked about {UNIT}: {ran.err or 'no reason given'}")
     shown = {key: value for key, _, value in (line.partition("=") for line in ran.out.splitlines())}

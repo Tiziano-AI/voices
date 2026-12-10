@@ -14,7 +14,7 @@ from voices.spark import service
 from voices.spark.service import PORT_TAKEN
 
 SAYS_SERVING = f"serving: {SERVING_WORDS}"
-SETTLING = "settling: Waiting for the DGX host to take back the GPU. The DGX host says: The shared LLM is restoring."
+SETTLING = f"settling: {service.SETTLING}"
 TAKEN = f"stopping: Cannot listen on http://127.0.0.1:8765: Address already in use. {PORT_TAKEN}"
 
 
@@ -39,7 +39,7 @@ def test_start_waits_for_a_studio_that_answers_late_so_the_next_command_finds_it
     [
         (Shown("active", "running", STARTING), "voices.service: starting. Checking this machine"),
         (Shown("active", "running", SAYS_SERVING), f"voices.service: running but not answering. {SERVING_WORDS}"),
-        (Shown("active", "running", SETTLING), "voices.service: settling. Waiting for the DGX host"),
+        (Shown("activating", "start", SETTLING), "voices.service: settling. Proving nothing of an earlier"),
     ],
 )
 def test_start_reports_a_studio_that_never_answers_by_the_end_of_its_watch(spark: FakeSystemd, look: Shown, first):
@@ -78,7 +78,8 @@ def test_start_reports_a_service_that_ended_and_was_started_again_between_two_lo
         (Shown("active", "running", SAYS_SERVING), "not_answering"),
         (Shown("active", "running", ""), "starting"),
         (Shown("active", "running", STARTING, answers=True), "serving"),
-        (Shown("active", "running", SETTLING), "settling"),
+        (Shown("activating", "start", SETTLING), "settling"),
+        (Shown("activating", "start", STARTING), "starting"),
         (Shown("activating", "auto-restart", TAKEN, restarts=1, exit_status=5, result="exit-code"), "restarting"),
     ],
 )

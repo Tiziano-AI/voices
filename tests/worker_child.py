@@ -1,8 +1,11 @@
 """Drive the real DGX Spark worker as the service will: a child started with `-I -B -S` in its own process group,
-its private root as working directory, frames on its stdin and its real stdout.
+its private root as working directory, frames on its stdin and its real stdout, and a descriptor open on its grant's
+`cgroup.procs`, through which it places itself before it says anything.
 
 The child runs on the interpreter running the tests, not the engine environment's CPython 3.14, and on the fake
-engines in `fakes/fake_engines.py` unless a test names the shipped `engines.py`.
+engines in `fakes/fake_engines.py` unless a test names the shipped `engines.py`. This Mac has no cgroups, so the
+child starts through `worker_launch.py`, which stands in for the kernel records the worker's confinement reads and
+then runs `main.py` unchanged; its `cgroup.procs` is a plain file beside the root.
 """
 
 import hashlib
@@ -24,6 +27,8 @@ from voices.spark_worker import protocol
 
 WORKER_DIR = Path(protocol.__file__).parent
 WORKER = WORKER_DIR / "main.py"
+LAUNCH = Path(__file__).with_name("worker_launch.py")
+CGROUP = "/user.slice/user-1001.slice/user@1001.service/app.slice/voices.service/worker-voices-0f1e2d3c"
 SHIPPED_ENGINES = WORKER_DIR / "engines.py"
 FAKE_ENGINES = Path(__file__).parent / "fakes" / "fake_engines.py"
 GRANT = "voices-0f1e2d3c-4b5a-4968-8778-695a4b3c2d1e"
@@ -123,21 +128,34 @@ class WorkerChild:
         plan: dict[str, Any] | None = None,
         flags: tuple[str, ...] = ("-I", "-B", "-S"),
         arguments: list[str] | None = None,
+        python: Path = Path(sys.executable),
+        procs_flags: int = os.O_WRONLY,
     ) -> None:
+        """Start the worker with ``arguments`` after ``main.py``, ``{fd}`` standing for the descriptor (by default
+        ``engines``, the descriptor and :data:`CGROUP`); ``procs_flags`` opens that descriptor."""
         if plan is not None:
             (root / "fake-engine.json").write_text(json.dumps(plan))
         self.root = root
         self.stderr_path = root.parent / "worker-stderr.log"
-        with self.stderr_path.open("wb") as stderr:
-            self.process = subprocess.Popen(
-                [sys.executable, *flags, str(WORKER), *([str(engines)] if arguments is None else arguments)],
-                cwd=root,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=stderr,
-                process_group=0,
-                env={},
-            )
+        self.procs = root.parent / "cgroup.procs"
+        self.procs.write_text("")
+        procs = os.open(self.procs, procs_flags | os.O_CLOEXEC)
+        given = [str(engines), "{fd}", CGROUP] if arguments is None else arguments
+        given = [argument.replace("{fd}", str(procs)) for argument in given]
+        try:
+            with self.stderr_path.open("wb") as stderr:
+                self.process = subprocess.Popen(
+                    [str(python), *flags, str(LAUNCH), str(self.procs), str(WORKER), *given],
+                    cwd=root,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=stderr,
+                    process_group=0,
+                    env={},
+                    pass_fds=(procs,),
+                )
+        finally:
+            os.close(procs)
         self._pending = b""
 
     def write(self, raw: bytes) -> None:
@@ -181,6 +199,10 @@ class WorkerChild:
     def open(self) -> dict[str, Any]:
         """Read hello, open the grant and return the checked `ready` event."""
         protocol.check_hello(self.frame())
+        return self.open_after_hello()
+
+    def open_after_hello(self) -> dict[str, Any]:
+        """Open the grant once hello was read and return the checked `ready` event."""
         self.send({"op": "open", "grant": GRANT})
         ready = protocol.check_open_answer(self.frame(), GRANT)
         assert ready["event"] == "ready", ready

@@ -10,9 +10,9 @@ import time
 import venv
 from pathlib import Path
 
-from worker_child import FAKE_ENGINES, GRANT, engine_log
+from worker_child import engine_log
 
-from voices.spark import worker_process
+from voices.spark_worker import protocol
 
 APPEND = "import os; os.write(os.open({log!r}, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), b'{what} ran\\n')\n"
 
@@ -28,26 +28,20 @@ def hostile_engine(tmp_path: Path) -> tuple[Path, Path, Path]:
     return environment / "bin" / "python", site, log
 
 
-def test_nothing_in_the_engines_site_packages_runs_before_open_and_all_of_it_runs_at_open(
-    tmp_path, worker_root, service_lock
-):
+def test_nothing_in_the_engines_site_packages_runs_before_open_and_all_of_it_runs_at_open(tmp_path, worker_root, spawn):
     python, site, log = hostile_engine(tmp_path)
-    with (tmp_path / "worker-stderr.log").open("ab") as stderr:
-        worker = worker_process.spawn(
-            python, worker_process.MAIN, FAKE_ENGINES, worker_root, service_lock.fileno(), stderr=stderr.fileno(),
-            grace=0.3,
-        )  # fmt: skip
-        try:
-            time.sleep(0.2)  # At the barrier: the interpreter has started, said hello and waits on its pipe.
-            assert worker.status is None
-            assert not log.exists(), log.read_text()
-            assert engine_log(worker_root) == []
+    child = spawn(python=python)
+    protocol.check_hello(child.frame())
+    time.sleep(0.2)  # At the barrier: the interpreter has started, said hello and waits on its pipe.
+    assert child.process.poll() is None
+    assert not log.exists(), log.read_text()
+    assert engine_log(worker_root) == []
 
-            ready = worker.open(GRANT)
+    ready = child.open_after_hello()
 
-            assert sorted(log.read_text().splitlines()) == ["pth ran", "site ran"]
-            assert ready["executable"] == str(python)
-            imported = engine_log(worker_root)[0]  # The engines module ran after site, with its packages in reach.
-            assert imported["origins"]["sitecustomize"] == str(site / "sitecustomize.py")
-        finally:
-            worker.stop(time.monotonic() + 5)
+    assert sorted(log.read_text().splitlines()) == ["pth ran", "site ran"]
+    assert ready["executable"] == str(python)
+    imported = engine_log(worker_root)[0]  # The engines module ran after site, with its packages in reach.
+    assert imported["origins"]["sitecustomize"] == str(site / "sitecustomize.py")
+    child.close_input()
+    assert child.finish() == 0

@@ -23,7 +23,7 @@ ever happens, so a stopped service is in one of two :class:`Stopped` states.
 import os
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Final
 
 from voices.domain.errors import VoicesError
@@ -57,10 +57,12 @@ class Settled:
 @dataclass(frozen=True, slots=True)
 class Kept:
     """The grant stays recorded, and may still be held: ``reason`` is what was not proved, or what the host answered.
-    ``grant`` is None when the record itself cannot be read."""
+    ``grant`` is None when the record itself cannot be read. ``error`` is the state or record error behind it, when
+    one is, so a start can tell state no restart cures from state it could not use for now."""
 
     grant: str | None
     reason: str
+    error: Exception | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,7 +131,7 @@ def settle_at_start(
         state.prepare()
         lock = ServiceLock.try_take(state)
     except (VoicesError, OSError) as error:
-        return Kept(None, str(error))
+        return Kept(None, str(error), error)
     if lock is None:
         return Kept(_recorded_grant(state), "a process of an earlier start of the service still holds its lock")
     try:
@@ -138,7 +140,7 @@ def settle_at_start(
             kernel, store, cli, clock() + within, own, kill=False, require_census=True, clock=clock, sleep=sleep
         )
     except (VoicesError, OSError) as error:
-        outcome = Kept(_recorded_grant(state), str(error))
+        outcome = Kept(_recorded_grant(state), str(error), error)
     except BaseException:
         lock.close()
         raise

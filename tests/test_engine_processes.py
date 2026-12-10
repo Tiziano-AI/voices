@@ -10,8 +10,8 @@ from base64 import urlsafe_b64encode
 from pathlib import Path
 
 import pytest
+from custody_lane_rig import alive, eventually
 from fakes.engine_installer import tree
-from spark_lane_rig import alive, eventually
 
 from voices.domain.errors import EngineInstallError
 from voices.spark import engine_env, engine_install

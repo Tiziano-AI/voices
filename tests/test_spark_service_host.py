@@ -9,18 +9,30 @@ import stat
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from datetime import UTC, datetime
+from pathlib import Path
 
+import pytest
+from custody_lane_rig import LaneRig, alive
+from custody_tree import BOOT
 from fakes import fake_gpu_slot
 from fastapi.testclient import TestClient
-from spark_lane_rig import BOOT, Rig, alive, eventually
-from spark_service_rig import Service, design, record_grant, studio
+from spark_service_rig import Service, design, record_grant, service_rig, studio
 
+from voices.domain.errors import EXIT_RETRY, SparkStateUnavailableError
 from voices.spark.grant import new_grant
 from voices.spark.slot_cli import run_command
 
 
-def test_34_a_host_before_revision_3_fails_jobs_with_its_words_and_keeps_the_grant_it_cannot_settle(rig: Rig):
+@pytest.fixture
+def rig(tmp_path: Path) -> Iterator[LaneRig]:
+    built = service_rig(tmp_path)
+    yield built
+    built.close()
+
+
+def test_34_a_host_before_revision_3_fails_jobs_with_its_words_and_keeps_the_grant_it_cannot_settle(rig: LaneRig):
     rig.host.change(revision=2)
     jobs: list[dict[str, object]] = []
     service = Service(rig, studio(lambda client: jobs.append(design(client))))
@@ -31,29 +43,28 @@ def test_34_a_host_before_revision_3_fails_jobs_with_its_words_and_keeps_the_gra
     assert job["state"] == "failed"
     assert fake_gpu_slot.OLDER_HOST in json.dumps(job)
     assert rig.recorded()  # Its release cannot be confirmed by this host, so the record stays for an operator.
-    assert rig.engine_events() == []  # No worker was ever started.
+    assert rig.spawned == []  # No worker was ever started.
 
 
-def test_34_a_grant_recorded_before_a_host_went_back_to_revision_2_keeps_the_service_settling_never_listening(
-    rig: Rig,
+def test_34_a_grant_recorded_before_a_host_went_back_to_revision_2_is_kept_and_the_start_exits_75_never_listening(
+    rig: LaneRig,
 ):
     record_grant(rig)
     rig.host.change(revision=2)
     listened: list[str] = []
     service = Service(rig, studio(lambda _client: None, listened))
-    rig.clock.real.add("voices-service")  # Its release cadence waits in real time, so the stop ends it.
-    service.start()
-    eventually(lambda: service.stages.count("settling") >= 2)
 
-    service.stop.set()
+    with pytest.raises(SparkStateUnavailableError) as kept:
+        service.run(settle_within=6.0)  # Room for one ask of the host and its answer.
 
-    assert service.join() == 0
+    assert kept.value.exit_code == EXIT_RETRY
     assert listened == [] and rig.recorded()
-    assert fake_gpu_slot.OLDER_HOST in service.said[1][1]  # Each try says why, in the host's words.
-    assert {call["operation"] for call in rig.calls()} == {"release"}
+    assert service.stages == ["settling", "stopping"]
+    assert fake_gpu_slot.OLDER_HOST in service.said[-1][1]  # It says why, in the host's words.
+    assert set(rig.calls()[1:]) == {"release"}
 
 
-def test_35_nothing_is_kept_beside_spark_and_both_folders_stay_private(rig: Rig):
+def test_35_nothing_is_kept_beside_spark_and_both_folders_stay_private(rig: LaneRig):
     jobs: list[dict[str, object]] = []
     assert Service(rig, studio(lambda client: jobs.append(design(client)))).run() == 0
 
@@ -62,22 +73,23 @@ def test_35_nothing_is_kept_beside_spark_and_both_folders_stay_private(rig: Rig)
     assert os.listdir(root) == ["spark"]  # Never `compute/`, which the host's legacy check reads.
     assert stat.S_IMODE(root.stat().st_mode) == 0o700
     assert stat.S_IMODE((root / "spark").stat().st_mode) == 0o700
-    assert sorted(os.listdir(root / "spark")) == ["jobs", "model.lock", "worker"]
+    assert sorted(os.listdir(root / "spark")) == ["grant.json", "jobs", "model.lock", "worker"]
 
 
-def test_36_the_host_command_runs_with_no_shell_and_the_worker_is_the_services_own_child(rig: Rig):
+def test_36_the_host_command_runs_with_no_shell_and_the_worker_is_the_services_own_child(rig: LaneRig):
     lineage: list[tuple[int, int]] = []
 
     def script(client: TestClient) -> None:
         job = design(client)
         assert job["state"] == "done", job
-        (worker,) = rig.worker_pids()
+        (worker,) = rig.spawned
         lineage.append((worker, os.getpid()))
 
     assert Service(rig, studio(script)).run(run=run_command) == 0
 
-    calls = rig.calls()
-    assert [call["operation"] for call in calls][:2] == ["reserve", "bind"]
+    calls = rig.host.calls()
+    operations = [call["operation"] for call in calls]
+    assert operations.index("reserve") < operations.index("bind")
     for call in calls:  # The host's own check: `python3 -B serve.py`, called by the service itself, no shell.
         assert call["options"] == ["-B"] and call["parent"] == os.getpid() and call["args"][0] == "gpu-slot"
     bind = next(call for call in calls if call["operation"] == "bind")
@@ -86,8 +98,8 @@ def test_36_the_host_command_runs_with_no_shell_and_the_worker_is_the_services_o
     assert str(worker) in bind["args"] and str(service) in bind["args"]
 
 
-def test_37_the_process_an_old_record_names_is_never_signalled(rig: Rig):
-    log = rig.tmp_path / "signals.log"
+def test_37_the_process_an_old_record_names_is_never_signalled(rig: LaneRig):
+    log = rig.plan_path.parent / "signals.log"
     catcher = (
         "import signal, sys, time\n"
         "def caught(number, _frame):\n"

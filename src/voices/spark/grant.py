@@ -1,28 +1,27 @@
-"""The DGX Spark service's GPU-slot grant: recorded before the host is asked, kept until confirmed released.
+"""The DGX Spark service's private state, its lock and its GPU-slot grant record, as every reader sees them.
 
 One grant is one worker's whole life (``voices-<uuid4>``). Holding the service lock, the service writes
 ``spark/grant.json`` under ``~/.local/state/voices`` (0700, outside ``compute/``) before its first ``reserve`` and
-removes it only after ``released`` for that grant. Unreadable records are refused and left untouched.
+removes it only after ``released`` for that grant (:mod:`voices.spark.custody.grant_store` writes and removes it;
+:mod:`voices.spark.custody.settle` settles what a stopped service left). Unreadable records are refused and left
+untouched.
 """
 
 import errno
 import fcntl
-import json
 import os
 import re
 import stat
-import threading
-import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
-from typing import Final, Literal
+from typing import Final
 
-from voices.domain.errors import GrantRecordError, GrantUnsettledError, SparkStateError, SparkStateUnavailableError
-from voices.spark.slot_cli import GRANT, MAX_PID, Released, SlotCli, SlotUncertain, Wait, json_line
+from voices.domain.errors import GrantRecordError, SparkStateError, SparkStateUnavailableError
+from voices.spark.slot_cli import GRANT, MAX_PID, json_line
 from voices.store import durable
 
 STATE_ROOT: Final = Path("~/.local/state/voices")
@@ -31,14 +30,11 @@ RECORD: Final = "grant.json"
 RECORD_NEW: Final = ".grant.json.new"
 LOCK: Final = "model.lock"
 SCHEMA: Final = 1
-SETTLE_INTERVAL: Final = 0.25
-LOCK_EVERY: Final = 1.0
 MAX_RECORD_BYTES: Final = 4096
 BOOT_ID: Final = Path("/proc/sys/kernel/random/boot_id")
 _BOOT: Final = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _KEYS: Final = frozenset(("schema", "grant", "recorded_at", "boot_id", "service_pid"))
 _READ_FLAGS: Final = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-_UNSETTLED: Final = "A GPU-slot grant is still recorded; it must be settled before another is recorded."
 # What an OS error says about a path that no later try changes: a link, not a directory or file of the kind needed,
 # or not this user's to use.
 _LASTING: Final = frozenset((errno.ELOOP, errno.ENOTDIR, errno.EISDIR, errno.EEXIST, errno.EACCES, errno.EPERM))
@@ -52,10 +48,6 @@ def new_grant() -> str:
 def linux_boot_id() -> str:
     """This boot's id, as the Linux kernel gives it."""
     return BOOT_ID.read_text(encoding="ascii").strip()
-
-
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
 
 
 def lasting(error: OSError) -> bool:
@@ -117,7 +109,8 @@ class ServiceLock:
     """The per-user service lock, ``spark/model.lock``.
 
     The service takes it before it reads or writes a grant and keeps it. Its worker inherits the descriptor, so the
-    lock stays taken until every process of that service is gone, and only then can a new service settle.
+    lock stays taken until every process of that service is gone; whoever settles a stopped service's grant takes
+    it first.
     """
 
     def __init__(self, fd: int) -> None:
@@ -161,15 +154,6 @@ class ServiceLock:
             raise
         return cls(fd)
 
-    @classmethod
-    def take(cls, state: SparkState, stop: threading.Event, *, every: float = LOCK_EVERY) -> "ServiceLock | None":
-        """Take the lock once every process of an earlier service, its worker included, has let it go: try every
-        ``every`` seconds and never signal anyone. None if ``stop`` is set first."""
-        while (lock := cls.try_take(state)) is None:
-            if stop.wait(every):
-                return None
-        return lock
-
     @property
     def held(self) -> bool:
         return self._fd is not None
@@ -185,97 +169,6 @@ class ServiceLock:
         fd, self._fd = self._fd, None
         if fd is not None:
             os.close(fd)
-
-
-class Grants:
-    """The service's grant record and its settlement, used only while ``lock`` is held."""
-
-    def __init__(
-        self,
-        state: SparkState,
-        lock: ServiceLock,
-        cli: SlotCli,
-        *,
-        now: Callable[[], datetime] = _utc_now,
-        boot_id: Callable[[], str] = linux_boot_id,
-        clock: Callable[[], float] = time.monotonic,
-        sleep: Callable[[float], None] = time.sleep,
-    ) -> None:
-        self._state = state
-        self._lock = lock
-        self._cli = cli
-        self._now = now
-        self._boot_id = boot_id
-        self._clock = clock
-        self._sleep = sleep
-
-    def recorded(self) -> GrantRecord | None:
-        """The recorded grant, or None. Raise :class:`GrantRecordError` for a record that does not read whole."""
-        with self._directory() as spark_fd:
-            return _read(spark_fd, self._state.spark / RECORD)
-
-    def record(self) -> GrantRecord:
-        """Record a new grant and return it once it is durable: a whole new private file, flushed, linked into place
-        without replacing a record, and the folder flushed. Ask the host with it only after this returns."""
-        record = GrantRecord(new_grant(), self._now(), self._boot_id(), os.getpid())
-        data = _encode(record)
-        with self._directory() as spark_fd:
-            if durable.entry(spark_fd, RECORD) is not None:
-                raise GrantUnsettledError(_UNSETTLED)
-            if durable.entry(spark_fd, RECORD_NEW) is not None:
-                durable.unlink(spark_fd, RECORD_NEW)  # Left by a crash before it was linked, or after.
-            durable.write_file(spark_fd, RECORD_NEW, data, 0o600)
-            durable.sync_file(spark_fd, RECORD_NEW)
-            try:
-                durable.link(spark_fd, RECORD_NEW, RECORD)
-            except FileExistsError as exc:
-                durable.unlink(spark_fd, RECORD_NEW)
-                raise GrantUnsettledError(_UNSETTLED) from exc
-            durable.unlink(spark_fd, RECORD_NEW)
-            durable.sync_directory(spark_fd)
-        return record
-
-    def settle(
-        self, record: GrantRecord, within: float, *, interval: float = SETTLE_INTERVAL
-    ) -> Released | Wait | SlotUncertain:
-        """Release ``record``'s grant until the host answers ``released``, then remove the record.
-
-        At least one release is sent; another follows ``interval`` seconds later only if it can end, at the client's
-        timeout, within ``within`` seconds of the start. Unless the host answered ``released``, the record stays and
-        the last answer is returned. The caller has reaped any worker it started under this grant.
-        """
-        self._require_lock()
-        deadline = self._clock() + within
-        while True:
-            answer = self._cli.release(record.grant)
-            if isinstance(answer, Released):
-                self._remove(record)
-                return answer
-            if self._clock() + interval + self._cli.timeout > deadline:
-                return answer
-            self._sleep(interval)
-
-    def _remove(self, record: GrantRecord) -> None:
-        with self._directory() as spark_fd:
-            on_disk = _read(spark_fd, self._state.spark / RECORD)
-            if on_disk is None:
-                return
-            if on_disk != record:
-                raise GrantRecordError(
-                    f"{self._state.spark / RECORD} no longer holds {record.grant}; it is left as it is."
-                )
-            durable.unlink(spark_fd, RECORD)
-            durable.sync_directory(spark_fd)
-
-    @contextmanager
-    def _directory(self) -> Iterator[int]:
-        self._require_lock()
-        with self._state.directory() as spark_fd:
-            yield spark_fd
-
-    def _require_lock(self) -> None:
-        if not self._lock.held:
-            raise RuntimeError("The grant record is used and settled only while the service lock is held.")
 
 
 def spark_missing(state: SparkState) -> bool:
@@ -311,36 +204,6 @@ def peek(state: SparkState) -> GrantRecord | None:
         return _read(spark_fd, state.spark / RECORD)
 
 
-StopSettle = Literal["lock_held", "nothing_recorded", "released", "kept"]
-
-
-def settle_after_stop(
-    state: SparkState,
-    cli: SlotCli,
-    within: float,
-    *,
-    clock: Callable[[], float] = time.monotonic,
-    sleep: Callable[[float], None] = time.sleep,
-) -> tuple[StopSettle, Released | Wait | SlotUncertain | None]:
-    """Settle what a stopped service left: nothing while its lock is taken (the service, or a worker it left, still
-    runs); otherwise release the recorded grant every ``SETTLE_INTERVAL`` seconds until the host confirms, within
-    ``within`` seconds, and keep the record unless it does. Returns what happened and the host's last answer."""
-    if spark_missing(state):
-        return "nothing_recorded", None  # Verified ENOENT: no service ever ran here; nothing is created.
-    lock = ServiceLock.try_take(state)
-    if lock is None:
-        return "lock_held", None
-    try:
-        grants = Grants(state, lock, cli, clock=clock, sleep=sleep)
-        record = grants.recorded()
-        if record is None:
-            return "nothing_recorded", None
-        answer = grants.settle(record, within)
-        return ("released" if isinstance(answer, Released) else "kept"), answer
-    finally:
-        lock.close()
-
-
 @contextmanager
 def _private(path: Path, parent_fd: int | None) -> Iterator[int]:
     try:
@@ -371,19 +234,6 @@ def _make_private(parent_fd: int, name: str) -> None:
     finally:
         os.close(fd)
     durable.sync_directory(parent_fd)
-
-
-def _encode(record: GrantRecord) -> bytes:
-    if not GRANT.fullmatch(record.grant) or not _BOOT.fullmatch(record.boot_id) or record.recorded_at.tzinfo is None:
-        raise ValueError(f"not a recordable grant: {record}")
-    doc: dict[str, object] = {
-        "schema": SCHEMA,
-        "grant": record.grant,
-        "recorded_at": record.recorded_at.isoformat(),
-        "boot_id": record.boot_id,
-        "service_pid": record.service_pid,
-    }
-    return (json.dumps(doc) + "\n").encode()
 
 
 def _read(spark_fd: int, path: Path) -> GrantRecord | None:

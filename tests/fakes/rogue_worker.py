@@ -1,19 +1,14 @@
 """A DGX Spark worker that misbehaves on purpose, to test the service's side of the protocol against real processes.
 
-The service starts it exactly as it starts `main.py`: `<python> -I -B -S rogue_worker.py <engines.py>` in the worker's
-root. It ignores the engines module, speaks protocol v1 frames on its real stdout and does what `rogue-worker.json`
-in its root says, so a test can make it break the protocol in ways the real worker never does. At start it writes
-`rogue-start.json` (its process ids, environment and open descriptors, before it opens anything itself); it appends
-every line it reads after `open` to `rogue-requests.log`, and writes `rogue-stray.done` once a late stray line is out.
+The service starts it exactly as it starts `main.py`: `<python> -I -B -S rogue_worker.py <engines.py> <procs-fd>
+<cgroup>` in the worker's root. It ignores the engines module and its cgroup, speaks protocol v1 frames on its real
+stdout and does what `rogue-worker.json` in its root says, so a test can make it break the protocol in ways the real
+worker never does. At start it writes `rogue-start.json` (its arguments, process ids, environment and open
+descriptors, before it opens anything itself); it appends every line it reads after `open` to `rogue-requests.log`,
+and writes `rogue-stray.done` once a late stray line is out.
 
 Plan keys, all optional:
 
-- `ignore_term`: ignore SIGTERM from the start, so only SIGKILL ends it.
-- `child`: before its hello, start a child that stays in its process group, ignores SIGTERM, holds an exclusive
-  lock on `rogue-child.lock` for as long as it lives and writes `rogue-child.json` (its pid and group) once it has
-  the lock; it ends by itself after `CHILD_LIFETIME` seconds, so a service that fails to end it leaks it only that
-  long. `keeps_pipes` keeps the worker's frame pipes open, as a forked engine helper would; `closes_pipes` closes
-  them, as a helper started with only its own descriptors would.
 - `hello`: `ok`, `wrong_pid`, `wrong_pgid`, `twice`, `noise_first` (a line that is not a frame, then hello),
   `silent` (say nothing and wait), `{"raw": <hex>}` (exactly those bytes, then wait) or an integer: exit with that
   status first.
@@ -29,10 +24,8 @@ Plan keys, all optional:
 An `ok` answer is a valid result of a `load`, the one request these tests send.
 """
 
-import fcntl
 import json
 import os
-import signal
 import stat
 import sys
 import time
@@ -41,7 +34,6 @@ from pathlib import Path
 GRANT_ELSEWHERE = "voices-00000000-0000-4000-8000-000000000000"
 PLAN_FILE = Path("rogue-worker.json")
 PLAN: dict[str, object] = json.loads(PLAN_FILE.read_text()) if PLAN_FILE.exists() else {}
-CHILD_LIFETIME = 20.0
 
 
 def _descriptors() -> list[list[object]]:
@@ -70,23 +62,6 @@ def _send(frame: dict[str, object] | bytes) -> None:
 def _forever() -> None:
     while True:
         time.sleep(60)
-
-
-def _child(kind: object) -> None:
-    """Start the plan's child in this process group and return once it holds its lock."""
-    if os.fork() == 0:
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        if kind == "closes_pipes":
-            for fd in (0, 1):
-                os.close(fd)
-        lock = os.open("rogue-child.lock", os.O_RDWR | os.O_CREAT, 0o600)
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        Path("rogue-child.part").write_text(json.dumps({"pid": os.getpid(), "pgid": os.getpgid(0)}))
-        os.rename("rogue-child.part", "rogue-child.json")
-        time.sleep(CHILD_LIFETIME)
-        os._exit(0)
-    while not Path("rogue-child.json").exists():
-        time.sleep(0.005)
 
 
 def _hello() -> None:
@@ -161,12 +136,9 @@ def _answer(behaviour: object, request: dict[str, object]) -> None:
 
 
 def main() -> None:
-    if PLAN.get("ignore_term"):
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    start = {"pid": os.getpid(), "pgid": os.getpgid(0), "ppid": os.getppid(), "fds": _descriptors()}
+    start = {"argv": sys.argv[1:], "pid": os.getpid(), "pgid": os.getpgid(0), "ppid": os.getppid()}
+    start["fds"] = _descriptors()
     Path("rogue-start.json").write_text(json.dumps({**start, "environ": dict(os.environ)}))
-    if "child" in PLAN:
-        _child(PLAN["child"])
     _hello()
     opening = sys.stdin.buffer.readline()
     if not opening:

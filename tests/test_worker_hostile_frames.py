@@ -6,18 +6,16 @@ or `AttributeError` past the protocol: on the service's side such an exception w
 exchange that never ended it, and in the worker it would exit 1 without the `bad_frame` that says why.
 """
 
-import json
 import struct
-from pathlib import Path
 from typing import Any
 
 import pytest
+from custody_lane_rig import LaneRig
 from worker_child import GRANT, load
 
-from voices.domain.errors import WorkerGoneError
+from voices.spark.custody.worker_pipe import PipeEnded
 from voices.spark_worker import protocol
 
-ROGUE = Path(__file__).parent / "fakes" / "rogue_worker.py"
 DEEP_LIST = b'{"id":' + b"[" * 400_000 + b"]" * 400_000 + b"}\n"
 HOSTILE_LINES = {
     "nesting past the stack": DEEP_LIST,
@@ -126,17 +124,6 @@ WORKER_LINES = {name: HOSTILE_LINES[name] for name in (
 )}  # fmt: skip
 
 
-@pytest.fixture
-def rogue(start_worker, worker_root):
-    """Start `fakes/rogue_worker.py` as the service starts a worker, doing what ``plan`` says."""
-
-    def start(plan: dict[str, Any], **options: Any):
-        (worker_root / "rogue-worker.json").write_text(json.dumps(plan))
-        return start_worker(main=ROGUE, **options)
-
-    return start
-
-
 @pytest.mark.parametrize("line", WORKER_LINES.values(), ids=WORKER_LINES.keys())
 def test_a_worker_sent_a_hostile_line_says_bad_frame_and_exits_3(spawn, line):
     child = spawn()
@@ -149,20 +136,21 @@ def test_a_worker_sent_a_hostile_line_says_bad_frame_and_exits_3(spawn, line):
 
 
 @pytest.mark.parametrize("line", WORKER_LINES.values(), ids=WORKER_LINES.keys())
-def test_a_hostile_answer_ends_the_worker_on_the_services_side_as_a_broken_protocol(rogue, tmp_path, line):
-    worker = rogue({"replies": [{"raw": line.hex()}]})
-    worker.open(GRANT)
-    with pytest.raises(WorkerGoneError) as gone:
-        worker.request({key: value for key, value in load(1, tmp_path, "asr").items() if key != "id"}, 5)
-    assert gone.value.ending == "broke_protocol"
-    assert "sent something that is not a valid answer" in str(gone.value)
-    assert worker.status is not None  # Reaped: nothing of it is left running.
+def test_a_hostile_answer_ends_the_exchange_on_the_services_side_as_no_valid_answer(rogue, rogue_rig: LaneRig, line):
+    pipe = rogue({"replies": [{"raw": line.hex()}]})
+    pipe.hello(10)
+    pipe.open(GRANT, 10)
+    request = {key: value for key, value in load(1, rogue_rig.root.parent, "asr").items() if key != "id"}
+    with pytest.raises(PipeEnded) as ended:
+        pipe.request(request, 5)
+    assert "sent something that is not a valid answer" in ended.value.reason
 
 
-def test_a_hostile_hello_ends_the_worker_before_spawn_returns(rogue):
-    with pytest.raises(WorkerGoneError) as gone:
-        rogue({"hello": {"raw": DEEP_LIST.hex()}})
-    assert gone.value.ending == "broke_protocol" and gone.value.status is not None
+def test_a_hostile_hello_is_not_believed(rogue):
+    pipe = rogue({"hello": {"raw": DEEP_LIST.hex()}})
+    with pytest.raises(PipeEnded) as ended:
+        pipe.hello(10)
+    assert "sent something that is not a valid answer" in ended.value.reason and pipe.introduced is None
 
 
 def test_malformed_reply_request_and_oversized_int_encode_raise_frame_error():

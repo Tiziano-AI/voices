@@ -11,14 +11,16 @@ import errno
 import fcntl as real_fcntl
 import os
 import stat
+from collections.abc import Iterator
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from custody_lane_rig import LaneRig
 from spark_cli_rig import said
-from spark_lane_rig import Rig
-from spark_service_rig import Service, places, record_grant, studio
+from spark_service_rig import Service, places, record_grant, service_rig, studio
 
 from voices import cli_service
 from voices.domain.errors import EXIT_REFUSED, EXIT_RETRY, ServiceRefusedError, SparkStateUnavailableError
@@ -52,6 +54,13 @@ class FaultyOs:
                                found.st_gid, found.st_size, 0, 0, 0))  # fmt: skip
 
 
+@pytest.fixture
+def rig(tmp_path: Path) -> Iterator[LaneRig]:
+    built = service_rig(tmp_path)
+    yield built
+    built.close()
+
+
 def refused(service: Service, **changes: Any) -> str:
     with pytest.raises(ServiceRefusedError) as raised:
         service.run(**changes)
@@ -68,8 +77,8 @@ def again(service: Service, **changes: Any) -> str:
     return str(raised.value)
 
 
-def test_a_state_root_the_service_has_no_permission_to_make_is_refused(rig: Rig):
-    parent = rig.tmp_path / "locked"
+def test_a_state_root_the_service_has_no_permission_to_make_is_refused(rig: LaneRig):
+    parent = rig.plan_path.parent / "locked"
     parent.mkdir(mode=0o500)
     try:
         words = refused(Service(rig, studio(lambda _client: None)), where=replace(places(rig), state=parent / "s"))
@@ -78,16 +87,17 @@ def test_a_state_root_the_service_has_no_permission_to_make_is_refused(rig: Rig)
     assert "Permission denied" in words and not (parent / "s").exists()
 
 
-def test_a_state_folder_of_another_user_is_refused(rig: Rig, monkeypatch):
+def test_a_state_folder_of_another_user_is_refused(rig: LaneRig, monkeypatch):
     monkeypatch.setattr(grant, "os", FaultyOs(uid=os.getuid() + 1))  # Every folder is now someone else's.
     assert "must be this user's private directory" in refused(Service(rig, studio(lambda _client: None)))
 
 
 @pytest.mark.parametrize("planted", ["link", "directory", "fifo", "another user's"])
-def test_a_service_lock_that_is_not_this_users_regular_file_is_refused_and_left(rig: Rig, monkeypatch, planted):
+def test_a_service_lock_that_is_not_this_users_regular_file_is_refused_and_left(rig: LaneRig, monkeypatch, planted):
     lock = rig.state.spark / grant.LOCK
+    lock.unlink()  # The rig's, made before the test planted its own.
     if planted == "link":
-        lock.symlink_to(rig.tmp_path / "elsewhere.lock")
+        lock.symlink_to(rig.plan_path.parent / "elsewhere.lock")
     elif planted == "directory":
         lock.mkdir()
     elif planted == "fifo":
@@ -98,20 +108,20 @@ def test_a_service_lock_that_is_not_this_users_regular_file_is_refused_and_left(
     words = refused(Service(rig, studio(lambda _client: None)))
     assert str(lock) in words and rig.calls() == []
     if planted == "link":
-        assert lock.is_symlink() and not (rig.tmp_path / "elsewhere.lock").exists()
+        assert lock.is_symlink() and not (rig.plan_path.parent / "elsewhere.lock").exists()
 
 
-def test_a_full_disk_while_the_state_folder_is_made_exits_75(rig: Rig, monkeypatch):
+def test_a_full_disk_while_the_state_folder_is_made_exits_75(rig: LaneRig, monkeypatch):
     def full(_dir_fd: int, _name: str, _mode: int) -> None:
         raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
 
-    where = replace(places(rig), state=rig.tmp_path / "new-state")
+    where = replace(places(rig), state=rig.plan_path.parent / "new-state")
     monkeypatch.setattr(durable, "make_directory", full)
     words = again(Service(rig, studio(lambda _client: None)), where=where)
     assert "No space left on device" in words and rig.calls() == []
 
 
-def test_an_io_error_opening_the_state_folder_exits_75(rig: Rig, monkeypatch):
+def test_an_io_error_opening_the_state_folder_exits_75(rig: LaneRig, monkeypatch):
     real = durable.open_directory
 
     def open_directory(name: Any, *, dir_fd: int | None = None) -> int:
@@ -124,7 +134,7 @@ def test_an_io_error_opening_the_state_folder_exits_75(rig: Rig, monkeypatch):
 
 
 @pytest.mark.parametrize(("where", "code"), [("open", errno.EIO), ("flock", errno.ENOLCK)])
-def test_a_lock_the_kernel_cannot_give_for_now_exits_75(rig: Rig, monkeypatch, where, code):
+def test_a_lock_the_kernel_cannot_give_for_now_exits_75(rig: LaneRig, monkeypatch, where, code):
     if where == "open":
 
         def open_lock(_dir_fd: int, _name: str) -> int:
@@ -141,19 +151,19 @@ def test_a_lock_the_kernel_cannot_give_for_now_exits_75(rig: Rig, monkeypatch, w
     assert os.strerror(code) in again(Service(rig, studio(lambda _client: None)))
 
 
-def test_a_grant_record_an_io_error_keeps_from_being_read_exits_75_and_is_kept(rig: Rig, monkeypatch):
+def test_a_grant_record_an_io_error_keeps_from_being_read_exits_75_and_is_kept(rig: LaneRig, monkeypatch):
     old = record_grant(rig)
     monkeypatch.setattr(grant, "os", FaultyOs(fail={grant.RECORD: errno.EIO}))
     assert "cannot be opened: Input/output error" in again(Service(rig, studio(lambda _client: None)))
     monkeypatch.undo()
-    assert old in (rig.state.spark / grant.RECORD).read_text() and rig.calls() == []
+    assert old in (rig.state.spark / grant.RECORD).read_text() and rig.calls() == ["reserve"]
 
 
 @pytest.mark.parametrize("record", ["link", "no permission"])
-def test_a_grant_record_that_is_a_link_or_unreadable_is_refused(rig: Rig, record):
+def test_a_grant_record_that_is_a_link_or_unreadable_is_refused(rig: LaneRig, record):
     path = rig.state.spark / grant.RECORD
     if record == "link":
-        path.symlink_to(rig.tmp_path / "elsewhere.json")
+        path.symlink_to(rig.plan_path.parent / "elsewhere.json")
     else:
         record_grant(rig)
         path.chmod(0o000)
@@ -174,11 +184,12 @@ def test_serve_on_a_machine_that_is_no_spark_is_refused_with_78(monkeypatch, hom
     assert status == EXIT_REFUSED, lines
 
 
-def test_unix_socket_at_service_lock_is_refused_with_78(rig: Rig, monkeypatch):
+def test_unix_socket_at_service_lock_is_refused_with_78(rig: LaneRig, monkeypatch):
     import socket
 
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
+        (rig.state.spark / grant.LOCK).unlink()
         with monkeypatch.context() as mp:
             mp.chdir(rig.state.spark)
             sock.bind(grant.LOCK)
@@ -187,7 +198,7 @@ def test_unix_socket_at_service_lock_is_refused_with_78(rig: Rig, monkeypatch):
         sock.close()
 
 
-def test_grant_record_read_io_error_exits_75(rig: Rig, monkeypatch):
+def test_grant_record_read_io_error_exits_75(rig: LaneRig, monkeypatch):
     record_grant(rig)
     record_ino = (rig.state.spark / grant.RECORD).stat().st_ino
     real_read = os.read
@@ -201,7 +212,7 @@ def test_grant_record_read_io_error_exits_75(rig: Rig, monkeypatch):
     assert "cannot be read: Input/output error" in again(Service(rig, studio(lambda _client: None)))
 
 
-def test_checkpoint_stat_io_error_exits_75(rig: Rig, monkeypatch):
+def test_checkpoint_stat_io_error_exits_75(rig: LaneRig, monkeypatch):
     from voices import checkpoints
 
     real_stat = os.stat
@@ -215,9 +226,7 @@ def test_checkpoint_stat_io_error_exits_75(rig: Rig, monkeypatch):
     assert "Input/output error" in again(Service(rig, studio(lambda _client: None)))
 
 
-def test_tree_cache_read_io_error_exits_75(rig: Rig, monkeypatch):
-    from pathlib import Path
-
+def test_tree_cache_read_io_error_exits_75(rig: LaneRig, monkeypatch):
     real_read_bytes = Path.read_bytes
 
     def failing_read_bytes(self: Path) -> bytes:
@@ -229,7 +238,7 @@ def test_tree_cache_read_io_error_exits_75(rig: Rig, monkeypatch):
     assert "Input/output error" in again(Service(rig, studio(lambda _client: None)))
 
 
-def test_lock_entry_inspection_io_error_exits_75(rig: Rig, monkeypatch):
+def test_lock_entry_inspection_io_error_exits_75(rig: LaneRig, monkeypatch):
     real_entry = grant.durable.entry
 
     def failing_entry(folder: int, name: str):

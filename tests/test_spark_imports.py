@@ -18,8 +18,6 @@ import pytest
 from fakes.engine_installer import installed_engine
 from helpers import runtime_closure
 
-from voices.spark.engine_env import INSTALL
-
 APPLE_AND_ENGINE = frozenset({"mlx", "mlx-audio", "mlx-metal", "transformers", "torch"})
 
 ABSENT_ON_SPARK = r"""
@@ -174,18 +172,18 @@ home.platform = SimpleNamespace(machine=lambda: "aarch64")
 """
 
 
-def test_voices_serve_refuses_what_a_restart_cannot_cure_with_exit_status_78(tmp_path):
-    """The real command, entry point and exit path: no speech engine environment is installed in this home."""
+def test_voices_serve_anywhere_but_as_its_units_main_process_is_refused_with_78_and_touches_nothing(tmp_path):
+    """The real command, entry point and exit path, run from a terminal: this machine has no cgroup2 mount where
+    the unit's place would be, so the service refuses before it takes its lock or makes its state folder."""
     home_dir = tmp_path / "home"
     home_dir.mkdir()
     script = SPARK_HOME + "from voices.cli_entrypoint import main\nsys.argv = ['voices', 'serve']\nmain()\n"
     result = _run_on_spark(script, cwd=tmp_path, home=home_dir)
     assert result.returncode == 78, result.stderr
-    assert "The speech engine is not installed: " in result.stderr
-    assert f"`{INSTALL}` installs it, offline." in result.stderr
-    assert result.stderr.splitlines()[0].startswith("starting: ")
-    state = home_dir / ".local/state/voices"
-    assert os.listdir(state) == ["spark"] and (state.stat().st_mode & 0o777) == 0o700
+    lines = result.stderr.splitlines()
+    assert lines[0].startswith("settling: ") and lines[1].startswith("refused: `voices serve` runs on the DGX Spark")
+    assert "Start the service with `voices service start`." in result.stderr
+    assert os.listdir(home_dir) == []
 
 
 def test_the_whole_start_runs_without_torch_or_the_macs_packages(tmp_path):
@@ -194,16 +192,22 @@ def test_the_whole_start_runs_without_torch_or_the_macs_packages(tmp_path):
     result = _run_on_spark(
         SPARK_HOME
         + """
+import os
 import threading
 from pathlib import Path
 from fastapi.testclient import TestClient
 from voices.catalog import SPARK
 from voices.spark.places import SparkPlaces
+from voices.spark.custody.systemd import UnitFacts
+from voices.spark.lane_setup import ENGINES, MAIN
 from voices.spark.service import ServiceParts, run_service
-from voices.spark.worker_process import ENGINES, MAIN
 tmp = Path(sys.argv[2])
 sys.path.append(sys.argv[3])
+from custody_tree import Tree
 from fakes import hub
+tree = Tree(tmp / "tree")
+tree.cgroup("service", os.getpid())
+tree.process("self", "service")
 for pin in SPARK.pins.values():
     hub.whole(tmp / "hub", pin)
 (tmp / "web").mkdir()
@@ -220,7 +224,11 @@ def listen(app, port, stop, serving, stopping):
         seen.append(client.get("/api/service").json()["home"])
         seen.append(client.get("/api/ui-config").json()["base_model_id"])
     return True
-parts = ServiceParts(say=lambda stage, text: said.append(stage), listen=listen, which=lambda name: "/usr/bin/ffmpeg")
+parts = ServiceParts(
+    say=lambda stage, text: said.append(stage), listen=listen, notify=lambda state: True, kernel=tree.kernel,
+    environ={"SYSTEMD_EXEC_PID": str(os.getpid()), "INVOCATION_ID": "f" * 32},
+    facts=lambda: UnitFacts(os.getpid(), None, "f" * 32), which=lambda name: "/usr/bin/ffmpeg",
+)
 code = run_service(places, parts, threading.Event())
 print(json.dumps({"code": code, "seen": seen, "said": said}))
 """,
@@ -232,5 +240,5 @@ print(json.dumps({"code": code, "seen": seen, "said": said}))
     assert json.loads(result.stdout) == {
         "code": 0,
         "seen": ["spark", "Qwen/Qwen3-TTS-12Hz-1.7B-Base"],
-        "said": ["starting", "serving", "stopping"],
+        "said": ["settling", "starting", "serving", "stopping"],
     }

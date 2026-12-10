@@ -2,20 +2,23 @@
 public origin it admits, and every way out before or while listening closes what building the app opened.
 
 The service runs its real start order on a lane rig (``spark_service_rig.py``) with the real loopback listener on a
-free port; the upload spool's folder under ``tmp_path/spool`` shows whether the app's context was closed.
+free port; the upload spool's folder under ``tmp_path/spool`` shows whether the app's context was closed. A stop
+closes the listener at once and waits for nothing: neither a request under way nor the app's own shutdown.
 """
 
 import socket
 import threading
+import time
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 
 import httpx
 import pytest
+from custody_lane_rig import LaneRig, eventually
 from fastapi import FastAPI
 from spark_cli_rig import ORIGIN
-from spark_lane_rig import Rig
-from spark_service_rig import Service, places
+from spark_service_rig import Service, places, service_rig
 
 from voices.domain.errors import EXIT_REFUSED, ServiceControlError
 from voices.edge.local_admission import parse_public_origin
@@ -29,8 +32,23 @@ def free_port() -> int:
         return probe.getsockname()[1]
 
 
-def spooled(rig: Rig) -> list[str]:
-    folder = Path(rig.tmp_path) / "spool"
+@pytest.fixture
+def rig(tmp_path: Path) -> Iterator[LaneRig]:
+    built = service_rig(tmp_path)
+    yield built
+    built.close()
+
+
+def refuses(port: int) -> bool:
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+    except OSError:
+        return True
+    return False
+
+
+def spooled(rig: LaneRig) -> list[str]:
+    folder = rig.plan_path.parent / "spool"
     return sorted(item.name for item in folder.iterdir()) if folder.exists() else []
 
 
@@ -70,12 +88,42 @@ def test_the_loopback_listener_says_it_serves_once_it_answers_and_lets_the_runne
 
     assert replies == [{"pong": "yes"}]
     assert outcome == [True] and order == ["serving", "runner"]
-    with pytest.raises(OSError):
-        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+    eventually(lambda: refuses(port))
+
+
+def test_a_stop_closes_the_listener_at_once_without_waiting_for_a_request_under_way():
+    app, port, stop, entered, release = FastAPI(), free_port(), threading.Event(), threading.Event(), threading.Event()
+
+    @app.get("/slow")
+    def slow() -> dict[str, str]:
+        entered.set()
+        release.wait(30)
+        return {"done": "late"}
+
+    def serving() -> None:
+        threading.Thread(target=lambda: _ask(port), daemon=True).start()
+        entered.wait(10)
+        stop.set()
+
+    began = time.monotonic()
+    try:
+        assert listen_on_loopback(app, port, stop, serving, lambda: None) is True
+        assert time.monotonic() - began < 5  # Returned with the request still under way.
+        eventually(lambda: refuses(port))
+    finally:
+        release.set()
+
+
+def _ask(port: int) -> None:
+    with httpx.Client(trust_env=False, timeout=30) as client:
+        try:
+            client.get(f"http://127.0.0.1:{port}/slow")
+        except httpx.HTTPError:
+            pass
 
 
 def test_the_service_says_serving_once_its_studio_answers_on_loopback_and_through_its_public_origin(
-    rig: Rig, monkeypatch: pytest.MonkeyPatch
+    rig: LaneRig, monkeypatch: pytest.MonkeyPatch
 ):
     port, bound, answers = free_port(), [], {}
 
@@ -109,7 +157,7 @@ def test_the_service_says_serving_once_its_studio_answers_on_loopback_and_throug
     assert spooled(rig) == []
 
 
-def test_a_taken_port_is_said_never_serving_and_closes_what_building_the_app_opened(rig: Rig):
+def test_a_taken_port_is_said_never_serving_and_closes_what_building_the_app_opened(rig: LaneRig):
     runner = Service(rig, listen_on_loopback)
     with socket.socket() as taken:
         taken.bind(("127.0.0.1", 0))
@@ -122,7 +170,7 @@ def test_a_taken_port_is_said_never_serving_and_closes_what_building_the_app_ope
     assert spooled(rig) == []
 
 
-def test_a_stop_that_arrives_once_the_app_is_built_closes_it_without_listening(rig: Rig, monkeypatch):
+def test_a_stop_that_arrives_once_the_app_is_built_closes_it_without_listening(rig: LaneRig, monkeypatch):
     runner = Service(rig, lambda *_args: pytest.fail("it listened after the stop"))
     built = service.create_edge_app
 

@@ -1,11 +1,14 @@
 """The DGX Spark service's systemd user unit, ``voices.service``, as ``voices service install`` writes it.
 
 Every directive comes with its reason, written into the file as a comment above it, so the installed unit explains
-itself. systemd runs ``voices serve`` in this user's manager and restarts it after a crash, because a crash while it
-holds the GPU slot would leave the DGX host's shared services down until someone acts; a refusal that no restart
-can cure exits 78, which it does not retry. Stopping ends the whole control group, the speech engine with the
-service, then settles any grant the service left. A public origin, when given, is one more argument of ``voices
-serve``, made only of characters systemd reads literally. ``docs/spark-service.md`` owns this.
+itself. systemd runs ``voices serve`` in this user's manager, in the unit's ``service`` cgroup, and the service runs
+each speech engine in a cgroup of its own beside it (``Delegate=yes``), the one place a GPU grant may be issued from.
+The unit is ready once the Studio answers; while it serves, the service tells systemd's watchdog it is alive, and
+it ends itself (exit 70) when it can no longer tell who holds the GPU. A stop or a crash takes one path: the service
+is gone, then the stop-time settle kills what is left of the unit, proves it empty and gives back the grant; then
+systemd restarts it after a crash. A refusal no restart can cure exits 78, which it does not retry. A public origin,
+when given, is one more argument of ``voices serve``, made only of characters systemd reads literally.
+``docs/spark-service.md`` owns this.
 """
 
 import os
@@ -25,8 +28,13 @@ from voices.spark.places import PORT
 from voices.store import durable
 
 UNIT: Final = "voices.service"
+START_WITHIN: Final = 90  # Seconds systemd gives a start to answer: the settle before serving, checks and recovery.
 STOP_WITHIN: Final = 30  # Seconds systemd gives the stop, and then the settle after it, before it kills.
 SETTLE_WITHIN: Final = 25  # The settle after a stop keeps a margin inside its own STOP_WITHIN.
+# A healthy custodian pass may wait for one slot command and run one, each ended within 10 s (its 5 s timeout and
+# kill, then 5 s to be seen ending) or the service ends itself; then the next pass is due within 1 s. 30 s of
+# silence is therefore a stuck lane, or a sentinel whose reads of the notice stopped 5 s or more before.
+WATCHDOG_WITHIN: Final = 30
 _PLAIN_PATH: Final = re.compile(r"/[A-Za-z0-9/._+-]+")  # Needs no quoting or escaping in a unit file.
 # One word systemd reads literally: no space, quote, backslash, `%` specifier, `$` variable or `;`.
 _PLAIN_ORIGIN: Final = re.compile(r"https://[a-z0-9.-]+(?::[0-9]{1,5})?", re.ASCII)
@@ -55,7 +63,7 @@ def directives(
             f"The unit cannot name {voices}: use a Voices install whose path has only letters, digits and / . _ + -."
         )
     origin = _plain_origin(public_origin)
-    settle = f"-{voices} service settle --within {SETTLE_WITHIN}"
+    settle = f"-{voices} service settle --after-stop --within {SETTLE_WITHIN}"
     serve = f"{voices} serve" if origin is None else f"{voices} serve --public-origin {origin}"
     admits = None if origin is None else (
         f"The Studio also admits browser requests from {origin}, whose tunnel on this machine forwards to it; it "
@@ -69,26 +77,38 @@ def directives(
             ("StartLimitBurst", "3", None),
         ]),
         ("Service", [
-            ("Type", "exec", "Started once `voices serve` runs; it settles and checks before it listens, and "
-                             "`voices service status` says which."),
+            ("Type", "notify", "Started once its Studio answers: before that it settles what an earlier start "
+                               "left, checks this machine and recovers its queue, and `voices service status` says "
+                               "which."),
+            ("NotifyAccess", "main", "Only the service itself tells systemd it is ready, what it is doing and that "
+                                     "it is alive."),
             ("ExecStart", serve, admits),
-            ("Restart", "on-failure", "Restarted after a crash: one while it holds the GPU would leave the DGX "
-                                      "host's shared services down until someone acts."),
+            ("TimeoutStartSec", str(START_WITHIN), f"A start has this long to answer, its settle's {SETTLE_WITHIN} s "
+                                                   "included; the watchdog runs only once it serves."),
+            ("WatchdogSec", str(WATCHDOG_WITHIN), "While it serves, the service tells systemd it is alive after each "
+                                                  "pass that looks after its GPU grant, while it still reads the "
+                                                  "host's handover notice. Silence this long means it no longer "
+                                                  "can: systemd ends it, and the settle below gives the GPU back."),
+            ("Restart", "on-failure", "Restarted after a crash, a watchdog end or an end on purpose (exit 70, when "
+                                      "it can no longer tell who holds the GPU), each once the settle below ran."),
             ("RestartSec", "3", None),
             ("RestartPreventExitStatus", str(EXIT_REFUSED), "A refusal no restart can cure (FFmpeg, the engine, a "
                                                             "worker file or a checkpoint missing; an unsafe state "
-                                                            "folder) is not retried."),
+                                                            "folder; a start outside this unit) is not retried."),
+            ("Delegate", "yes", "The service runs each speech engine in a cgroup of its own below the unit, ends "
+                                "it there and proves it empty before it gives the GPU back."),
+            ("DelegateSubgroup", "service", "systemd starts the service in the unit's service cgroup, beside its "
+                                            "engines' cgroups, never in the unit's own."),
+            ("KillMode", "mixed", "A stop sends SIGTERM to the service alone, which exits at once; whatever is left, "
+                                  "its speech engine included, is killed after it."),
             ("TimeoutStopSec", str(STOP_WITHIN), "Stopping, and settling after it, each get this long before "
                                                  "systemd kills what is left."),
-            ("KillMode", "control-group", "A stop or a crash ends every process of the service, its speech "
-                                          "engine included."),
-            ("ExecStopPost", settle, "Once all of them are gone, give back a GPU grant the service left: a release "
-                                     f"every quarter second for {SETTLE_WITHIN} s, else the next start does. Its "
-                                     "failure does not fail the unit."),
-            ("NotifyAccess", "main", "The service tells systemd what it is doing; `voices service status` shows "
-                                     "it."),
+            ("ExecStopPost", settle, "After every stop or crash: kill what is left in the unit, prove it empty and "
+                                     "give back exactly the GPU grant the service recorded, a release every quarter "
+                                     f"second for {SETTLE_WITHIN} s. A grant it cannot give back stays recorded, "
+                                     "`voices service status` says why, and its failure does not fail the unit."),
             ("OOMPolicy", "continue", "When the kernel ends the speech engine for memory, the service carries on "
-                                      "and its job waits to run again."),
+                                      "and its job runs again."),
             ("Environment", "HF_HUB_OFFLINE=1", "Nothing is downloaded: checkpoints are read by path from the DGX "
                                                 "hub."),
         ]),

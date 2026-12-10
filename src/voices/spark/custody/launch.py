@@ -6,7 +6,7 @@ A grant has one launch, in one of four states: ``none``; ``launching``, permissi
 ``WNOWAIT`` and saved before anyone reaps it. A grant with no worker (reserve succeeded, then memory or a handover said
 no) is the ``none`` case. The worker is a plain direct child, ``python -I -B -S <script> ... <fd> <cgroup>``, leading
 its own process group, handed one descriptor open on ``C/worker-<G>/cgroup.procs``. It places itself through it and
-sets ``no_new_privs`` (:mod:`voices.spark.custody.confine`); the parent believes neither until the kernel's records
+sets ``no_new_privs`` (:mod:`voices.spark_worker.confine`); the parent believes neither until the kernel's records
 say so. The custodian is the only reaper: an unreaped leader's id is pinned, so it alone is signalled directly, which
 also ends a leader that has not yet placed itself. A leader gone with no saved exit is lost evidence, never success.
 

@@ -2,14 +2,13 @@
 
 systemd and the listener are stand-ins and ``HOME`` is a temporary folder (``spark_cli_rig.py``); ``release`` talks
 to a fake transport. ``test_cli_service_watch.py`` covers how ``service start`` watches the service come up, and
-the public origin.
+the public origin; ``test_cli_service_settle.py`` the settles, and what a stopped service left of the GPU.
 """
 
 from pathlib import Path
 
 import httpx
 import pytest
-from fakes.slot_host import FakeSlotHost
 from spark_cli_rig import SERVING_WORDS, FakeSystemd, Shown, run, runner
 
 import voices
@@ -17,9 +16,7 @@ from voices import cli_service
 from voices.cli import app
 from voices.runtime_identity import source_sha256
 from voices.spark.client import ServiceClient
-from voices.spark.grant import Grants, ServiceLock, SparkState
-
-BOOT = "0f1e2d3c-4b5a-4968-8778-695a4b3c2d1e"
+from voices.spark.service import SETTLING
 
 
 def test_install_writes_the_unit_for_this_voices_reloads_systemd_and_enables_it(spark: FakeSystemd, tmp_path):
@@ -28,7 +25,7 @@ def test_install_writes_the_unit_for_this_voices_reloads_systemd_and_enables_it(
     assert status == 0, doc
     text = spark.unit_file.read_text()
     assert f"ExecStart={tmp_path}/tool/bin/voices serve\n" in text
-    assert f"ExecStopPost=-{tmp_path}/tool/bin/voices service settle --within 25\n" in text
+    assert f"ExecStopPost=-{tmp_path}/tool/bin/voices service settle --after-stop --within 25\n" in text
     assert spark.actions() == ["daemon-reload", "enable"]
     assert doc["unit_file"] == str(spark.unit_file) and doc["exec_start"] == f"{tmp_path}/tool/bin/voices serve"
     assert doc["status"]["state"] == "stopped" and doc["status"]["unit_file"]["installed"] is True
@@ -46,18 +43,18 @@ def test_start_clears_a_failed_start_first_and_reports_the_service_serving(spark
     assert doc["status"]["listener"]["answering"] is True
 
 
-def test_while_the_service_settles_status_says_so_in_the_hosts_words(spark: FakeSystemd):
+def test_while_the_service_settles_before_it_serves_status_says_so(spark: FakeSystemd):
     assert run("service", "install")[0] == 0
-    words = "Waiting for the DGX host to take back the GPU. The DGX host says: The shared LLM is restoring."
-    spark.after_start = [Shown("active", "running", f"settling: {words}")]
+    spark.after_start = [Shown("activating", "start", f"settling: {SETTLING}")]
     spark.run(["start"])
 
     status, doc = run("service", "status")
     human = runner.invoke(app, ["service", "status"])
 
-    assert status == 0 and doc["state"] == "settling" and doc["says"] == words
+    assert status == 0 and doc["state"] == "settling" and doc["says"] == SETTLING
+    assert doc["stopped"] is None
     assert human.exit_code == 0
-    assert human.stdout.splitlines()[0] == f"voices.service: settling. {words}"
+    assert human.stdout.splitlines()[0] == f"voices.service: settling. {SETTLING}"
 
 
 def test_a_start_the_service_refuses_is_an_error_naming_the_journal(spark: FakeSystemd):
@@ -90,78 +87,9 @@ def test_stop_stops_the_unit_and_says_whether_a_grant_stays_recorded(spark: Fake
     assert status == 0
     assert spark.actions()[-1] == "stop"
     assert doc["status"]["state"] == "stopped" and doc["status"]["grant"]["recorded"] is False
-
-
-def recorded(home: Path, host: FakeSlotHost) -> str:
-    state = SparkState(home / ".local/state/voices")
-    state.prepare()
-    lock = ServiceLock.try_take(state)
-    assert lock is not None
-    try:
-        return Grants(state, lock, host.cli(), boot_id=lambda: BOOT).record().grant
-    finally:
-        lock.close()
-
-
-def test_settle_gives_back_a_grant_a_stopped_service_left(spark: FakeSystemd, tmp_path):
-    home = tmp_path / "home"
-    host = FakeSlotHost(home)
-    grant = recorded(home, host)
-
-    status, doc = run("service", "settle", "--within", "1")
-
-    assert status == 0, doc
-    assert doc == {"outcome": "released", "grant": grant}
-    assert not (home / ".local/state/voices/spark/grant.json").exists()
-    assert run("service", "settle") == (0, {"outcome": "nothing_recorded", "grant": None})
-
-
-def test_settle_keeps_a_grant_the_host_will_not_confirm_and_says_why(spark: FakeSystemd, tmp_path):
-    home = tmp_path / "home"
-    host = FakeSlotHost(home)
-    recorded(home, host)
-    host.change(revision=2)
-
-    status, doc = run("service", "settle", "--within", "0")
-
-    assert status == 5 and doc["error"]["code"] == "grant_unsettled"
-    assert "The DGX host says:" in doc["error"]["message"]
-    assert (home / ".local/state/voices/spark/grant.json").exists()
-
-
-def test_settle_refuses_while_the_service_or_a_worker_it_left_holds_the_lock(spark: FakeSystemd, tmp_path):
-    state = SparkState(tmp_path / "home/.local/state/voices")
-    state.prepare()
-    lock = ServiceLock.try_take(state)
-    assert lock is not None
-    try:
-        status, doc = run("service", "settle")
-    finally:
-        lock.close()
-    assert status == 2 and doc["error"]["code"] == "service_running"
-
-
-def test_with_nothing_ever_run_here_settle_has_nothing_to_give_back_and_creates_nothing(spark: FakeSystemd, tmp_path):
-    assert run("service", "settle") == (0, {"outcome": "nothing_recorded", "grant": None})
-    assert not (tmp_path / "home/.local/state").exists()
-
-
-def test_uninstall_refuses_while_a_grant_stays_recorded_then_removes_the_unit(spark: FakeSystemd, tmp_path):
-    home = tmp_path / "home"
-    host = FakeSlotHost(home)
-    recorded(home, host)
-    assert run("service", "install")[0] == 0
-
-    status, doc = run("service", "uninstall")
-    assert status == 5 and doc["error"]["code"] == "grant_unsettled"
-    assert spark.unit_file.is_file() and spark.actions()[-1] == "stop"
-
-    assert run("service", "settle", "--within", "1")[0] == 0
-    status, doc = run("service", "uninstall")
-    assert status == 0, doc
-    assert doc["removed"] is True and not spark.unit_file.exists()
-    assert spark.actions()[-4:] == ["stop", "disable", "reset-failed", "daemon-reload"]
-    assert doc["status"]["state"] == "not_installed"
+    assert doc["status"]["stopped"] == {
+        "given_back": True, "grant": None, "reason": None, "says": "stopped, GPU given back", "recover": None,
+    }  # fmt: skip
 
 
 def view() -> dict[str, object]:

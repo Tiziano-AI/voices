@@ -1,8 +1,11 @@
 """The DGX Spark GPU worker: the one process that imports Torch, serving the service one call at a time.
 
-The service starts it as ``<engine python> -I -B -S main.py <engines.py>`` in its own process group, with the
-worker's private root as working directory. Until ``open`` it has imported only the standard library and this
-folder's ``protocol.py``, loaded by path because ``-I`` puts no Voices code on the path, and ``-S`` keeps the engine
+The service starts it as ``<engine python> -I -B -S main.py <engines.py> <procs-fd> <cgroup>`` as a direct child
+leading its own process group, with the worker's private root as working directory and ``procs-fd`` open on its
+grant's ``<cgroup>/cgroup.procs``. Its first act, before it says anything and before any site or engine code runs, is
+to place itself in that cgroup and set ``no_new_privs`` (``confine.py``); a worker that cannot exits 2 without a
+``hello``. Until ``open`` it has imported only the standard library and this folder's ``protocol.py`` and
+``confine.py``, loaded by path because ``-I`` puts no Voices code on the path, and ``-S`` keeps the engine
 environment's site packages (their ``.pth`` files and ``sitecustomize``) from running, so nothing can open CUDA: it
 says ``hello`` and blocks on its pipe while the service binds it to its GPU-slot grant. End of input there exits 0
 without reading the engines module. After ``open`` it initialises site, runs that module and answers requests in
@@ -44,12 +47,12 @@ def _load(path: str, name: str) -> ModuleType:
     return module
 
 
+_HERE = os.path.dirname(os.path.abspath(__file__))
 if TYPE_CHECKING:
-    from . import protocol
-else:  # Bound by name so that the import above stays the one declaration type checkers see.
-    globals()["protocol"] = _load(
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "protocol.py"), "spark_worker_protocol"
-    )
+    from . import confine, protocol
+else:  # Bound by name so that the imports above stay the one declaration type checkers see.
+    globals()["protocol"] = _load(os.path.join(_HERE, "protocol.py"), "spark_worker_protocol")
+    globals()["confine"] = _load(os.path.join(_HERE, "confine.py"), "spark_worker_confine")
 
 Frame = dict[str, Any]
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -311,7 +314,9 @@ def _open_engine(path: str, grant: str) -> tuple[protocol.Engine, bytes]:
     if identity.keys() != {"packages", "cuda", "device"}:
         raise protocol.FrameError(f"engine identity must name packages, cuda and device, not {sorted(identity)}")
     with open(__file__, "rb") as handle:
-        source = handle.read() + _SOURCES["spark_worker_protocol"] + _SOURCES["spark_worker_engines"]
+        source = handle.read()
+    for name in ("spark_worker_protocol", "spark_worker_confine", "spark_worker_engines"):
+        source += _SOURCES[name]
     ready: Frame = {"event": "ready", "grant": grant, "executable": sys.executable, **identity}
     ready["source_sha256"] = hashlib.sha256(source).hexdigest()
     return engine, protocol.encode(protocol.check_open_answer(ready, grant))
@@ -320,8 +325,23 @@ def _open_engine(path: str, grant: str) -> tuple[protocol.Engine, bytes]:
 def _usage() -> str | None:
     if not (sys.flags.isolated and sys.flags.dont_write_bytecode and sys.flags.no_site):
         return "start it with -I -B -S"
-    if len(sys.argv) != 2 or not os.path.isabs(sys.argv[1]):
-        return "pass the engines module as its one argument, by absolute path"
+    if (
+        len(sys.argv) != 4
+        or not os.path.isabs(sys.argv[1])
+        or not sys.argv[2].isdecimal()
+        or not sys.argv[3].startswith("/")
+        or "\n" in sys.argv[3]
+    ):
+        return "pass it the engines module by absolute path, its cgroup's cgroup.procs descriptor and that cgroup"
+    return None
+
+
+def _place() -> str | None:
+    """Place this process in its grant's cgroup and set ``no_new_privs``: the worker's first act. Why not, or None."""
+    try:
+        confine.place_self_and_confine(int(sys.argv[2]), sys.argv[3])
+    except (confine.ConfinementError, OSError) as error:
+        return f"it could not place and confine itself ({error})"
     return None
 
 
@@ -349,9 +369,9 @@ def _run(out: Frames, stream: BinaryIO, root: int) -> int:
 
 
 def main() -> int:
+    problem = _usage() or _place()
     frames, requests = _claim_streams()
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
-    problem = _usage()
     root = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
     info = os.fstat(root)
     if problem is None and (info.st_uid != os.geteuid() or info.st_mode & 0o077):

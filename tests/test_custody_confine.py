@@ -1,5 +1,5 @@
 """The worker's first act places it in its grant's cgroup and confines it, or it refuses to go on
-(`voices.spark.custody.confine`). Each case is a real child, started as the service starts a worker and loading the
+(`voices.spark_worker.confine`). Each case is a real child, started as the service starts a worker and loading the
 module by path as a worker with no Voices package must. This Mac has no /proc or prctl, so the kernel's records are
 a made-up `/proc/self` the stand-in for `prctl` updates; on Linux the real `prctl` is checked too.
 """
@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from voices.spark.custody import confine
+from voices.spark_worker import confine
 
 CGROUP = "/user.slice/user-1001.slice/user@1001.service/app.slice/voices.service/worker-g"
 CHILD = """

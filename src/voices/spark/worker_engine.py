@@ -25,7 +25,7 @@ from voices.domain.alignment_contracts import OPTIONAL_ALIGNMENT_TOKENIZERS, Ali
 from voices.domain.create_contracts import TranscriptionDraft, TranscriptionSegment
 from voices.domain.engine_contracts import EngineAlignment, EngineAudio, EngineTranscript, ModelPin, Role
 from voices.domain.errors import GenerationError, InvalidInputError, MissingDependencyError
-from voices.spark.lane import SlotLane
+from voices.spark.custody.lane import CustodyLane
 from voices.spark_worker import protocol
 from voices.spark_worker.protocol import Frame
 from voices.store import durable
@@ -38,7 +38,7 @@ _READ: Final = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 class WorkerEngine:
     """Design, speak, recognize and align in the lane's worker; call it only inside ``lane.call``."""
 
-    def __init__(self, lane: SlotLane, catalogue: Catalogue = SPARK) -> None:
+    def __init__(self, lane: CustodyLane, catalogue: Catalogue = SPARK) -> None:
         self._lane = lane
         self._catalogue = catalogue
 
@@ -128,7 +128,7 @@ class WorkerEngine:
                 yield call, digest, folder
             finally:
                 os.close(folder)
-                with suppress(OSError):  # A worker that could not be reaped may still hold it; the next start clears.
+                with suppress(OSError):  # A worker still ending may hold it; the next worker's start clears it.
                     durable.remove_tree(calls, call)
         finally:
             os.close(calls)

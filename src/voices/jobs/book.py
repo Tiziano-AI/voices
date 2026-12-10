@@ -52,7 +52,8 @@ def utc_clock() -> datetime:
 
 @dataclass(frozen=True, slots=True)
 class JobProblem:
-    """A kept job folder Voices does not act on as it is: where it is, and what a person can do, in plain words."""
+    """Something kept that Voices does not act on as it is (a job folder, an interrupted save's record): where it is,
+    and what a person can do, in plain words."""
 
     folder: Path
     text: str

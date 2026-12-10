@@ -21,6 +21,7 @@ devtools/sync_skill.py
 docs/audio-inference.md
 docs/jobs.md
 docs/performance-identity.md
+docs/publication.md
 docs/spark-cli.md
 docs/spark-engine.md
 docs/spark-lane.md
@@ -255,6 +256,7 @@ tests/test_jobs_cancel_dispatch.py
 tests/test_jobs_idempotency.py
 tests/test_jobs_latch.py
 tests/test_jobs_publication_pause.py
+tests/test_jobs_publication_receipt.py
 tests/test_jobs_reads_during_commit.py
 tests/test_jobs_recovery.py
 tests/test_jobs_revisions.py
@@ -276,7 +278,9 @@ tests/test_prompt_loader.py
 tests/test_public_package.py
 tests/test_publication.py
 tests/test_publication_effects.py
+tests/test_publication_flush.py
 tests/test_publication_recovery.py
+tests/test_publication_validation.py
 tests/test_qualify_runtime.py
 tests/test_reference_decoder_cache.py
 tests/test_reference_snapshot.py
@@ -306,6 +310,7 @@ tests/test_spark_service.py
 tests/test_spark_service_host.py
 tests/test_spark_service_listen.py
 tests/test_studio_bundle.py
+tests/test_studio_start_recovery.py
 tests/test_timestamps.py
 tests/test_transcription.py
 tests/test_unit_text.py

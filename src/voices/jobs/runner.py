@@ -17,19 +17,25 @@ restart before it is recorded forgets it.
 Submissions of one client key take turns, and the first settles a submission of that key whose write raised before
 it makes any other job (``voices.jobs.book``), so one key makes one job whatever the disk did.
 
-Constructing a runner recovers its store: a publication a crash interrupted is finished, or, when its folder cannot
-be written yet, left ``publishing`` for the queue to finish once it can; a stage that was running never reached
-``publishing``, so it is proven unpublished and goes back to the queue unless its job was cancelled, and the job
-counts that interruption: the second fails it rather than run it a third time. A record that cannot be read, or a
-second copy of a client key's job, is reported in ``problems`` and left as it is; an unreadable one's client key
-submits nothing until that folder is gone. ``voices.jobs.loop`` runs the queue in the background and pauses it
-(``stall``) while the store cannot record progress. A take a cancelled stage left in its job's folder goes once the
-cancel is recorded.
+Constructing a runner first finishes or undoes every publication a crash left in its library and outputs, under the lock
+its Studio or service holds, before anything can submit; one it must leave as it is, or a folder it cannot use, is
+listed in ``problems`` and fails nothing else. It then recovers its store: a job's publication a crash interrupted is
+finished, or, when it cannot be finished yet, left ``publishing`` for the queue to finish once it can; a stage that was
+running never reached ``publishing``, so it is proven unpublished and goes back to the queue unless its job was
+cancelled, and the job counts that interruption: the second fails it rather than run it a third time. A record that
+cannot be read, or a second copy of a client key's job, is reported in ``problems`` and left as it is; an unreadable
+one's client key submits nothing until that folder is gone. ``voices.jobs.loop`` runs the queue in the background and
+pauses it (``stall``) while the store cannot record progress. A take a cancelled stage left in its job's folder goes
+once the cancel is recorded.
 """
 
+import os
 import re
+from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime, timedelta
+from functools import partial
+from pathlib import Path
 from uuid import uuid4
 
 from voices.domain.errors import (
@@ -38,6 +44,8 @@ from voices.domain.errors import (
     JobNotFoundError,
     JobRecordError,
     JobStoreUnwritableError,
+    PublicationUnfinishedError,
+    VoicesError,
 )
 from voices.jobs.book import Clock, JobBook, JobProblem, utc_clock
 from voices.jobs.kind import StageContext
@@ -61,6 +69,8 @@ from voices.jobs.stage_runner import StageRunner
 from voices.jobs.stages import KINDS, JobRequest, capture, request_digest
 from voices.jobs.store import JobStore, new_job_id, stage_output_name
 from voices.jobs.takes import JobLimits, TakeShelf
+from voices.store import publication
+from voices.store.publication_journal import ENTRY_SUFFIX, JOURNAL_DIRECTORY
 
 KEEP_ENDED = timedelta(hours=24)
 _CLIENT_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
@@ -93,6 +103,7 @@ class JobRunner:
         self._current: str | None = None  # The job whose stages the queue runs until it ends.
         self._idle = True
         self._queue = QueueLoop(self._book, self.step, lane, retry)
+        self._unfinished: list[tuple[JobProblem, Callable[[], bool]]] = []
         self._book.load()
         self._recover()
 
@@ -103,8 +114,9 @@ class JobRunner:
 
     @property
     def problems(self) -> list[JobProblem]:
-        """Each kept job folder this runner does not act on (an unreadable record), while that folder is there."""
-        return self._book.problems()
+        """Each kept job folder this runner does not act on (an unreadable record), while that folder is there, then
+        each publication its start had to leave as it is, for as long as it is still left."""
+        return [*self._book.problems(), *(problem for problem, left in self._unfinished if left())]
 
     @property
     def held(self) -> frozenset[str]:
@@ -251,7 +263,9 @@ class JobRunner:
                 self._book.show(updated)
 
     def _recover(self) -> None:
-        """Bring every job found to a state the queue can act on, before anything else can reach it."""
+        """Bring every publication and job found to a state the queue can act on, before anything else can reach it."""
+        roots = dict.fromkeys((self.context.library, self.context.out_dir))
+        self._unfinished = [problem for root in roots for problem in _recover_publications(root)]
         for job in self._book.jobs():
             if not job.ended:
                 self._resume(job)
@@ -267,7 +281,7 @@ class JobRunner:
         fail it when this is the second start to find it running."""
         interrupted = next((stage for stage in job.stages if stage.state in ("running", "publishing")), None)
         if interrupted is not None and interrupted.state == "publishing":
-            with suppress(JobStoreUnwritableError):  # Its folder cannot be written yet: the queue publishes it later.
+            with suppress(JobStoreUnwritableError, PublicationUnfinishedError):  # The queue publishes it once it can.
                 self._stages.publish(job.id, interrupted.index)
         elif interrupted is not None:
             self._stages.discard_output(job.id, interrupted.index)
@@ -284,3 +298,29 @@ class JobRunner:
             return settled(waiting(job, "service_restarted", RESTARTED_TEXT, None, now), now)
 
         self._book.change(job.id, resumed)
+
+
+def _recover_publications(root: Path) -> list[tuple[JobProblem, Callable[[], bool]]]:
+    """Finish or undo what a crash left in one library or outputs folder. Name, in plain words, each publication left
+    as it is (shown while its record is there), or the folder when recovery cannot use it at all (shown while its
+    journal holds any record). Never raises: reading the library goes on."""
+    try:
+        _recovered, left = publication.recover_each(root)
+    except (OSError, VoicesError) as error:
+        cause = error.strerror if isinstance(error, OSError) and error.strerror else str(error)
+        text = (
+            f"When this Studio started, Voices could not finish the saves a stop interrupted in {root} ({cause}). "
+            "The next save there tries again."
+        )
+        return [(JobProblem(root, text), partial(_holds_records, root / JOURNAL_DIRECTORY))]
+    return [(JobProblem(item.record, item.text), partial(os.path.lexists, item.record)) for item in left]
+
+
+def _holds_records(journal: Path) -> bool:
+    """Whether a journal folder still holds any publication's record; one that cannot be read may."""
+    try:
+        return any(name.endswith(ENTRY_SUFFIX) and not name.startswith(".") for name in os.listdir(journal))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True

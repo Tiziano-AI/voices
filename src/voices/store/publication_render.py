@@ -1,9 +1,14 @@
 """Render publication: a WAV and its sidecar appear under names reserved for them, together, or not at all.
 
 On disk, in ``<outputs>/<voice_id>/`` while the root's journal lock and the directory's ``.render.lock`` are held:
-reserve ``<timestamp>__<slug>[-N].{wav,json}``; journal ``staging``; write and sync ``.<id>.wav`` and ``.<id>.json``;
-sync the directory; journal ``committing``; link the WAV, then the sidecar, to their names (a link never replaces);
-sync; unlink the staged names; sync; close the entry. Readers list sidecars, so the pair appears when the sidecar does.
+reserve ``<timestamp>__<slug>[-N].{wav,json}``; journal ``staging``; create ``.<id>.wav`` and ``.<id>.json`` empty
+and journal ``staging`` again with their identities; write and sync their bytes; sync the directory and the outputs
+root, so the folder the pair lands in is durable too; journal ``committing``; link the WAV, then the sidecar, to their
+names (a link never replaces); sync; unlink the staged names; sync; close the entry. Readers list sidecars, so the
+pair appears when the sidecar does.
+
+Undoing a render removes a staged name only when it holds the file this publication recorded there, or, before
+that identity was recorded, an empty file (removing it loses nothing); anything else is left alone and named.
 """
 
 import fcntl
@@ -35,7 +40,6 @@ def render_directory(journal: Journal, voice_id: str) -> Iterator[int]:
     info = durable.entry(journal.root_fd, voice_id)
     if info is None:
         durable.make_directory(journal.root_fd, voice_id, OUTPUT_DIRECTORY_MODE)
-        durable.sync_directory(journal.root_fd)
     elif not durable.is_directory(info):
         raise InvalidInputError(f"output voice id '{voice_id}' path must be a directory")
     with ExitStack() as stack:
@@ -112,6 +116,7 @@ def begin(
     draft: OutputDraft,
     wav: bytes,
     *,
+    wav_sha256: str,
     publication_id: str,
     payload_sha256: str,
     keep_receipt: bool,
@@ -127,20 +132,29 @@ def begin(
         keep_receipt=keep_receipt,
         payload_sha256=payload_sha256,
         voice_id=draft.voice_id,
+        draft=draft,
+        wav_sha256=wav_sha256,
         wav=wav_name,
         sidecar=sidecar_name,
     )
     journal.write(entry)
-    for name, data in ((staged_wav, wav), (staged_sidecar, sidecar_bytes(draft, wav_name))):
-        durable.write_file(directory_fd, name, data)
-        durable.sync_file(directory_fd, name)
-    durable.sync_directory(directory_fd)
+    for name in (staged_wav, staged_sidecar):
+        durable.write_file(directory_fd, name, b"")
     wav_info, sidecar_info = (durable.entry(directory_fd, name) for name in (staged_wav, staged_sidecar))
     if wav_info is None or sidecar_info is None:
         raise PublicationRecoveryError(f"Publication '{publication_id}' lost its staged files while staging them.")
-    entry = entry.model_copy(
-        update={"state": "committing", "staged_wav": Identity.of(wav_info), "staged_sidecar": Identity.of(sidecar_info)}
-    )
+    wav_identity, sidecar_identity = Identity.of(wav_info), Identity.of(sidecar_info)
+    entry = entry.model_copy(update={"staged_wav": wav_identity, "staged_sidecar": sidecar_identity})
+    journal.write(entry)  # From here undoing it knows its own files, whatever their bytes.
+    for name, data, identity in (
+        (staged_wav, wav, wav_identity),
+        (staged_sidecar, sidecar_bytes(draft, wav_name), sidecar_identity),
+    ):
+        durable.fill_file(directory_fd, name, data, device=identity.device, inode=identity.inode)
+        durable.sync_file(directory_fd, name)
+    durable.sync_directory(directory_fd)
+    durable.sync_directory(journal.root_fd)  # The voice's folder, made now or by an attempt whose flush failed.
+    entry = entry.model_copy(update={"state": "committing"})
     journal.write(entry)
     return entry
 
@@ -174,15 +188,27 @@ def roll_back(journal: Journal, directory_fd: int | None, entry: RenderEntry) ->
     """Remove what an uncommitted render staged; its final names were never linked."""
     if directory_fd is not None:
         names = staged_names(entry.publication_id)
-        present = [name for name in names if durable.entry(directory_fd, name) is not None]
-        for name in present:
-            if not durable.is_regular_file(durable.entry(directory_fd, name)):
+        present = [
+            (name, info, identity)
+            for name, identity in zip(names, (entry.staged_wav, entry.staged_sidecar), strict=True)
+            if (info := durable.entry(directory_fd, name)) is not None
+        ]
+        for name, info, identity in present:
+            if not _staged_by_it(info, identity):
                 raise _unrecoverable(journal, entry, f"its staged name {name} holds something it did not write")
-        for name in present:
+        for name, _info, _identity in present:
             durable.unlink(directory_fd, name)
         if present:
             durable.sync_directory(directory_fd)
     journal.remove(entry.publication_id)
+
+
+def _staged_by_it(info: os.stat_result, identity: Identity | None) -> bool:
+    """Whether a staged name holds this publication's file: the one it recorded, or, before it recorded one, an
+    empty file, which it creates before recording and fills only after."""
+    if not durable.is_regular_file(info):
+        return False
+    return Identity.of(info) == identity if identity is not None else info.st_size == 0
 
 
 def _holds(directory_fd: int, name: str, identity: Identity) -> bool:
@@ -195,6 +221,6 @@ def _unrecoverable(journal: Journal, entry: RenderEntry, reason: str) -> Publica
     """Describe a render that cannot be finished without touching what it did not write."""
     return PublicationRecoveryError(
         f"Unfinished render '{entry.publication_id}' for voice '{entry.voice_id}' cannot be finished: {reason}. "
-        f"Nothing was changed. Resolve that, then run the command again; its record is "
-        f"{journal.entry_path(entry.publication_id)}."
+        "Nothing was changed. Once that is resolved, the next save in that folder or the next start finishes it; "
+        f"its record is {journal.entry_path(entry.publication_id)}."
     )

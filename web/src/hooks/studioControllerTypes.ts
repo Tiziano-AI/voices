@@ -40,7 +40,7 @@ export interface StudioControllerState {
   jobCancelNotice: string | null;
   /** Whether a cancel was refused: the notice then offers to dismiss it. */
   jobCancelRefused: boolean;
-  /** The kept job folders the Studio's queue does not act on, as it found them when this page loaded. */
+  /** The job folders and interrupted saves the Studio leaves as they are, as it found them when this page loaded. */
   jobProblems: JobProblem[];
   searchQuery: string;
   creationMode: CreationMode;

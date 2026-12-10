@@ -5,9 +5,12 @@ will publish under hidden names derived from that id, makes the staged bytes dur
 that it is committing, and only then links or renames into place. Readers skip hidden names, so they see the old
 state until the one step that shows the new one.
 
-Every publication first finishes or undoes any unfinished one in its root, so recovery also runs at every start;
-:func:`recover` runs it on its own. Recovery finishes committed work, removes uncommitted staging, and refuses to
-touch a name it cannot prove its publication made.
+Every publication first finishes or undoes any unfinished one in its root, and every Studio and service start runs
+recovery before it takes work; :func:`recover` runs it on its own and :func:`recover_each` also returns what it had
+to leave, for a Studio to show. Recovery finishes committed work, removes uncommitted staging, and refuses to touch a
+name it cannot prove its publication made: it acts on an entry only once the entry reads whole and consistent
+(``voices.store.publication_journal``), and an entry that does not is left as it is and named. :func:`receipt` reads
+where one publication stands without acting on it.
 
 Repeating a publication id returns the same publication without doing it twice. A caller that may repeat after a
 crash asks for ``keep_receipt`` and calls :func:`forget` once it has recorded the result, or :func:`release` for all
@@ -16,7 +19,6 @@ after that is a new publication.
 """
 
 import hashlib
-import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,23 +40,29 @@ from voices.store.publication_journal import (
     Journal,
     JournalEntry,
     RenderEntry,
+    State,
     VoiceEntry,
     existing_journal,
     locked_journal,
     new_publication_id,
+    payload_digest,
     require_publication_id,
 )
 
 __all__ = [
+    "Receipt",
     "RecoveredPublication",
     "RenderPublication",
+    "Unfinished",
     "delete_voice",
     "forget",
     "new_publication_id",
     "publish_render",
     "publish_voice",
     "published",
+    "receipt",
     "recover",
+    "recover_each",
     "release",
 ]
 
@@ -77,6 +85,25 @@ class RecoveredPublication:
 
 
 @dataclass(frozen=True, slots=True)
+class Unfinished:
+    """An unfinished publication recovery had to leave as it is: its record, and why, in words for a person."""
+
+    record: Path
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class Receipt:
+    """Where one publication stands in its root's journal, read without acting on it; a render names its pair."""
+
+    state: State
+    kind: str
+    voice_id: str
+    wav: str | None = None
+    sidecar: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class _Resolution:
     finished: bool
     refusal: VoicesError | None = None
@@ -88,7 +115,8 @@ def publish_render(
     """Publish one WAV and its schema-v2 sidecar under the next free name in ``<out_dir>/<voice_id>/``."""
     publication_id = require_publication_id(publication_id)
     directory = output_directory(out_dir, draft.voice_id)
-    payload = _payload_sha256("render", draft=draft.model_dump(mode="json"), wav_sha256=_sha256(wav))
+    wav_sha256 = _sha256(wav)
+    payload = payload_digest("render", draft=draft.model_dump(mode="json"), wav_sha256=wav_sha256)
     with locked_journal(directory.parent) as journal:
         entry = _settled(journal, publication_id, "render", payload)
         if entry is None:
@@ -101,6 +129,7 @@ def publish_render(
                         directory_fd,
                         draft,
                         wav,
+                        wav_sha256=wav_sha256,
                         publication_id=publication_id,
                         payload_sha256=payload,
                         keep_receipt=keep_receipt,
@@ -128,7 +157,7 @@ def publish_voice(
     wav_sha256 = _sha256(reference_wav)
     if record.reference_sha256 != wav_sha256:
         raise InvalidInputError(f"Voice '{voice_id}' record does not describe the reference audio it is saved with.")
-    payload = _payload_sha256("voice", voice=record.model_dump(mode="json"), wav_sha256=wav_sha256, overwrite=overwrite)
+    payload = payload_digest("voice", voice=record.model_dump(mode="json"), wav_sha256=wav_sha256, overwrite=overwrite)
     with locked_journal(root) as journal:
         if _settled(journal, publication_id, "voice", payload) is None:
             _run(
@@ -152,7 +181,7 @@ def delete_voice(library: Path, voice_id: str, *, publication_id: str, keep_rece
     """Delete one saved voice: its name disappears in one rename, then its files are removed."""
     publication_id = require_publication_id(publication_id)
     directory = voice_directory(library, voice_id)
-    payload = _payload_sha256("delete", voice_id=voice_id)
+    payload = payload_digest("delete", voice_id=voice_id)
     if not directory.parent.is_dir():
         raise VoiceNotFoundError(f"Voice '{voice_id}' not found.")
     with locked_journal(directory.parent) as journal:
@@ -172,8 +201,31 @@ def recover(root: Path) -> list[RecoveredPublication]:
 
     Raises :class:`PublicationRecoveryError` naming every publication it had to leave as it is.
     """
+    recovered, left = recover_each(root)
+    _refuse(left)
+    return recovered
+
+
+def recover_each(root: Path) -> tuple[list[RecoveredPublication], list[Unfinished]]:
+    """Finish or undo every unfinished publication in a library or output root, as :func:`recover` does, and return
+    each one it had to leave as it is beside them; creates nothing. Raises only when the root or its journal cannot be
+    used at all, or the disk refuses a step."""
     with existing_journal(root.expanduser().resolve(strict=False)) as journal:
-        return [] if journal is None else _recover_all(journal)
+        return ([], []) if journal is None else _recover_all(journal)
+
+
+def receipt(root: Path, publication_id: str) -> Receipt | None:
+    """Say where one publication stands, acting on nothing: None when its root's journal holds no entry for it (it
+    never began, was undone, or finished without a receipt). Raises :class:`PublicationRecoveryError` for an entry
+    that cannot be used."""
+    publication_id = require_publication_id(publication_id)
+    with existing_journal(root.expanduser().resolve(strict=False)) as journal:
+        entry = None if journal is None else journal.read(publication_id)
+    if entry is None:
+        return None
+    if isinstance(entry, RenderEntry):
+        return Receipt(entry.state, entry.kind, entry.voice_id, wav=entry.wav, sidecar=entry.sidecar)
+    return Receipt(entry.state, entry.kind, entry.voice_id)
 
 
 def published(root: Path, publication_id: str) -> bool:
@@ -221,16 +273,21 @@ def release(root: Path, stem: str) -> None:
 
 
 def _settled(journal: Journal, publication_id: str, kind: str, payload_sha256: str) -> JournalEntry | None:
-    """Return this publication when it already happened; otherwise clear the root's unfinished work first."""
+    """Return this publication when it already happened; raise its refusal when recovery undid it as refused (its
+    target changed); otherwise clear the root's unfinished work first."""
     entry = journal.read(publication_id)
     if entry is not None:
         if entry.kind != kind or entry.payload_sha256 != payload_sha256:
             raise PublicationConflictError(
                 f"Publication '{publication_id}' was already used for different content; nothing was changed."
             )
-        if _recover_entry(journal, entry).finished:
+        resolution = _recover_entry(journal, entry)
+        if resolution.finished:
             return entry
-    _recover_all(journal)
+        if resolution.refusal is not None:
+            raise resolution.refusal
+    _recovered, left = _recover_all(journal)
+    _refuse(left)
     return None
 
 
@@ -270,11 +327,11 @@ def _salvage(
     return entry
 
 
-def _recover_all(journal: Journal) -> list[RecoveredPublication]:
-    """Resolve every unfinished entry; report all that must be left as they are."""
+def _recover_all(journal: Journal) -> tuple[list[RecoveredPublication], list[Unfinished]]:
+    """Resolve every unfinished entry; return what it resolved and each entry it must leave as it is."""
     journal.remove_temporaries()
     recovered: list[RecoveredPublication] = []
-    problems: list[str] = []
+    left: list[Unfinished] = []
     for publication_id in journal.publication_ids():
         try:
             entry = journal.read(publication_id)
@@ -282,13 +339,17 @@ def _recover_all(journal: Journal) -> list[RecoveredPublication]:
                 continue
             resolution = _recover_entry(journal, entry)
         except PublicationRecoveryError as exc:
-            problems.append(str(exc))
+            left.append(Unfinished(journal.entry_path(publication_id), str(exc)))
             continue
         outcome: Literal["finished", "rolled_back"] = "finished" if resolution.finished else "rolled_back"
         recovered.append(RecoveredPublication(publication_id=publication_id, kind=entry.kind, outcome=outcome))
-    if problems:
-        raise PublicationRecoveryError("\n".join(problems))
-    return recovered
+    return recovered, left
+
+
+def _refuse(left: list[Unfinished]) -> None:
+    """Refuse to go on past publications recovery left as they are, naming every one."""
+    if left:
+        raise PublicationRecoveryError("\n".join(item.text for item in left))
 
 
 def _recover_entry(journal: Journal, entry: JournalEntry) -> _Resolution:
@@ -322,9 +383,3 @@ def _resolve_render(journal: Journal, directory_fd: int | None, entry: JournalEn
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
-def _payload_sha256(kind: str, **parts: object) -> str:
-    """Digest what a publication publishes, so a repeated id is recognized as the same publication or refused."""
-    document = json.dumps({"kind": kind, **parts}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return _sha256(document.encode("utf-8"))

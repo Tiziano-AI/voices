@@ -156,6 +156,21 @@ class JobStoreUnwritableError(VoicesError):
         self.root = root
 
 
+class PublicationUnfinishedError(VoicesError):
+    """A stage's publication began and cannot be finished yet: it committed, or its record cannot say whether it
+    did. Its job stays publishing, never failed, and the queue waits until the publication can be finished.
+
+    ``root`` is the library or outputs folder it publishes into; the message says why, in plain words.
+    """
+
+    code = "publication_unfinished"
+    exit_code = EXIT_INTERNAL
+
+    def __init__(self, message: str, *, root: Path) -> None:
+        super().__init__(message)
+        self.root = root
+
+
 class SparkStateError(VoicesError):
     """The DGX Spark service's state folder is not a private directory of this user, so nothing is kept there."""
 

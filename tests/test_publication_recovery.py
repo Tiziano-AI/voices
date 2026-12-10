@@ -8,7 +8,7 @@ checks that recovery leaves the writer's work exactly as it found it.
 from pathlib import Path
 
 import pytest
-from fakes.crashing_disk import Crash, CrashingDisk, disk_state
+from fakes.crashing_disk import disk_state
 from helpers import make_design_draft
 from publication_scenarios import (
     NEW_AUDIO,
@@ -16,6 +16,7 @@ from publication_scenarios import (
     RENDER_TIMESTAMP,
     SCENARIOS,
     VOICE_ID,
+    crashed_before,
     render_draft,
 )
 
@@ -34,22 +35,6 @@ FOREIGN = b"saved by another writer"
 @pytest.fixture(autouse=True)
 def fixed_render_time(monkeypatch):
     monkeypatch.setattr(publication_render, "utc_now_compact", lambda: RENDER_TIMESTAMP)
-
-
-def crashed_before(name: str, tmp_path: Path, effect: tuple[str, ...], *, keep_receipt: bool = False) -> Path:
-    """Prepare a scenario's old state, kill its publication just before ``effect``, and return the root."""
-    scenario = SCENARIO[name]
-    probe, base = tmp_path / "probe", tmp_path / "crashed"
-    scenario.prepare(probe)
-    with pytest.MonkeyPatch.context() as patch:
-        disk = CrashingDisk(patch)
-        scenario.act(probe, keep_receipt)
-    scenario.prepare(base)
-    with pytest.MonkeyPatch.context() as patch:
-        CrashingDisk(patch, disk.trace.index(effect) + 1)
-        with pytest.raises(Crash):
-            scenario.act(base, keep_receipt)
-    return scenario.root(base)
 
 
 def another_writer_saves(root: Path, moved_to: Path) -> None:
@@ -125,6 +110,16 @@ def test_a_save_whose_target_changes_after_staging_is_undone_and_reported(name, 
     assert state[f"{VOICE_ID}/voice.json"] == FOREIGN
 
 
+def test_a_repeated_overwrite_that_recovery_undid_is_refused_never_begun_again_over_the_new_voice(tmp_path):
+    root = crashed_before("overwrite", tmp_path, ("rename", "library", VOICE_ID, f".{P}.retired"), keep_receipt=True)
+    another_writer_saves(root, tmp_path / "moved-away")
+    with pytest.raises(PublicationConflictError, match="changed while it was being saved, so nothing was saved"):
+        SCENARIO["overwrite"].act(root.parent, True)
+    state = disk_state(root)
+    assert state == visible(state), "its staged voice and its record are gone"
+    assert state[f"{VOICE_ID}/voice.json"] == FOREIGN
+
+
 def test_a_delete_cut_short_leaves_alone_a_voice_that_replaced_the_one_it_was_asked_to_delete(tmp_path):
     root = crashed_before("delete", tmp_path, ("rename", "library", VOICE_ID, f".{P}.deleted"))
     another_writer_saves(root, tmp_path / "moved-away")
@@ -159,7 +154,7 @@ def test_recovery_leaves_a_journal_entry_it_cannot_read_and_publishes_nothing_pa
     root = tmp_path / "library"
     (root / ".publications" / f"{P}.json").write_bytes(b"{not a journal entry")
     before = disk_state(root)
-    with pytest.raises(PublicationRecoveryError, match="cannot be read"):
+    with pytest.raises(PublicationRecoveryError, match="the record of an unfinished save"):
         publication.recover(root)
     with pytest.raises(PublicationRecoveryError):
         publication.delete_voice(root, VOICE_ID, publication_id="next")

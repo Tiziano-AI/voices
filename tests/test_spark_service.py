@@ -144,6 +144,24 @@ def test_a_grant_record_that_does_not_read_whole_is_refused_with_78_and_kept(rig
     assert rig.calls() == []
 
 
+def test_a_save_it_cannot_finish_is_shown_while_it_serves_rather_than_refused(rig: Rig):
+    record = places(rig).outputs / ".publications" / "job-7.0.json"
+    record.parent.mkdir(parents=True)
+    record.write_bytes(b"{not a record")
+    seen: list[tuple[list[dict[str, str]], int]] = []
+
+    def look(client: TestClient) -> None:
+        shown = client.get("/api/service").json()["queue"]["problems"]
+        seen.append((shown, client.get("/api/voices").status_code))
+
+    assert Service(rig, studio(look)).run() == 0
+
+    ((shown, voices),) = seen
+    assert [problem["folder"] for problem in shown] == [str(record)] and voices == 200
+    assert "the record of an unfinished save" in shown[0]["text"]
+    assert record.read_bytes() == b"{not a record"
+
+
 def test_a_listener_that_ends_by_itself_exits_otherwise_so_systemd_restarts_the_service(rig: Rig):
     service = Service(rig, lambda _app, _port, _stop, _serving, _stopping: False)
 

@@ -80,8 +80,10 @@ transcript) skips the lane.
 the queue on one background thread. A failed engine call fails its stage and the job's later stages still run.
 
 A failure to record progress (a full disk, a folder made unwritable) anywhere in a job's path pauses the queue
-instead of ending that thread, and so do outputs or a library that refuse a publication's write; only the engine's
-own failure fails a stage, or a take past the [room kept for takes](studio-jobs.md#kept-takes). `stall` then keeps
+instead of ending that thread, and so do outputs or a library that refuse a publication's write, and a stage's
+publication that committed and cannot be finished yet; only the engine's own failure fails a stage, a take past the
+[room kept for takes](studio-jobs.md#kept-takes), or a publication that, once settled, published nothing
+([receipts](publication.md#receipts)). `stall` then keeps
 since when and why, naming the folder that refused, in words for a person; every job not ended shows it, and the
 lane hears `idle()`. Every 5 seconds the thread proves the store writes again before any lane or engine work, then
 carries on from what each job last recorded, as a restart would, with one difference: an engine call's outcome (its
@@ -150,8 +152,9 @@ as it ends (`tests/test_publication_effects.py`).
 
 ## Recovery
 
-Constructing a runner recovers its store before anything else can reach it. Each job not ended is in one of four
-places, and a start does exactly this:
+Constructing a runner first finishes or undoes the publications a stop left in its library and outputs
+([publication](publication.md#start)), then recovers its store, before anything else can reach it. Each job not
+ended is in one of four places, and a start does exactly this:
 
 1. **Waiting**: kept, in its order, showing `service_restarted`.
 2. **Running** (a stage `running`): the stage never reached `publishing`, so it is proven unpublished. Its staged
@@ -162,7 +165,8 @@ places, and a start does exactly this:
 3. **Publishing**: reconciled under the same id and receipt, with no new synthesis: the kept receipt returns the
    first publication, or the journal finishes or undoes the interrupted one and the stage publishes its staged take.
    A recorded cancel does not undo it, and it is not an interruption. When its outputs or library still refuse the
-   write, it stays `publishing` and the queue publishes it once it can.
+   write, or its publication committed and cannot be finished yet, it stays `publishing` and the queue publishes it
+   once it can.
 4. **A cancel held in memory** because the store could not write: once that process died, nothing is promised
    either way. The restart does not know of it, the job comes back as last recorded (1 or 2 above) and may run; the
    page and the command line say so where they report the cancel held. A store that still cannot write fails the
@@ -170,11 +174,12 @@ places, and a start does exactly this:
 
 Receipts left by `done` stages are dropped. Ambiguous work fails closed. A record that cannot be read, or a second
 record of one client key (only the furthest along runs, else the first submitted), is listed in `problems` (its
-folder and, in plain words, why and what to do) while its folder is there, and the folder is left untouched; as a
+folder and, in plain words, why and what to do) while its folder is there, and the folder is left untouched, as is
+each publication the start had to leave, while its record is there; as a
 job id begins with its client key's mark ([Store](#store)), an unreadable record's key submits nothing
 (`job_record_damaged`, naming the folder) until the folder is removed. A staged take or captured file whose bytes no
-longer match fails its stage with `job_record_damaged`; for a `publishing` stage the message says that whether
-publication happened is unknown and where to look.
+longer match fails its stage with `job_record_damaged`; a `publishing` stage's own publication is settled first, so
+it is `done` when that was published, and otherwise its message says that nothing of it was published.
 
 Ended jobs are kept for 24 hours after they end (`KEEP_ENDED`), then removed at start or when the queue empties;
 their client key may then submit a new job. A job goes only after every receipt it may have left (`<job>` and

@@ -73,6 +73,21 @@ def write_file(dir_fd: int, name: str, data: bytes, mode: int = 0o666) -> None:
         os.close(fd)
 
 
+def fill_file(dir_fd: int, name: str, data: bytes, *, device: int, inode: int) -> None:
+    """Write these bytes into the empty file ``name`` already holds, only while it is that file (``device`` and
+    ``inode``) and still empty; anything else at the name is refused untouched with ``FileExistsError``."""
+    fd = os.open(name, os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    try:
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) != (device, inode) or not stat.S_ISREG(info.st_mode) or info.st_size:
+            raise FileExistsError(f"{name} is no longer the empty file this step made")
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view) :]
+    finally:
+        os.close(fd)
+
+
 def sync_file(dir_fd: int, name: str) -> None:
     """Make one file's contents durable."""
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
@@ -103,7 +118,7 @@ def unlink(dir_fd: int, name: str) -> None:
 
 
 def remove_directory(dir_fd: int, name: str) -> None:
-    """Remove one empty directory."""
+    """Remove one empty directory; a directory that holds anything is refused untouched."""
     os.rmdir(name, dir_fd=dir_fd)
 
 

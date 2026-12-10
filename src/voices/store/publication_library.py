@@ -2,16 +2,21 @@
 
 On disk, in the library root while its journal lock is held:
 
-- Save: journal ``staging``; make ``.<id>.voice/`` and write and sync ``reference.wav``, ``reference.txt`` and
-  ``voice.json`` in it; sync it and the root; journal ``committing``; when overwriting, rename the saved
-  ``<voice_id>/`` to ``.<id>.retired``; rename ``.<id>.voice`` to ``<voice_id>``; sync; when a voice was replaced,
-  journal ``cleaning``, remove ``.<id>.retired`` and sync; close the entry.
+- Save: journal ``staging``; make ``.<id>.voice/`` and journal ``staging`` again with its identity; write and sync
+  ``reference.wav``, ``reference.txt`` and ``voice.json`` in it; sync it and the root; journal ``committing``; when
+  overwriting, rename the saved ``<voice_id>/`` to ``.<id>.retired``; rename ``.<id>.voice`` to ``<voice_id>``; sync;
+  when a voice was replaced, journal ``cleaning``, remove ``.<id>.retired`` and sync; close the entry.
 - Delete: journal ``committing``; rename ``<voice_id>/`` to ``.<id>.deleted``; sync; journal ``cleaning``; remove
   ``.<id>.deleted``; sync; close the entry.
 
-Between the two renames of an overwrite the id is briefly absent; a crash there is finished by recovery.
+Between the two renames of an overwrite the id is briefly absent; a crash there is finished by recovery. A rename
+that recovery finds already made is flushed again before the entry moves on, so an entry never says more than the
+disk holds durably. Undoing a save removes its staged folder only when it is the folder this publication recorded,
+holding nothing but the files a save writes, or, before that identity was recorded, an empty folder; anything else
+is left alone and named.
 """
 
+import errno
 import json
 import os
 import stat
@@ -30,6 +35,7 @@ from voices.store.library_store import REFERENCE_AUDIO_NAME, REFERENCE_TEXT_NAME
 from voices.store.publication_journal import DeleteEntry, Identity, Journal, JournalEntry, VoiceEntry
 
 VOICE_DIRECTORY_MODE = 0o700
+VOICE_ASSETS = frozenset((REFERENCE_AUDIO_NAME, REFERENCE_TEXT_NAME, VOICE_METADATA_NAME))
 
 
 def staged_name(publication_id: str) -> str:
@@ -96,8 +102,15 @@ def begin_save(
     )
     journal.write(entry)
     durable.make_directory(root, staged, VOICE_DIRECTORY_MODE)
+    staged_info = durable.entry(root, staged)
+    if staged_info is None:
+        raise PublicationRecoveryError(f"Publication '{publication_id}' lost its staged voice while staging it.")
+    entry = entry.model_copy(update={"staged": Identity.of(staged_info)})
+    journal.write(entry)  # From here undoing it knows its own folder, whatever it holds.
     staged_fd = durable.open_directory(staged, dir_fd=root)
     try:
+        if Identity.of(os.fstat(staged_fd)) != entry.staged:
+            raise PublicationRecoveryError(f"Publication '{publication_id}' lost its staged voice while staging it.")
         assets = (
             (REFERENCE_AUDIO_NAME, reference_wav),
             (REFERENCE_TEXT_NAME, record.reference_text.encode("utf-8")),
@@ -110,10 +123,7 @@ def begin_save(
     finally:
         os.close(staged_fd)
     durable.sync_directory(root)
-    staged_info = durable.entry(root, staged)
-    if staged_info is None:
-        raise PublicationRecoveryError(f"Publication '{publication_id}' lost its staged voice while staging it.")
-    entry = entry.model_copy(update={"state": "committing", "staged": Identity.of(staged_info)})
+    entry = entry.model_copy(update={"state": "committing"})
     journal.write(entry)
     return entry
 
@@ -145,9 +155,9 @@ def finish_save(journal: Journal, entry: VoiceEntry) -> VoicesError | None:
                     raise _unrecoverable(journal, entry, f"{retired} is taken")
                 durable.rename(root, entry.voice_id, retired)
             durable.rename(root, staged, entry.voice_id)
-            durable.sync_directory(root)
         elif not _is(durable.entry(root, entry.voice_id), entry.staged):
             raise _unrecoverable(journal, entry, f"neither {staged} nor {entry.voice_id} holds the voice it staged")
+        durable.sync_directory(root)  # Also when an earlier attempt made the renames and its flush failed.
         if durable.entry(root, retired) is None:
             journal.complete(entry)
             return None
@@ -160,7 +170,7 @@ def finish_save(journal: Journal, entry: VoiceEntry) -> VoicesError | None:
 
 def _undo_save(journal: Journal, entry: VoiceEntry) -> VoicesError:
     """Remove a save's staged voice because its target changed under it; nothing of it was published."""
-    durable.remove_tree(journal.root_fd, staged_name(entry.publication_id))
+    _remove_staged(journal, entry)
     durable.sync_directory(journal.root_fd)
     journal.remove(entry.publication_id)
     if entry.replaced is None and not entry.overwrite:
@@ -175,11 +185,37 @@ def roll_back_save(journal: Journal, entry: VoiceEntry) -> None:
     staged = staged_name(entry.publication_id)
     info = durable.entry(journal.root_fd, staged)
     if info is not None:
-        if not durable.is_directory(info):
-            raise _unrecoverable(journal, entry, f"{staged} holds something it did not write")
-        durable.remove_tree(journal.root_fd, staged)
+        if entry.staged is not None:
+            if not _is(info, entry.staged):
+                raise _unrecoverable(journal, entry, f"{staged} holds something it did not write")
+            _remove_staged(journal, entry)
+        else:  # Made before its identity was recorded: it is this save's only while it is still empty.
+            if not durable.is_directory(info):
+                raise _unrecoverable(journal, entry, f"{staged} holds something it did not write")
+            try:
+                durable.remove_directory(journal.root_fd, staged)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                    raise
+                raise _unrecoverable(journal, entry, f"{staged} holds something it did not write") from exc
         durable.sync_directory(journal.root_fd)
     journal.remove(entry.publication_id)
+
+
+def _remove_staged(journal: Journal, entry: VoiceEntry) -> None:
+    """Remove the staged folder this save recorded, which holds nothing but the files a save writes."""
+    staged = staged_name(entry.publication_id)
+    fd = durable.open_directory(staged, dir_fd=journal.root_fd)
+    try:
+        children = sorted(os.listdir(fd))
+        ours = all(name in VOICE_ASSETS and durable.is_regular_file(durable.entry(fd, name)) for name in children)
+        if Identity.of(os.fstat(fd)) != entry.staged or not ours:
+            raise _unrecoverable(journal, entry, f"{staged} holds something it did not write")
+        for name in children:
+            durable.unlink(fd, name)
+    finally:
+        os.close(fd)
+    durable.remove_directory(journal.root_fd, staged)
 
 
 def begin_delete(
@@ -213,7 +249,7 @@ def finish_delete(journal: Journal, entry: DeleteEntry) -> None:
                 journal.complete(entry)  # The voice it was asked to delete no longer holds that name.
                 return
             durable.rename(root, entry.voice_id, deleted)
-            durable.sync_directory(root)
+        durable.sync_directory(root)  # Also when an earlier attempt made the rename and its flush failed.
         entry = entry.model_copy(update={"state": "cleaning"})
         journal.write(entry)
     _clear(journal, entry, deleted, entry.deleted)
@@ -221,13 +257,13 @@ def finish_delete(journal: Journal, entry: DeleteEntry) -> None:
 
 
 def _clear(journal: Journal, entry: JournalEntry, name: str, identity: Identity | None) -> None:
-    """Remove a hidden directory this publication moved aside, after checking it is that directory."""
+    """Remove a hidden directory this publication moved aside, after checking it is that directory; one found gone
+    already is flushed gone again, as its earlier removal's flush may have failed."""
     info = durable.entry(journal.root_fd, name)
-    if info is None:
-        return
-    if not _is(info, identity):
-        raise _unrecoverable(journal, entry, f"{name} is not the voice it moved aside")
-    durable.remove_tree(journal.root_fd, name)
+    if info is not None:
+        if not _is(info, identity):
+            raise _unrecoverable(journal, entry, f"{name} is not the voice it moved aside")
+        durable.remove_tree(journal.root_fd, name)
     durable.sync_directory(journal.root_fd)
 
 
@@ -240,6 +276,6 @@ def _unrecoverable(journal: Journal, entry: JournalEntry, reason: str) -> Public
     """Describe library work that cannot be finished without touching what it did not write."""
     return PublicationRecoveryError(
         f"Unfinished {entry.kind} '{entry.publication_id}' of voice '{entry.voice_id}' in {journal.root} cannot be "
-        f"finished: {reason}. Nothing was changed. Resolve that, then run the command again; its record is "
-        f"{journal.entry_path(entry.publication_id)}."
+        f"finished: {reason}. Nothing was changed. Once that is resolved, the next save there or the next start "
+        f"finishes it; its record is {journal.entry_path(entry.publication_id)}."
     )

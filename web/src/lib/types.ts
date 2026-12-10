@@ -187,13 +187,13 @@ export interface JobView {
   received_at: number;
 }
 
-/** A kept job folder the Studio does not act on, such as one whose record cannot be read, in plain words. */
+/** What the Studio leaves as it is: a job folder whose record cannot be read, or a save it could not finish. */
 export interface JobProblem {
   folder: string;
   text: string;
 }
 
-/** What serves this Studio; the page reads the kept job folders its queue cannot act on. */
+/** What serves this Studio; the page reads the job folders and interrupted saves it leaves as they are. */
 export interface ServiceView {
   home: Home;
   queue: { problems: JobProblem[] };

@@ -40,7 +40,7 @@ clearing the board cancels the jobs it started. Until the Studio records a cance
 dialog) says what it owes: held cancels, which the watch follows and sends again to a Studio that restarted and
 forgot them while the page is open (meanwhile such a job may run again); a cancel that could not reach the Studio,
 sent again until it does; or one refused, until dismissed. A refused submit shows its detail where it was asked for, and in full above the board when
-the Studio takes no new work (429, 503). The kept job folders the queue does not act on are named in a banner, read
-once as the page loads.
+the Studio takes no new work (429, 503). The kept job folders the queue does not act on, and the interrupted saves the
+Studio's start could not finish, are named in a banner, read once as the page loads.
 
 `web/tests/studio-gateway.spec.ts` drives each kind of answer in a browser against a fixture Studio.

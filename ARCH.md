@@ -94,7 +94,7 @@ Sidecar names and `output_audio` must be matching canonical basenames. The outpu
 
 ### Publication
 
-`voices.store.publication` makes every save, overwrite, delete, render and export. Under the root's `.publications/` lock it stages hidden `.<publication_id>.*` names, flushes them and journals `committing` (the commit point); one rename then installs a voice (an overwrite first moves the old aside, briefly leaving the id absent) or two no-clobber links show a render pair. Each publication and `recover()` finish committed work, undo the rest and refuse names they did not write; with `keep_receipt` a repeated id returns its first result. Its module docstrings give each exact sequence.
+`voices.store.publication` makes every save, overwrite, delete, render and export. Under the root's `.publications/` lock it stages hidden `.<publication_id>.*` names, flushes them and journals `committing` (the commit point); one rename then installs a voice (an overwrite first moves the old aside) or two no-clobber links show a render pair. Recovery runs at every Studio and service start and before each publication, acts only on records and staged objects it has validated, and never advances a record past an unflushed change; [publication](docs/publication.md) owns that contract.
 
 ## CLI projection contracts
 

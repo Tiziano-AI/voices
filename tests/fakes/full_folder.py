@@ -1,9 +1,9 @@
 """A disk that is full under one folder: the outputs or the library a publication writes into.
 
-While :attr:`FullFolder.full` is set, every durable write under that folder that would take space (a file written, a
-folder made, a name linked) fails with ENOSPC, as on a full disk; reading, renaming and removing still work, and the
-job store, elsewhere, still records. ``steps`` narrows which writes find it full, so a test can let a publication
-commit and refuse only its last step.
+While :attr:`FullFolder.full` is set, every durable write under that folder that would take space (a file made or
+filled, a folder made, a name linked) fails with ENOSPC, as on a full disk; reading, renaming and removing still work,
+and the job store, elsewhere, still records. ``steps`` narrows which writes find it full, so a test can let a
+publication commit and refuse only its last step.
 """
 
 import errno
@@ -18,7 +18,7 @@ import pytest
 from voices.store import durable
 
 FULL = "No space left on device"
-STEPS = ("write_file", "make_directory", "link")
+STEPS = ("write_file", "fill_file", "make_directory", "link")
 
 
 def folder_of(fd: int) -> Path:
@@ -44,11 +44,11 @@ class FullFolder:
         self.full.clear()
 
     def _refusing(self, step: str, real: Callable[..., None]) -> Callable[..., None]:
-        def write(dir_fd: int, *arguments: object) -> None:
+        def write(dir_fd: int, *arguments: object, **options: object) -> None:
             folder = folder_of(dir_fd)
             if self.full.is_set() and (folder == self.root or self.root in folder.parents):
                 self.refused.append(step)
                 raise OSError(errno.ENOSPC, FULL)
-            real(dir_fd, *arguments)
+            real(dir_fd, *arguments, **options)
 
         return write

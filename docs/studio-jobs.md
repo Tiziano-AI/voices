@@ -15,7 +15,7 @@
 | `POST /api/jobs/{id}/stages/{i}/export` | Publishes a preview take to the outputs once. |
 | `POST /api/clone/save` | `{review_job_id, voice_id, name, transcript, overwrite}`: publishes a finished review's take as a voice once. |
 | `POST /api/clone/save-file` | Multipart reviewed take with voice id, name, transcript, language and `overwrite`: saves it as a clone voice, as `voices clone save` does; no job. |
-| `GET /api/service`, `POST /api/service/release` | Home, version, loaded source digest, library, outputs, queue counts, the pause (`queue.stalled`: `since`, `text`, or null), held cancels (`queue.cancels_held`), the kept job folders the queue does not act on (`queue.problems`: `folder`, `text`) and the one public origin the listener admits besides loopback (`public_origin`, or null); release gives the accelerator back once idle (the Mac has none to give). |
+| `GET /api/service`, `POST /api/service/release` | Home, version, loaded source digest, library, outputs, queue counts, the pause (`queue.stalled`: `since`, `text`, or null), held cancels (`queue.cancels_held`), what the Studio leaves as it is (`queue.problems`: `folder`, `text`), being kept job folders the queue does not act on and saves a stop interrupted that it could not finish and the one public origin the listener admits besides loopback (`public_origin`, or null); release gives the accelerator back once idle (the Mac has none to give). |
 
 A view carries `state`, `revision`, `cancel_requested`, `reason` (a queued job's, or `queue_stalled` with the
 pause's text on every job not ended while the queue is paused), `ahead` (unended jobs submitted before it) and
@@ -55,5 +55,6 @@ under the bounds above.
 Each library and outputs pair has one store, `~/.local/state/voices/studio/<pair>/jobs`, where `<pair>` is the first
 16 hex digits of the SHA-256 of both resolved paths. The folder must be private to the user. The Studio holds
 `studio.lock` there with `flock` while it runs, so a second Studio on the same pair is refused with `studio_in_use`;
-the lock goes with the process. A restart recovers per [Recovery](jobs.md#recovery): queued work runs again, published
-stages never do, and kept takes stay exportable. An open page keeps following its jobs by id across the restart.
+the lock goes with the process. Holding it, a start finishes or undoes the saves a stop interrupted in the library and
+outputs ([publication](publication.md#start)), then recovers per [Recovery](jobs.md#recovery): queued work runs again,
+published stages never do, and kept takes stay exportable. An open page keeps following its jobs by id across the restart.

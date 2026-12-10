@@ -23,6 +23,7 @@ from voices.store import durable
 EFFECTS = (
     "make_directory",
     "write_file",
+    "fill_file",
     "sync_file",
     "sync_directory",
     "link",
@@ -76,7 +77,7 @@ class CrashingDisk:
             monkeypatch.setattr(durable, name, self._wrap(name, getattr(durable, name)))
 
     def _wrap(self, name: str, effect: Callable[..., None]) -> Callable[..., None]:
-        def act(*args: object) -> None:
+        def act(*args: object, **options: object) -> None:
             if self.crashed:
                 raise Crash(f"no effect after the crash: {name}")
             self.trace.append(_describe(name, args))
@@ -86,7 +87,7 @@ class CrashingDisk:
                 self.crashed = True
                 raise Crash(f"crashed before effect {len(self.trace)}: {self.trace[-1]}")
             if name not in ("sync_file", "sync_directory"):
-                effect(*args)
+                effect(*args, **options)
 
         return act
 

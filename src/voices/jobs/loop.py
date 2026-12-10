@@ -1,15 +1,17 @@
 """The queue's background thread, and what it does when the job store cannot record its progress.
 
 The thread takes the next stage while any job waits and sleeps until a submit or :meth:`QueueLoop.close` otherwise.
-A step that raises means the store cannot record progress (a full disk, a folder made unwritable), or the outputs or
-library a stage publishes into cannot be written. Nothing is lost, because every job still holds the last state it
-recorded, but nothing may run until the store records again. The queue then stalls: it keeps why and since when
-(``stall``), naming the folder that refused, which waiting jobs and the service view show; tells the lane the queue
-is idle so a worker does not hold the GPU meanwhile; and every ``retry`` seconds proves the store can write before
-it steps again. It carries on by itself, from the recorded state, as a restart would: a stage recorded
-as publishing publishes again under its id, which returns the first publication, and a stage whose result was never
-recorded runs its engine call again. A published stage never runs twice. A cancel made meanwhile is held in memory
-(``voices.jobs.book``); each step records the held ones first, so a cancelled job never runs again.
+A step that raises means the store cannot record progress (a full disk, a folder made unwritable), the outputs or
+library a stage publishes into cannot be written, or a publication that began there cannot be finished yet (its job
+stays publishing, never failed, until it can: ``voices.jobs.stage_runner``). Nothing is lost, because every job still
+holds the last state it recorded, but nothing may run until the store records again. The queue then stalls: it keeps
+why and since when (``stall``), naming the folder that refused, which waiting jobs and the service view show; tells
+the lane the queue is idle so a worker does not hold the GPU meanwhile; and every ``retry`` seconds proves the store
+can write before it steps again. It carries on by itself, from the recorded state, as a restart would: a stage
+recorded as publishing publishes again under its id, which returns the first publication or finishes the one that
+began, and a stage whose result was never recorded runs its engine call again. A published stage never runs twice.
+A cancel made meanwhile is held in memory (``voices.jobs.book``); each step records the held ones first, so a
+cancelled job never runs again.
 """
 
 import threading
@@ -18,7 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from voices.domain.errors import JobStoreUnwritableError
+from voices.domain.errors import JobStoreUnwritableError, PublicationUnfinishedError
 from voices.jobs.book import JobBook
 from voices.jobs.lane import Lane
 
@@ -35,7 +37,12 @@ class Stall:
 
 def stall_text(root: Path, fault: Exception) -> str:
     """Say, for the person at the Studio, why nothing runs and what makes it run again: the folder that refused a
-    write when the fault names one, the job store's ``root`` otherwise."""
+    write when the fault names one, the job store's ``root`` otherwise, or the save that cannot be finished yet."""
+    if isinstance(fault, PublicationUnfinishedError):
+        return (
+            f"The queue is paused because a save it began in {fault.root} cannot be finished yet. {fault} "
+            "That job keeps waiting rather than failing, and the queue tries again by itself every few seconds."
+        )
     if isinstance(fault, JobStoreUnwritableError):
         root, cause = fault.root, fault.cause
     else:

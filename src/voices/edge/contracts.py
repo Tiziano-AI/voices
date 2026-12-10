@@ -307,7 +307,8 @@ class QueueStallView(BaseModel):
 
 
 class JobProblemView(BaseModel):
-    """A kept job folder the queue does not act on (an unreadable record): the folder, and what to do in plain words."""
+    """What Voices found and left as it is: a job folder whose record cannot be read, or a save a stop interrupted
+    that it could not finish (its record), and what to do, in plain words."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -319,7 +320,7 @@ class QueueView(BaseModel):
     """How many of this home's kept jobs wait, run or have ended, and why the queue is paused, if it is.
 
     ``cancels_held`` counts cancels honoured but not yet recorded, because the store cannot record them: a restart
-    before it can forgets them. ``problems`` lists the kept job folders the queue does not act on.
+    before it can forgets them. ``problems`` lists the job folders and interrupted saves it leaves as they are.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)

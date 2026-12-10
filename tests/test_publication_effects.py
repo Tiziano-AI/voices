@@ -2,9 +2,10 @@
 they rely on.
 
 A crash test cannot see whether bytes were flushed before the step that depends on them, so the order is pinned
-here: every staged file is flushed before the committing entry; every entry is flushed before it counts; every
-link or rename is flushed before the entry that records it is closed. A job's record is flushed before it is shown,
-and a file it names is flushed before that record.
+here: a staged file or folder is made empty and its identity journaled before anything is written into it; every
+staged file, and the folder holding the published name, is flushed before the committing entry; every entry is
+flushed before it counts; every link or rename is flushed before the entry that records it is closed. A job's record
+is flushed before it is shown, and a file it names is flushed before that record.
 """
 
 import fcntl
@@ -41,6 +42,7 @@ def journal_write(state: str) -> list[tuple[str, ...]]:
 CLOSE = [("unlink", ".publications", ENTRY), ("sync_directory", ".publications")]
 STAGE_VOICE = [
     ("make_directory", "library", f".{P}.voice"),
+    *journal_write("staging"),  # Now with the staged folder's identity, before anything goes into it.
     ("write_file", f".{P}.voice", "reference.wav"),
     ("sync_file", f".{P}.voice", "reference.wav"),
     ("write_file", f".{P}.voice", "reference.txt"),
@@ -65,11 +67,15 @@ def clear(name: str) -> list[tuple[str, ...]]:
 EXPECTED = {
     "render": [
         *journal_write("staging"),
-        ("write_file", "test_voice", f".{P}.wav"),
-        ("sync_file", "test_voice", f".{P}.wav"),
+        ("write_file", "test_voice", f".{P}.wav"),  # Both made empty...
         ("write_file", "test_voice", f".{P}.json"),
+        *journal_write("staging"),  # ...their identities journaled, and only then filled.
+        ("fill_file", "test_voice", f".{P}.wav"),
+        ("sync_file", "test_voice", f".{P}.wav"),
+        ("fill_file", "test_voice", f".{P}.json"),
         ("sync_file", "test_voice", f".{P}.json"),
         ("sync_directory", "test_voice"),
+        ("sync_directory", "outputs"),  # The voice's folder is durable in the outputs too.
         *journal_write("committing"),
         ("link", "test_voice", f".{P}.wav", f"{NAME}.wav"),
         ("link", "test_voice", f".{P}.json", f"{NAME}.json"),  # The pair becomes visible here.

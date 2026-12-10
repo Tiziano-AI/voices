@@ -204,7 +204,7 @@ def test_a_staged_take_that_changed_on_disk_fails_closed_instead_of_publishing_i
     assert (ended.state, ended.stages[0].state) == ("failed", "failed")
     assert error is not None
     assert error.code == "job_record_damaged"
-    assert f"Whether publication '{job.id}.0' already happened is unknown: look in" in error.message
+    assert error.message.endswith("no longer holds the bytes its job recorded. Nothing of it was published.")
     drain(again)
     assert engine.calls == []
     assert list_output_artifacts(tmp_path / "outputs", "test_voice") == []

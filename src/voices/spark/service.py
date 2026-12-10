@@ -1,12 +1,12 @@
 """The DGX Spark home's one service, ``voices serve``, which its systemd user unit runs.
 
-It starts in this order, and listens only at the end: prepare the private state folder (an unsafe one is refused,
-never repaired); take the service lock once every process of an earlier service, its worker included, has let it
-go; give back a grant an earlier service recorded, however long the host answers ``wait``; check that this machine
-has what the service needs; finish the library's and the outputs' interrupted publications and recover the job
-store; then listen on 127.0.0.1:8765 with the Studio and the job API, the runner on the lane, the lane's watchdog
-and quiet period. It never imports Torch or MLX. It listens on 127.0.0.1 whatever public origin it admits: the
-public hostname is a tunnel on this machine, never a wider bind.
+It starts in this order, and listens only at the end: prepare the private state folder (an unsafe one is refused, never
+repaired); take the service lock once every process of an earlier service, its worker included, has let it go; give back
+a grant an earlier service recorded, however long the host answers ``wait``; check that this machine has what the
+service needs; build the Studio, whose runner finishes the library's and the outputs' interrupted publications (one it
+must leave is shown, never a refusal) and recovers the job store; then listen on 127.0.0.1:8765 with the Studio and the
+job API, the runner on the lane, the lane's watchdog and quiet period. It never imports Torch or MLX. It listens on
+127.0.0.1 whatever public origin it admits: the public hostname is a tunnel on this machine, never a wider bind.
 
 Each stage is said to systemd, whose status text ``voices service status`` reads, and to the journal; ``serving``
 only once the listener accepts. A refusal no restart can cure exits :data:`~voices.domain.errors.EXIT_REFUSED`,
@@ -37,7 +37,6 @@ from voices.domain.errors import (
     EXIT_OK,
     GrantRecordError,
     InvalidInputError,
-    PublicationRecoveryError,
     ServiceControlError,
     ServiceRefusedError,
     SparkStateError,
@@ -54,7 +53,6 @@ from voices.spark.places import SparkPlaces, check
 from voices.spark.service_status import Stage, status_line
 from voices.spark.slot_cli import Runner, SlotCli, run_command
 from voices.spark.worker_engine import WorkerEngine
-from voices.store import publication
 
 EXIT_LISTENER_ENDED: Final = 1
 LISTEN_GRACE: Final = 3  # Seconds open requests get to finish once the service stops.
@@ -142,11 +140,6 @@ def _settle_then_serve(
     missing = check(places, parts.which).refusals()
     if missing:
         raise _refused(parts, " ".join(missing))
-    try:
-        for root in (places.library, places.outputs):
-            publication.recover(root)
-    except PublicationRecoveryError as error:
-        raise _refused(parts, str(error)) from error
     app = create_edge_app(
         library=places.library, out_dir=places.outputs, engine=WorkerEngine(lane), job_root=places.jobs,
         web_dist=places.web_dist, spool_parent=parts.spool_parent, public_origin=public, lane=lane,

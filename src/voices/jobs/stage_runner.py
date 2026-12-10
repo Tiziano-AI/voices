@@ -10,9 +10,11 @@ to the job's folder and recorded, and a kind that publishes marks the stage ``pu
 Once a stage has ended, the captured files no stage left to run reads are removed.
 
 Only the engine's own failure fails a stage, or a take that would pass the room kept for takes, which ends its job
-before the take is kept. A store that refuses a write (a full disk, a folder made unwritable) raises out of
-:meth:`StageRunner.run`, so the queue pauses with every job as it last recorded it; so do outputs or a library that
-refuse a publication's write, and the stage stays ``publishing`` until it publishes, once. An engine call's outcome
+before the take is kept, or a publication that, once settled, published nothing. A store that
+refuses a write (a full disk, a folder made unwritable) raises out of :meth:`StageRunner.run`, so the queue pauses
+with every job as it last recorded it; so do outputs or a library that refuse a publication's write, and a
+publication that began and cannot be finished yet (committed, or its record cannot say): the stage stays
+``publishing`` until it publishes, once, and is never told failed meanwhile. An engine call's outcome
 (its take or its failure) that the store would not keep or record is kept in memory meanwhile: the stage's next
 attempt records it without asking for a worker or running the engine again. Any other stage found ``running`` was cut
 short by a pause before its outcome was recorded: it goes back to ``pending`` and runs again, waiting for its worker
@@ -25,13 +27,21 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
 
-from voices.domain.errors import JobQueueFullError, JobRecordError, JobStoreUnwritableError, VoicesError
+from voices.domain.errors import (
+    JobQueueFullError,
+    JobRecordError,
+    JobStoreUnwritableError,
+    PublicationConflictError,
+    PublicationUnfinishedError,
+    VoicesError,
+)
 from voices.jobs.book import JobBook
 from voices.jobs.kind import Kind, StageContext, StageOutput
 from voices.jobs.lane import Attempt, Lane, LaneInterruption
 from voices.jobs.latch import PermittedEngine
 from voices.jobs.model import (
     Job,
+    JsonObject,
     Stage,
     StageError,
     after_stage,
@@ -41,7 +51,7 @@ from voices.jobs.model import (
     waiting,
     with_stage,
 )
-from voices.jobs.stages import KINDS, publication_failure
+from voices.jobs.stages import KINDS, publication_failure, published_result
 from voices.jobs.store import encode, stage_output_name, unwritable
 from voices.store import publication
 
@@ -121,28 +131,33 @@ class StageRunner:
         self._settle(attempt, kind, outcome, attempt.attempt_id, None)
 
     def publish(self, job_id: str, index: int) -> None:
-        """Publish one stage as ``<job>.<index>``; a repeat after a crash returns the first publication. A folder that
-        refuses the publication's write raises :class:`JobStoreUnwritableError`, which pauses the queue: the
-        publication undid what it staged, or finishes what it committed when it is repeated."""
+        """Publish one stage as ``<job>.<index>``; a repeat after a crash returns the first publication.
+
+        A folder that refuses the publication's write raises :class:`JobStoreUnwritableError`, and a publication that
+        began and cannot be finished yet :class:`PublicationUnfinishedError`; either pauses the queue with the stage
+        still ``publishing``, and the repeat finishes what was committed. Any other failure settles the stage's own
+        publication and ends the stage as its receipt then shows: ``failed`` only when nothing of it was published,
+        ``done`` when it was."""
         job = self._book.get(job_id)
         stage, kind = job.stages[index], KINDS[job.kind]
         publication_id = job.publication_id(index)
         try:
-            if kind.publish is None or stage.output is None or stage.output_sha256 is None:
+            if kind.publish is None or kind.publication_root is None or stage.output is None or not stage.output_sha256:
                 raise JobRecordError(f"Stage {index} of job {job_id} has nothing recorded to publish.")
             audio = self._book.store.read_blob(job_id, stage_output_name(index), stage.output_sha256)
             try:
                 result = kind.publish(stage.output, audio, publication_id, self._context)
             except OSError as error:
-                if kind.publication_root is None:
-                    raise
                 raise unwritable(kind.publication_root(self._context), error) from error
-        except JobStoreUnwritableError:
+        except JobStoreUnwritableError, PublicationUnfinishedError:
             raise
         except Exception as error:
-            failure = publication_failure(error, publication_id, kind, self._context)
-            self._book.change(job_id, _close_stage(index, state="failed", error=failure))
-            return
+            reconciled = self._reconciled(kind, publication_id, error)
+            if reconciled is None:
+                failure = publication_failure(error)
+                self._book.change(job_id, _close_stage(index, state="failed", error=failure))
+                return
+            result = reconciled
         self._book.change(job_id, _close_stage(index, state="done", result=result))
         self.forget(kind, publication_id)
 
@@ -163,6 +178,24 @@ class StageRunner:
                 kept = self._book.store.sizes(job.id)
                 for name in sorted(unread & kept.keys()):
                     self._book.store.remove_blob(job.id, name, flush=False)
+
+    def _reconciled(self, kind: Kind, publication_id: str, error: Exception) -> JsonObject | None:
+        """After a publication failed, settle it as recovery would and read its receipt: return what it published, or
+        None when nothing of it was or will be published (it never began, or was undone). Raise
+        :class:`PublicationUnfinishedError` while it is committed and cannot be finished yet, or its record cannot say:
+        the queue then waits and settles it again."""
+        if kind.publication_root is None or isinstance(error, PublicationConflictError):
+            return None  # Another publication holds the id, or its own refusal undid it: this one never happens.
+        root = kind.publication_root(self._context)
+        try:
+            found = publication.receipt(root, publication_id) if publication.published(root, publication_id) else None
+        except OSError as cause:
+            raise unwritable(root, cause) from error
+        except VoicesError as cause:
+            raise PublicationUnfinishedError(str(cause), root=root) from error
+        if found is not None and found.state == "done":
+            return published_result(found)
+        return None
 
     def discard_output(self, job_id: str, index: int) -> None:
         with suppress(OSError, VoicesError):

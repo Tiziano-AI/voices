@@ -1,4 +1,5 @@
-"""The four publications the crash tests stop at every effect: a render, a new voice, an overwrite and a delete."""
+"""The four publications the crash tests stop at every effect: a render, a new voice, an overwrite and a delete; and
+:func:`crashed_before`, which leaves one as a process killed just before a chosen effect would."""
 
 import shutil
 from collections.abc import Callable
@@ -6,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+import pytest
+from fakes.crashing_disk import Crash, CrashingDisk
 from helpers import make_design_draft, save_voice
 
 from voices.catalog import MAC
@@ -130,3 +133,23 @@ SCENARIOS = [
     ),
     Scenario("delete", "library", _library_with(VOICE_ID, "other_voice"), _delete_act, _library_view),
 ]
+
+
+def crashed_before(
+    name: str, tmp_path: Path, effect: tuple[str, ...], *, keep_receipt: bool = False, occurrence: int = 1
+) -> Path:
+    """Prepare a scenario's old state, kill its publication just before the ``occurrence``-th ``effect``, and return
+    the root."""
+    scenario = next(scenario for scenario in SCENARIOS if scenario.name == name)
+    probe, base = tmp_path / "probe", tmp_path / "crashed"
+    scenario.prepare(probe)
+    with pytest.MonkeyPatch.context() as patch:
+        disk = CrashingDisk(patch)
+        scenario.act(probe, keep_receipt)
+    scenario.prepare(base)
+    at = [index for index, made in enumerate(disk.trace) if made == effect][occurrence - 1]
+    with pytest.MonkeyPatch.context() as patch:
+        CrashingDisk(patch, at + 1)
+        with pytest.raises(Crash):
+            scenario.act(base, keep_receipt)
+    return scenario.root(base)

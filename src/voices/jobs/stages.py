@@ -302,16 +302,20 @@ def save_voice(output: JsonObject, audio: bytes, publication_id: str, context: S
     return {"voice_id": saving.voice.id}
 
 
-def publication_failure(error: Exception, publication_id: str, kind: Kind, context: StageContext) -> StageError:
-    """Word a failed publication so a person knows whether anything may have been published and where to look."""
-    root = None if kind.publication_root is None else kind.publication_root(context)
-    if isinstance(error, JobRecordError):
-        note = f"Whether publication '{publication_id}' already happened is unknown: look in {root} before retrying."
-        return StageError.of(error, note)
-    if isinstance(error, VoicesError):
+def publication_failure(error: Exception) -> StageError:
+    """Word a publication that failed, recorded only once settling it showed nothing of it was published: a product
+    refusal says so itself; anything else is told that nothing was published."""
+    if isinstance(error, VoicesError) and not isinstance(error, JobRecordError):
         return StageError.of(error)
-    note = f"Publication '{publication_id}' may be left unfinished; the next save in {root} finishes or undoes it."
-    return StageError.of(error, note)
+    return StageError.of(error, "Nothing of it was published.")
+
+
+def published_result(found: publication.Receipt) -> JsonObject:
+    """What a stage records for a publication an earlier attempt finished, read back from its receipt: the same
+    result :func:`publish_speech` or :func:`save_voice` returns."""
+    if found.kind == "render":
+        return {"voice_id": found.voice_id, "wav": found.wav, "sidecar": found.sidecar}
+    return {"voice_id": found.voice_id}
 
 
 def _outputs(context: StageContext) -> Path:

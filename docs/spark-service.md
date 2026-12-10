@@ -44,8 +44,9 @@ Nothing here imports Torch or MLX, and nothing but the service's lane runs DGX's
 3. Settle a recorded grant before anything else: say `settling`, then release it every 10 s (every 0.25 s once a
    notice for it is live) until the host answers `released`. After each try the status text carries the host's
    words. A `wait` is retried in process, never turned into an exit; the grant is never adopted.
-4. Say `starting`, check the machine, finish the library's and the outputs' interrupted publications, then build the
-   Studio, whose job store recovers its jobs.
+4. Say `starting`, check the machine, then build the Studio, whose runner finishes or undoes the library's and the
+   outputs' interrupted publications and recovers its jobs; one it must leave is shown in `queue.problems`, never a
+   refusal ([publication](publication.md#start)).
 5. Listen with the Studio and the job API, the runner on the lane, and the lane's watchdog and quiet period; say
    `serving` only once the bound socket accepts, so a command that follows finds the Studio.
 
@@ -71,7 +72,7 @@ too (`service_restarted`), instead of failing it as a worker that exits by itsel
 | Status | When | systemd |
 | --- | --- | --- |
 | 0 | Stopped | Done |
-| 78 | Refused: what a restart cannot cure. An unsafe state folder; a grant record that cannot be read; FFmpeg not on `PATH`; no installed speech engine matching its lock; a worker file or the Studio's pages missing from this install; a pinned snapshot missing from the hub; an interrupted publication that cannot be finished | Not restarted (`RestartPreventExitStatus`) |
+| 78 | Refused: what a restart cannot cure. An unsafe state folder; a grant record that cannot be read; FFmpeg not on `PATH`; no installed speech engine matching its lock; a worker file or the Studio's pages missing from this install; a pinned snapshot missing from the hub | Not restarted (`RestartPreventExitStatus`) |
 | 1 | The listener ended by itself | Restarted |
 | 5 | The port is taken (`service_control`): it says `stopping` with the port and that another program holds it | Restarted |
 | other | Anything else | Restarted |

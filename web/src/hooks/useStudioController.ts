@@ -78,7 +78,7 @@ export function useStudioController(): StudioController {
     setEdgeMessage(null);
     try {
       setUiConfig(await fetchUiConfig());
-      // The job folders the queue cannot act on are told, never awaited: they hold up no other work. A Studio that
+      // What the Studio leaves as it is (job folders, interrupted saves) is told, never awaited: they hold up no other work. A Studio that
       // cannot answer this shows that where the page next asks it for anything.
       void fetchService().then(
         (service) => setJobProblems(service.queue.problems),

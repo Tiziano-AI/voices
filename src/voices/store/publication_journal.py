@@ -3,21 +3,28 @@
 ``<root>/.publications/`` holds a lock that serializes every publication in that root, plus one
 ``<publication_id>.json`` entry for each publication that has begun and not finished (or that finished and keeps a
 receipt for its caller). Every reader skips hidden names, so neither the journal nor anything staged is visible.
+
+An entry is read back only whole and consistent: every name it gives is one name in its root or folder (a voice id,
+a render's canonical pair), its fields agree with each other and with its kind (a voice saved under its own id, the
+digest of what it publishes recomputed from what it records, the identities its state needs), so recovery never acts
+on a name or object a damaged or changed entry points to. An entry that fails is left as it is and named.
 """
 
 import fcntl
+import hashlib
+import json
 import os
 import re
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator, model_validator
 
-from voices.domain.contracts import VoiceRecord
+from voices.domain.contracts import OUTPUT_ARTIFACT_NAME_PATTERN, VOICE_ID_PATTERN, OutputDraft, VoiceRecord
 from voices.domain.errors import InvalidInputError, PublicationRecoveryError
 from voices.store import durable
 
@@ -26,7 +33,9 @@ LOCK_NAME = ".lock"
 ENTRY_SUFFIX = ".json"
 TEMPORARY_SUFFIX = ".tmp"
 MAX_PUBLICATION_ID_LENGTH = 120
+MAX_ENTRY_BYTES = 1024 * 1024
 _PUBLICATION_ID = re.compile(r"[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9_-]+)*")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 # staging: names reserved, staged bytes not yet durable; undone by removing what was staged.
 # committing: everything staged is durable; finished by linking or renaming into place.
@@ -50,13 +59,19 @@ def new_publication_id() -> str:
     return uuid4().hex
 
 
+def payload_digest(kind: str, **parts: object) -> str:
+    """Digest what a publication publishes, so a repeated id is recognized as the same publication or refused."""
+    document = json.dumps({"kind": kind, **parts}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(document.encode("utf-8")).hexdigest()
+
+
 class Identity(BaseModel):
     """The file-system object a name held, so recovery acts only on what its own publication made."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    device: int
-    inode: int
+    device: int = Field(ge=0)
+    inode: int = Field(ge=0)
 
     @classmethod
     def of(cls, info: os.stat_result) -> "Identity":
@@ -74,19 +89,69 @@ class _Entry(BaseModel):
     payload_sha256: str
     voice_id: str
 
+    @field_validator("publication_id")
+    @classmethod
+    def _one_publication_id(cls, value: str) -> str:
+        if len(value) > MAX_PUBLICATION_ID_LENGTH or _PUBLICATION_ID.fullmatch(value) is None:
+            raise ValueError("is not a publication id")
+        return value
+
+    @field_validator("payload_sha256")
+    @classmethod
+    def _one_digest(cls, value: str) -> str:
+        if _SHA256.fullmatch(value) is None:
+            raise ValueError("is not a SHA-256 digest")
+        return value
+
+    @field_validator("voice_id")
+    @classmethod
+    def _one_voice_id(cls, value: str) -> str:
+        if VOICE_ID_PATTERN.fullmatch(value) is None:
+            raise ValueError("is not one voice id")
+        return value
+
+
+def _require(condition: bool, reason: str) -> None:
+    if not condition:
+        raise ValueError(reason)
+
 
 class RenderEntry(_Entry):
-    """A WAV and its sidecar linked into ``<outputs>/<voice_id>/`` under names reserved for this publication."""
+    """A WAV and its sidecar linked into ``<outputs>/<voice_id>/`` under names reserved for this publication.
+
+    ``draft`` and ``wav_sha256`` are what it publishes; the staged identities are recorded once the staged files
+    exist, before any byte is written into them.
+    """
 
     kind: Literal["render"] = "render"
+    draft: OutputDraft
+    wav_sha256: str
     wav: str
     sidecar: str
     staged_wav: Identity | None = None
     staged_sidecar: Identity | None = None
 
+    @model_validator(mode="after")
+    def _consistent(self) -> Self:
+        stem = self.wav.removesuffix(".wav")
+        _require(OUTPUT_ARTIFACT_NAME_PATTERN.fullmatch(self.wav) is not None, "wav is not a render's WAV name")
+        _require(self.wav.endswith(".wav") and self.sidecar == f"{stem}.json", "sidecar does not pair with wav")
+        _require(self.draft.voice_id == self.voice_id, "voice_id is not the voice its draft speaks")
+        _require(_SHA256.fullmatch(self.wav_sha256) is not None, "wav_sha256 is not a SHA-256 digest")
+        payload = payload_digest("render", draft=self.draft.model_dump(mode="json"), wav_sha256=self.wav_sha256)
+        _require(payload == self.payload_sha256, "payload_sha256 does not match what it publishes")
+        _require(self.state != "cleaning", "a render is never cleaning")
+        staged = (self.staged_wav, self.staged_sidecar)
+        _require(staged.count(None) in ((0, 2) if self.state == "staging" else (0,)), "staged identities missing")
+        _require(self.staged_wav is None or self.staged_wav != self.staged_sidecar, "staged files are one file")
+        return self
+
 
 class VoiceEntry(_Entry):
-    """A voice installed at ``<library>/<voice_id>/``; ``replaced`` is the saved voice it overwrites, if any."""
+    """A voice installed at ``<library>/<voice_id>/``; ``replaced`` is the saved voice it overwrites, if any.
+
+    ``staged`` is recorded once the staged folder exists, before anything is written into it.
+    """
 
     kind: Literal["voice"] = "voice"
     voice: VoiceRecord
@@ -94,12 +159,33 @@ class VoiceEntry(_Entry):
     replaced: Identity | None = None
     staged: Identity | None = None
 
+    @model_validator(mode="after")
+    def _consistent(self) -> Self:
+        _require(self.voice.id == self.voice_id, "voice_id is not the id of the voice it saves")
+        payload = payload_digest(
+            "voice",
+            voice=self.voice.model_dump(mode="json"),
+            wav_sha256=self.voice.reference_sha256,
+            overwrite=self.overwrite,
+        )
+        _require(payload == self.payload_sha256, "payload_sha256 does not match what it publishes")
+        _require(self.overwrite or self.replaced is None, "a save that does not overwrite replaces nothing")
+        _require(self.state == "staging" or self.staged is not None, "the staged voice's identity is missing")
+        _require(self.staged is None or self.staged != self.replaced, "the staged voice is the one it replaces")
+        return self
+
 
 class DeleteEntry(_Entry):
     """The saved voice at ``<library>/<voice_id>/`` removed: first renamed aside in one step, then cleared."""
 
     kind: Literal["delete"] = "delete"
     deleted: Identity
+
+    @model_validator(mode="after")
+    def _consistent(self) -> Self:
+        _require(self.state != "staging", "a delete never stages")
+        _require(payload_digest("delete", voice_id=self.voice_id) == self.payload_sha256, "payload_sha256 mismatch")
+        return self
 
 
 JournalEntry = RenderEntry | VoiceEntry | DeleteEntry
@@ -121,7 +207,7 @@ class Journal:
         return self.root / JOURNAL_DIRECTORY / f"{publication_id}{ENTRY_SUFFIX}"
 
     def read(self, publication_id: str) -> JournalEntry | None:
-        """Return one publication's entry, None when it has none; an unreadable entry fails closed."""
+        """Return one publication's entry, None when it has none; an unreadable or inconsistent entry fails closed."""
         name = f"{publication_id}{ENTRY_SUFFIX}"
         info = durable.entry(self.fd, name)
         if info is None:
@@ -131,14 +217,18 @@ class Journal:
                 raise OSError(f"{name} is not a regular file")
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=self.fd)
             with os.fdopen(fd, "rb") as handle:
-                entry = _ENTRY.validate_json(handle.read())
+                data = handle.read(MAX_ENTRY_BYTES + 1)
+            if len(data) > MAX_ENTRY_BYTES:
+                raise OSError(f"{name} is larger than any record Voices writes")
+            entry = _ENTRY.validate_json(data)
+            if entry.publication_id != publication_id:
+                raise OSError(f"{name} names another publication")
         except (OSError, ValidationError) as exc:
             raise PublicationRecoveryError(
-                f"Publication record {self.entry_path(publication_id)} cannot be read, so its work is left as it is: "
-                f"{exc}"
+                f"Voices cannot use {self.entry_path(publication_id)}, the record of an unfinished save, so it left "
+                f"that save as it is ({_reason(exc)}). Look at that record; saves there carry on once it reads "
+                "whole or is gone."
             ) from exc
-        if entry.publication_id != publication_id:
-            raise PublicationRecoveryError(f"Publication record {self.entry_path(publication_id)} names another id.")
         return entry
 
     def write(self, entry: JournalEntry) -> None:
@@ -181,6 +271,15 @@ class Journal:
                 durable.unlink(self.fd, name)
         if names:
             durable.sync_directory(self.fd)
+
+
+def _reason(error: OSError | ValidationError) -> str:
+    """Say in a few words why an entry cannot be used: the first field it fails on, or the disk's own reason."""
+    if isinstance(error, ValidationError):
+        first = error.errors(include_url=False)[0]
+        where = ".".join(str(part) for part in first["loc"]) or "the record"
+        return f"{where}: {first['msg']}"
+    return error.strerror or str(error)
 
 
 def _entry_name(name: str, suffix: str, *, hidden: bool) -> bool:

@@ -47,7 +47,7 @@ def test_a_host_still_changing_after_ten_seconds_gets_its_worker_killed_and_reap
     assert releases[0] == []
     assert opened_by(rig) == [second] and first != second
     operations = [call["operation"] for call in rig.calls()]
-    assert operations == ["reserve"] + ["bind"] * 6 + ["release", "reserve", "bind"]
+    assert operations == ["reserve"] + ["bind"] * 6 + ["release", "reserve", "bind", "status"]
     assert rig.asks_after == [(10.0, 20.0)]
 
 
@@ -76,7 +76,7 @@ def test_any_other_bind_answer_ends_the_worker_behind_its_barrier_before_the_rel
     first, second = worker_pids(rig)
     assert first != second and opened_by(rig) == [second]
     assert releases[0] == []
-    assert [call["operation"] for call in rig.calls()] == ["reserve", "bind", "release", "reserve", "bind"]
+    assert [call["operation"] for call in rig.calls()] == ["reserve", "bind", "release", "reserve", "bind", "status"]
     assert rig.asks_after == [(10.0, 20.0)]
 
 

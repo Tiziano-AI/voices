@@ -1,9 +1,10 @@
 """What the DGX Spark's lane is built from: its settings, its clock, how it starts its worker, and its words.
 
 The lane itself is :mod:`voices.spark.lane`. Everything here is fixed for one service: its cadences (an ask 10 to
-20 seconds after any wait, a bind retried every 2 seconds for 10, a release retried every 10), the bounds on a
-worker's requests, where the worker lives and which checkpoints it loads by path, and the sentences a person at the
-Studio reads while a job waits.
+20 seconds after any wait, a bind retried every 2 seconds for 10, a release retried every 10, or every quarter second
+while the host reclaims the GPU or a studio waits for it), its quiet period, the bounds on a worker's requests, where
+the worker lives and which checkpoints it loads by path, and the sentences a person at the Studio reads while a job
+waits.
 """
 
 import os
@@ -45,7 +46,12 @@ class LaneSettings:
     ask_after: tuple[float, float] = (10.0, 20.0)  # After any wait or memory release, uniform, never growing.
     bind_every: float = 2.0  # A bind answered host_changing is sent again this often...
     bind_within: float = 10.0  # ...while the next would go within this long of the first.
-    release_every: float = 10.0  # A release that is not confirmed is sent again this often.
+    release_every: float = 10.0  # A release that is not confirmed is sent again this often...
+    release_soon: float = 0.25  # ...or this often while a handover notice is live or another studio waits.
+    quiet: float = 180.0  # An idle worker is kept this long after its last call: about what retaking the slot costs.
+    status_every: float = 5.0  # The host's status is read this often while the worker idles or an ask is held off.
+    hold_off: float = 35.0  # After stepping aside, no ask until that studio holds the slot or this has passed.
+    notice_every: float = 1.0  # The watchdog reads the handover notice this often, in real time.
     open_within: float = 120.0  # Opening imports Torch and starts CUDA.
     load_within: float = 300.0
     call_within: float = 600.0
@@ -206,3 +212,28 @@ def too_little_memory(total: int, need: int) -> str:
 
 def pressured(why: str) -> str:
     return f"Voices stopped the speech engine because {why}; the job waits to run again."
+
+
+def handed_over(reason: str) -> str:
+    return (
+        "The DGX Spark needs its GPU back for other work, so Voices stopped its speech engine and is giving the GPU "
+        f"back; the job runs again once Voices has the GPU again. The DGX host says: {reason}"
+    )
+
+
+def notice_fault(notice: Path, why: str) -> str:
+    return (
+        f"Waiting: the DGX Spark's handover notice {notice} {why}, so Voices cannot tell whether the host wants its "
+        "GPU back and sends nothing new to the GPU until the notice is fixed or removed."
+    )
+
+
+def stepping_aside(studio: str) -> str:
+    return f"{studio} is waiting for the GPU, so Voices lets it go first; the job runs again after that."
+
+
+def holding_off(studio: str, seconds: float) -> str:
+    return (
+        f"Voices let {studio} have the GPU first. This job asks for it again once {studio} has it, "
+        f"or {seconds:g} s after Voices gave it back."
+    )

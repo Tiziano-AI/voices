@@ -2,23 +2,22 @@
 
 While the lane waits for the worker to open, load or answer a call, a :class:`Watch` polls in real time for the job's
 cancel and reads the kernel's memory figures for pressure. Either ends the worker's whole process group at once, and
-the exchange under way then raises how the worker ended; :meth:`Watch.halt` does the same from any other thread.
+the exchange under way then raises how the worker ended; :meth:`Watch.halt` does the same from any other thread, as
+the lane's watchdog does when the DGX host reclaims the GPU.
 """
 
 import threading
 import time
 from collections.abc import Callable
 from contextlib import suppress
-from typing import Literal
 
 from voices.domain.errors import MemoryReadingError, VoicesError
 from voices.jobs.lane import Attempt
 from voices.spark import lane_setup as said
+from voices.spark.handover import HaltKind
 from voices.spark.lane_setup import LaneSettings
 from voices.spark.memory import Memory, pressure
 from voices.spark.worker_process import WorkerProcess
-
-HaltKind = Literal["cancelled", "memory"]
 
 
 class Watch:
@@ -44,13 +43,14 @@ class Watch:
             done.set()
             watcher.join()
 
-    def halt(self, kind: HaltKind, text: str) -> None:
-        """End the worker now, from any thread; the first reason given stands."""
+    def halt(self, kind: HaltKind, text: str, deadline: float | None = None) -> None:
+        """End the worker now, from any thread, reaped by ``deadline`` (on ``time.monotonic``; ``stop_within`` from
+        now when None); the first reason given stands."""
         with self._lock:
             if self.halted is None:
                 self.halted = (kind, text)
         with suppress(VoicesError):
-            self._worker.stop(time.monotonic() + self._settings.stop_within)
+            self._worker.stop(time.monotonic() + self._settings.stop_within if deadline is None else deadline)
 
     def pressure(self) -> str | None:
         """Why memory is too tight to go on since the exchange began, in plain words, or None."""

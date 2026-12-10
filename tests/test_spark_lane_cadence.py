@@ -72,7 +72,7 @@ def test_too_little_free_memory_after_admission_releases_with_no_worker_and_wait
 
     lane.ensure_worker(attempt("design", reports=reports))
 
-    assert [call["operation"] for call in rig.calls()] == ["reserve", "release", "reserve", "bind"]
+    assert [call["operation"] for call in rig.calls()] == ["reserve", "release", "reserve", "bind", "status"]
     assert [entry["outcome"] for entry in rig.host.released] == ["kept_yielded"]  # No worker was ever started.
     assert asked[1] - released[0] >= 10.0 and rig.asks_after == [(10.0, 20.0)]
     code, text, _ = reports.seen[0]
@@ -186,7 +186,7 @@ def test_nothing_is_asked_or_started_while_a_grant_from_an_earlier_service_is_un
     lane.ensure_worker(attempt("design", reports=reports))
 
     operations = [call["operation"] for call in rig.calls()]
-    assert operations == ["release", "release", "release", "reserve", "bind"]
+    assert operations == ["release", "release", "release", "reserve", "bind", "status"]
     assert old.grant in rig.calls("release")[0]["args"]
     unsettled = [text for code, text, _ in reports.seen if code == "grant_unsettled"]
     assert unsettled and unsettled[0].endswith(f"The DGX host says: {WAIT_REASONS['custody'][1]}")

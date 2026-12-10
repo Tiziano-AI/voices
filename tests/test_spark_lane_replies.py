@@ -25,7 +25,7 @@ def test_a_lost_reserve_reply_starts_no_worker_and_the_same_grant_is_admitted_on
     first, second = grants_asked(rig)
     assert first == second == json.loads((rig.state.spark / "grant.json").read_text())["grant"]
     assert len(rig.host.acquired) == 1
-    assert [call["operation"] for call in rig.calls()] == ["reserve", "reserve", "bind"]
+    assert [call["operation"] for call in rig.calls()] == ["reserve", "reserve", "bind", "status"]
     assert reports.codes[0] == "slot_wait" and "no clear answer" in reports.seen[0][1]
     assert rig.asks_after == [(10.0, 20.0)]
 
@@ -67,7 +67,7 @@ def test_a_status_without_a_valid_answer_changes_nothing(rig: Rig, fault):
     code, text, holder = reports.seen[0]
     assert (code, holder) == ("slot_wait", None)
     assert text.startswith("Waiting for the GPU, which another program on this DGX Spark is using.")
-    assert [call["operation"] for call in rig.calls()] == ["reserve", "status", "reserve", "bind"]
+    assert [call["operation"] for call in rig.calls()] == ["reserve", "status", "reserve", "bind", "status"]
 
 
 def test_a_valid_status_names_the_studio_holding_the_gpu(rig: Rig):
@@ -109,7 +109,7 @@ def test_a_malformed_reserve_reply_never_grants(rig: Rig, bad: str):
 
     first, second = grants_asked(rig)
     assert first == second
-    assert [call["operation"] for call in rig.calls()] == ["reserve", "reserve", "bind"]
+    assert [call["operation"] for call in rig.calls()] == ["reserve", "reserve", "bind", "status"]
 
 
 @pytest.mark.parametrize("bad", sorted(MALFORMED))

@@ -46,8 +46,7 @@ when it began waiting for that reason. Repeating the same code keeps `since`.
 | --- | --- | --- |
 | `behind_job` | submit | Jobs submitted earlier run first. |
 | `service_restarted` | recovery | The runner restarted; the job waits to run again. |
-| `slot_wait`, `memory_short`, `stepping_aside`, `grant_unsettled`, `loading_model` | the lane | Why its worker is not ready yet. |
-| `dgx_handover` (or any code above) | the lane | It ended an attempt; the stage runs again. |
+| `slot_wait`, `memory_short`, `stepping_aside`, `dgx_handover`, `grant_unsettled`, `loading_model` | the lane | Why its worker is not ready yet, or why the lane ended an attempt (the stage then runs again). |
 
 ## Running
 

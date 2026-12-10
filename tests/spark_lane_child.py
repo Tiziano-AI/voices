@@ -19,6 +19,7 @@ from spark_lane_rig import BOOT, SETTINGS, FakeMemory, attempt
 from worker_child import FAKE_ENGINES
 
 from voices.spark.grant import Grants, ServiceLock, SparkState
+from voices.spark.handover import NoticeFile
 from voices.spark.lane import SlotLane
 from voices.spark.lane_setup import WorkerSetup
 from voices.spark.slot_cli import CommandResult, SlotCli, run_command
@@ -54,7 +55,9 @@ def main() -> None:
     setup = WorkerSetup(
         Path(sys.executable), Path(plan["root"]), Path(plan["hub"]), lock.fileno(), engines=FAKE_ENGINES, grace=0.3
     )
-    lane = SlotLane(cli, grants, setup, FakeMemory(), settings=SETTINGS, jitter=lambda low, _high: low)
+    notice = Path(plan["serve_py"]).parents[3] / "state/dgx/gpu-slot-handover.json"  # The stand-in host's.
+    lane = SlotLane(cli, grants, setup, FakeMemory(), settings=SETTINGS, jitter=lambda low, _high: low,
+                    notices=NoticeFile(notice))  # fmt: skip
     job = attempt("design")
     threading.Timer(60, job.cancelled.set).start()  # Never wait forever, whatever the host says.
     lane.ensure_worker(job)

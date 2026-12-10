@@ -124,7 +124,9 @@ src/voices/jobs/takes.py
 src/voices/runtime_identity.py
 src/voices/spark/__init__.py
 src/voices/spark/grant.py
+src/voices/spark/handover.py
 src/voices/spark/lane.py
+src/voices/spark/lane_hold.py
 src/voices/spark/lane_setup.py
 src/voices/spark/lane_watch.py
 src/voices/spark/memory.py
@@ -218,6 +220,7 @@ tests/test_jobs_runner.py
 tests/test_jobs_stall.py
 tests/test_jobs_store_faults.py
 tests/test_jobs_takes.py
+tests/test_lane_real_cli.py
 tests/test_library_store.py
 tests/test_mlx_qwen.py
 tests/test_mlx_stt.py
@@ -238,12 +241,15 @@ tests/test_skill_audit_parity.py
 tests/test_slot_cli.py
 tests/test_slot_cli_replies.py
 tests/test_slug.py
+tests/test_spark_handover.py
 tests/test_spark_imports.py
 tests/test_spark_lane_bind.py
 tests/test_spark_lane_cadence.py
 tests/test_spark_lane_crash.py
 tests/test_spark_lane_flow.py
+tests/test_spark_lane_handover.py
 tests/test_spark_lane_replies.py
+tests/test_spark_lane_step_aside.py
 tests/test_spark_memory.py
 tests/test_studio_bundle.py
 tests/test_timestamps.py

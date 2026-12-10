@@ -1,9 +1,10 @@
-"""One DGX Spark lane for a test: the stand-in host, a private state folder, the service lock, real worker children
-on the fake engines, scripted memory and a clock that moves only by the lane's own waits.
+"""One DGX Spark lane for a test: the stand-in host, its handover notice, a private state folder, the service lock,
+real worker children on the fake engines, scripted memory and a clock that moves only by the lane's own waits.
 
 The lane's cadences run on :class:`LaneClock`: each wait returns at once and adds its seconds, unless its event is
-already set, so a test reads when each ask, bind and release went out by that clock. Workers, the watcher's polls
-and the turn still run in real time.
+already set, so a test reads when each ask, bind and release went out by that clock. Workers, the watcher's polls,
+the watchdog's notice reads and the turn still run in real time, and so do the waits of any thread a test names in
+``LaneClock.real``. The lane reads the notice by the host's clock, which moves only when a test moves it.
 """
 
 import json
@@ -25,13 +26,15 @@ from voices.domain.errors import VoicesError
 from voices.jobs.lane import Attempt
 from voices.jobs.model import WaitCode
 from voices.spark.grant import Grants, ServiceLock, SparkState
+from voices.spark.handover import NoticeFile
 from voices.spark.lane import SlotLane
 from voices.spark.lane_setup import LaneSettings, WorkerSetup
 from voices.spark.memory import GIB, MemoryReading
 from voices.spark.slot_cli import SlotCli
 
 BOOT = "0f1e2d3c-4b5a-4968-8778-695a4b3c2d1e"
-SETTINGS = LaneSettings(stop_within=5.0, watch_every=0.02, memory_every=0.05)
+# No quiet period unless a test sets one: an idle worker goes at once. The watchdog reads the notice every 20 ms.
+SETTINGS = LaneSettings(stop_within=5.0, watch_every=0.02, memory_every=0.05, quiet=0.0, notice_every=0.02)
 
 
 class FakeMemory:
@@ -57,6 +60,7 @@ class LaneClock:
     def __init__(self, start: float = 1000.0) -> None:
         self.time = start
         self.waits: list[tuple[str, float]] = []
+        self.real: set[str] = set()  # Threads whose waits block in real time, ended early by their event.
         self._lock = threading.Lock()
 
     def now(self) -> float:
@@ -64,10 +68,14 @@ class LaneClock:
             return self.time
 
     def wait(self, event: threading.Event, seconds: float) -> bool:
+        name = threading.current_thread().name
         with self._lock:
-            self.waits.append((threading.current_thread().name, seconds))
+            self.waits.append((name, seconds))
             if event.is_set():
                 return True
+        if name in self.real and event.wait(seconds):
+            return True
+        with self._lock:
             self.time += max(0.0, seconds)
         return event.is_set()
 
@@ -125,26 +133,45 @@ class Rig:
         lock = self.lock or self.take_lock()
         return Grants(self.state, lock, cli or self.host.cli(), boot_id=lambda: BOOT, sleep=lambda _seconds: None)
 
-    def setup(self) -> WorkerSetup:
+    def setup(self, *, grace: float = 0.3) -> WorkerSetup:
         assert self.lock is not None
         stderr = self._stderr.fileno()
         return WorkerSetup(Path(sys.executable), self.root, self.hub, self.lock.fileno(), engines=FAKE_ENGINES,
-                           stderr=stderr, grace=0.3)  # fmt: skip
+                           stderr=stderr, grace=grace)  # fmt: skip
+
+    def notices(self) -> NoticeFile:
+        """The host's handover notice, dated by the host's clock."""
+        return NoticeFile(self.host.notice, wall=lambda: self.host.now)
 
     def lane(
-        self, *, cli: SlotCli | None = None, settings: LaneSettings = SETTINGS, ask_after: float = 13.0
+        self,
+        *,
+        cli: SlotCli | None = None,
+        settings: LaneSettings = SETTINGS,
+        ask_after: float = 13.0,
+        grace: float = 0.3,
     ) -> SlotLane:
-        """A lane whose next ask after a wait comes ``ask_after`` seconds later; each draw's bounds are recorded."""
+        """A lane whose next ask after a wait comes ``ask_after`` seconds later; each draw's bounds are recorded.
+        ``grace`` is how long its workers get between SIGTERM and SIGKILL."""
         cli = cli or self.host.cli()
 
         def jitter(low: float, high: float) -> float:
             self.asks_after.append((low, high))
             return ask_after
 
-        lane = SlotLane(cli, self.grants(cli), self.setup(), self.memory, clock=self.clock, settings=settings,
-                        jitter=jitter)  # fmt: skip
+        grants, setup = self.grants(cli), self.setup(grace=grace)
+        lane = SlotLane(cli, grants, setup, self.memory, clock=self.clock, settings=settings, jitter=jitter,
+                        notices=self.notices())  # fmt: skip
         self.lanes.append(lane)
         return lane
+
+    def grant(self) -> str:
+        """The grant recorded now."""
+        return json.loads((self.state.spark / "grant.json").read_text())["grant"]
+
+    def worker_pids(self) -> list[int]:
+        """Every worker bound so far, in order."""
+        return [int(call["args"][call["args"].index("--worker-pid") + 1]) for call in self.calls("bind")]
 
     def plan(self, **plan: Any) -> None:
         """What the fake engine of the next worker does (see ``fakes/fake_engines.py``)."""
@@ -154,6 +181,17 @@ class Rig:
     def engine_events(self) -> list[dict[str, Any]]:
         log = self.root / "fake-engine.log"
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def on_call(self, hook: Callable[[dict[str, Any]], None]) -> None:
+        """Run ``hook`` after each host call, after whatever already runs there."""
+        previous = self.host.after_call
+
+        def both(call: dict[str, Any]) -> None:
+            if previous is not None:
+                previous(call)
+            hook(call)
+
+        self.host.after_call = both
 
     def calls(self, *operations: str) -> list[dict[str, Any]]:
         return [call for call in self.host.calls() if not operations or call["operation"] in operations]
@@ -168,6 +206,18 @@ class Rig:
         if self.lock is not None:
             self.lock.close()
         self._stderr.close()
+
+
+def when(check: Callable[[], bool], then: Callable[[], None], within: float = 10.0) -> threading.Thread:
+    """Run ``then`` on another thread as soon as ``check`` holds, polled in real time."""
+
+    def watch() -> None:
+        eventually(check, within)
+        then()
+
+    thread = threading.Thread(target=watch, daemon=True)
+    thread.start()
+    return thread
 
 
 def eventually(check: Callable[[], bool], within: float = 10.0) -> None:

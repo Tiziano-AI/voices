@@ -26,7 +26,7 @@ def test_a_job_gets_a_worker_under_a_recorded_grant_and_the_idle_queue_gives_it_
 
     grant = json.loads((rig.state.spark / "grant.json").read_text())
     assert grant["boot_id"] == BOOT and grant["grant"].startswith("voices-")
-    assert [call["operation"] for call in rig.calls()] == ["reserve", "bind"]
+    assert [call["operation"] for call in rig.calls()] == ["reserve", "bind", "status"]  # Status after the load.
     assert rig.host.slot is not None and rig.host.slot["bound"] is True
     assert [event["event"] for event in rig.engine_events()] == ["imported", "opened", "load"]
     load = rig.engine_events()[2]

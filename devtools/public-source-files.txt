@@ -265,6 +265,7 @@ tests/test_edge_service.py
 tests/test_edge_speech_inputs.py
 tests/test_engine_env.py
 tests/test_engine_processes.py
+tests/test_engine_safety.py
 tests/test_engine_seam.py
 tests/test_fake_gpu_slot.py
 tests/test_gate.py
@@ -315,6 +316,7 @@ tests/test_slug.py
 tests/test_spark_cli.py
 tests/test_spark_cli_console.py
 tests/test_spark_cli_jobs.py
+tests/test_spark_client_binding.py
 tests/test_spark_follow.py
 tests/test_spark_follow_unanswered.py
 tests/test_spark_handover.py

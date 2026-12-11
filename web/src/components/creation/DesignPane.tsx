@@ -5,15 +5,32 @@ import { finishedStage, runJob, submitJob } from '../../lib/jobs';
 import type { JobView } from '../../lib/types';
 import { JobNotice } from '../JobNotice';
 import { BatchDesignPanel } from './BatchDesignPanel';
-import { type CreationPaneProps, creationFailure } from './shared';
+import { type CreationPaneProps, creationFailure, typedLoss } from './shared';
 
 interface DesignPaneProps extends CreationPaneProps {
+  /** Changes when the dialog keeps a voice this form saved: the form starts afresh, the prompt-pack panel keeps its work. */
+  formKey: number;
   onBatchCreated: (preferredVoiceId: string | null) => Promise<void>;
   /** Says what closing would lose from the prompt-pack panel, as `onUnsaved` does for the rest of this form. */
   onBatchUnsaved: (losing: string | null) => void;
 }
 
-export function DesignPane({ config, onBatchCreated, onCreated, onError, onUnsaved, onBatchUnsaved }: DesignPaneProps) {
+export function DesignPane({ formKey, onBatchCreated, onBatchUnsaved, ...form }: DesignPaneProps) {
+  return (
+    <section className="creation-body">
+      <DesignForm key={formKey} {...form} />
+      <BatchDesignPanel
+        config={form.config}
+        onBatchCreated={onBatchCreated}
+        onError={form.onError}
+        onUnsaved={onBatchUnsaved}
+      />
+    </section>
+  );
+}
+
+/** The single voice's fields, its Create button and its job. */
+function DesignForm({ config, onCreated, onError, onUnsaved }: CreationPaneProps) {
   const [designName, setDesignName] = useState('');
   const [designVoiceId, setDesignVoiceId] = useState('');
   const [designInstruct, setDesignInstruct] = useState('');
@@ -24,8 +41,16 @@ export function DesignPane({ config, onBatchCreated, onCreated, onError, onUnsav
   const [designJob, setDesignJob] = useState<JobView | null>(null);
   // The design job this form follows; aborting it cancels the job, so closing the form saves nothing late.
   const designRunRef = useRef<AbortController | null>(null);
-  const typed = [designName, designVoiceId, designInstruct, designText].some((value) => value.trim() !== '');
-  const unsaved = designBusy ? 'the voice design that is running' : typed ? 'the voice you were describing' : null;
+  // Once the voice itself is described, that is what closing loses; before that, the fields typed so far.
+  const unsaved = designBusy
+    ? 'the voice design that is running'
+    : designInstruct.trim() !== ''
+      ? 'the voice you were describing'
+      : typedLoss('Design', [
+          ['name', designName],
+          ['reference text', designText],
+          ['voice id', designVoiceId],
+        ]);
 
   useEffect(() => {
     onUnsaved(unsaved);
@@ -83,7 +108,7 @@ export function DesignPane({ config, onBatchCreated, onCreated, onError, onUnsav
   };
 
   return (
-    <section className="creation-body">
+    <>
       <label>
         <span>Name</span>
         <input
@@ -144,8 +169,6 @@ export function DesignPane({ config, onBatchCreated, onCreated, onError, onUnsav
         </button>
       </div>
       <JobNotice job={designJob} label="the voice design" onCancel={stopDesign} />
-
-      <BatchDesignPanel config={config} onBatchCreated={onBatchCreated} onError={onError} onUnsaved={onBatchUnsaved} />
-    </section>
+    </>
   );
 }

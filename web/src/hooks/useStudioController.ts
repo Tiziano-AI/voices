@@ -192,8 +192,11 @@ export function useStudioController(): StudioController {
       setEdgeMessage(errorDetail(error, 'Unable to delete the voice.'));
     }
   };
-  const handleVoiceCreated = async (detail: VoiceDetail) => {
-    setCreationOpen(false);
+  /** A voice saved in the creation dialog joins the library, selected; the dialog closes unless it still holds work. */
+  const handleVoiceCreated = async (detail: VoiceDetail, close: boolean) => {
+    if (close) {
+      setCreationOpen(false);
+    }
     setCreationMessage(null);
     setEdgeMessage(null);
     await refreshVoices(detail.record.id);

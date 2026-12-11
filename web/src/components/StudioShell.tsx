@@ -77,7 +77,7 @@ export function StudioShell({ controller }: StudioShellProps) {
         onModeChange={actions.changeCreationMode}
         onClose={actions.closeCreation}
         onBatchCreated={actions.batchCreated}
-        onCreated={(detail) => void actions.voiceCreated(detail)}
+        onCreated={(detail, close) => void actions.voiceCreated(detail, close)}
         onError={actions.setCreationMessage}
         onPlayReviewAudio={(source) => void actions.playAudio(source)}
       />

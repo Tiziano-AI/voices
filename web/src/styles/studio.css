@@ -319,6 +319,15 @@
   padding-top: 18px;
 }
 
+/* A voice was saved and the dialog stayed open for the work still in it. */
+.creation-saved {
+  margin: 18px 0 0;
+  padding: 0.65rem 0.85rem;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--radius);
+  background: var(--accent-soft);
+}
+
 .form-grid-two {
   align-items: flex-start;
 }

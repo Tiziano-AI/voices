@@ -424,6 +424,7 @@ web/tests/studio-compare-recovery.spec.ts
 web/tests/studio-creation-guard.spec.ts
 web/tests/studio-creation-layout.spec.ts
 web/tests/studio-creation-question.spec.ts
+web/tests/studio-creation-save.spec.ts
 web/tests/studio-creation.spec.ts
 web/tests/studio-faults.spec.ts
 web/tests/studio-gateway.spec.ts

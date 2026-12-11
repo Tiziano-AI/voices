@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { type RecorderMode, useRecorder } from '../../hooks/useRecorder';
 import { useReviewJob } from '../../hooks/useReviewJob';
 import { saveClone } from '../../lib/api';
@@ -25,7 +25,9 @@ export function RecordPane({ config, onCreated, onError, onPlayReviewAudio, onUn
   const [recordOverwrite, setRecordOverwrite] = useState(false);
   const [recordMode, setRecordMode] = useState<RecorderMode>('guided');
   const [customGuidedScript, setCustomGuidedScript] = useState(false);
-  const [guidedScript, setGuidedScript] = useState(config.guided_scripts[config.default_language] ?? '');
+  // The person's own script once they edit it; until then a custom script follows the language, as the default does.
+  const [ownScript, setOwnScript] = useState<string | null>(null);
+  const scriptLabelId = useId();
   const [recordReview, setRecordReview] = useState<CloneReviewDraft | null>(null);
   const [recordReviewName, setRecordReviewName] = useState('');
   const [recordReviewVoiceId, setRecordReviewVoiceId] = useState('');
@@ -44,9 +46,9 @@ export function RecordPane({ config, onCreated, onError, onPlayReviewAudio, onUn
   // The microphone is in use only while it is being asked for or recording; a stopped take is merely held.
   const capturing = status === 'requesting' || status === 'recording';
   const taken = audioBlob !== null || recordReview !== null || recordReviewBusy || recordSaveBusy;
-  // A custom script counts once it says something other than the language's own script.
-  const writtenScript =
-    customGuidedScript && guidedScript !== (config.guided_scripts[recordLanguage] ?? '') ? guidedScript : '';
+  const languageScript = config.guided_scripts[recordLanguage] ?? '';
+  const guidedScript = customGuidedScript && ownScript !== null ? ownScript : languageScript;
+  const writtenScript = guidedScript === languageScript ? '' : guidedScript;
   // Waiting for microphone permission holds no take yet, so only what was typed counts then.
   const unsaved =
     status === 'recording'
@@ -73,12 +75,6 @@ export function RecordPane({ config, onCreated, onError, onPlayReviewAudio, onUn
     recordNameRef.current = recordName;
     recordVoiceIdRef.current = recordVoiceId;
   }, [recordLanguage, recordMode, recordName, recordVoiceId]);
-
-  useEffect(() => {
-    if (!customGuidedScript) {
-      setGuidedScript(config.guided_scripts[recordLanguage] ?? '');
-    }
-  }, [config.guided_scripts, customGuidedScript, recordLanguage]);
 
   useEffect(
     () => () => {
@@ -254,20 +250,24 @@ export function RecordPane({ config, onCreated, onError, onPlayReviewAudio, onUn
         {recordMode === 'guided' ? (
           <div className="guided-script-panel">
             <div className="script-header">
-              <span>Guided script</span>
+              <span id={scriptLabelId}>Guided script</span>
               <label className="checkbox-row compact-checkbox">
                 <input
                   type="checkbox"
                   checked={customGuidedScript}
-                  onChange={(event) => setCustomGuidedScript(event.target.checked)}
+                  onChange={(event) => {
+                    setCustomGuidedScript(event.target.checked);
+                    setOwnScript(null); // Unticked, the language's script shows again; ticked, it starts from that.
+                  }}
                   disabled={captureSettingsDisabled}
                 />
                 <span>Custom</span>
               </label>
             </div>
             <textarea
+              aria-labelledby={scriptLabelId}
               value={guidedScript}
-              onChange={(event) => setGuidedScript(event.target.value)}
+              onChange={(event) => setOwnScript(event.target.value === languageScript ? null : event.target.value)}
               rows={6}
               disabled={!customGuidedScript || captureSettingsDisabled}
             />

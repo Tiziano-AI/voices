@@ -1,6 +1,7 @@
 import {
   type KeyboardEvent,
   type ReactNode,
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -26,7 +27,8 @@ interface CreationStudioProps {
   onModeChange: (mode: CreationMode) => void;
   onClose: () => void;
   onBatchCreated: (preferredVoiceId: string | null) => Promise<void>;
-  onCreated: (detail: VoiceDetail) => void;
+  /** A voice was saved from a tab: the library shows it, and the dialog closes when `close` says so. */
+  onCreated: (detail: VoiceDetail, close: boolean) => void;
   onError: (message: string | null) => void;
   onPlayReviewAudio: (source: AudioSource) => void;
 }
@@ -35,8 +37,17 @@ const MODES = ['design', 'clone', 'record'] as const;
 const TAB_LABELS: Record<CreationMode, string> = { design: 'Design', clone: 'Clone file', record: 'Record live' };
 /** The forms that can hold unsaved work, in the order the question names what each would lose. */
 const SOURCES = ['design', 'batch', 'clone', 'record'] as const;
-type Losses = Record<(typeof SOURCES)[number], string | null>;
+type Source = (typeof SOURCES)[number];
+type Losses = Record<Source, string | null>;
 const NOTHING_LOST: Losses = { design: null, batch: null, clone: null, record: null };
+/** The forms that save one voice and then start afresh; the prompt-pack panel saves its own voices and keeps its pack. */
+type SavingSource = Exclude<Source, 'batch'>;
+/** A voice saved while the dialog still held other work: its name, those forms, and whether its own tab was shown. */
+interface Saved {
+  name: string;
+  still: Source[];
+  here: boolean;
+}
 
 function modeHeading(mode: CreationMode): string {
   if (mode === 'design') {
@@ -82,6 +93,25 @@ function tabAfterKey(key: string, current: CreationMode, choosable: CreationMode
   }
 }
 
+/** Whether focus fell out of every control: to the page, the dialog, or its column, where WebKit leaves a click. */
+function focusLost(dialog: HTMLDialogElement | null): boolean {
+  const active = document.activeElement;
+  return (
+    active === null ||
+    active === document.body ||
+    active === dialog ||
+    active === dialog?.querySelector('.creation-main')
+  );
+}
+
+/** Focuses where the person was, or the dialog's chosen tab once that place has gone. */
+function focusBack(dialog: HTMLDialogElement | null, target: HTMLElement | null) {
+  target?.focus();
+  if (target === null || document.activeElement !== target) {
+    dialog?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus();
+  }
+}
+
 /** The dialog exists only while open, so every opening starts from empty forms. */
 export function CreationStudio({ open, ...dialog }: CreationStudioProps) {
   return open ? <CreationDialog {...dialog} /> : null;
@@ -102,6 +132,7 @@ function CreationDialog({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const questionRef = useRef<HTMLDivElement>(null);
   const keepRef = useRef<HTMLButtonElement>(null);
+  const savedRef = useRef<HTMLParagraphElement>(null);
   const tabRefs = useRef<Partial<Record<CreationMode, HTMLButtonElement | null>>>({});
   // Where the person was last, outside the question; focus goes back there when the question goes.
   const lastFocus = useRef<HTMLElement | null>(null);
@@ -114,8 +145,11 @@ function CreationDialog({
   const [losses, setLosses] = useState<Losses>(NOTHING_LOST);
   // Whether the dialog asks before closing. The question says what would be lost, as that changes.
   const [asking, setAsking] = useState(false);
-  // The current handlers, for the listeners that are attached once when the dialog opens.
-  const live = useRef({ onEscape: () => {}, requestClose: (): boolean => true });
+  // How many voices each form saved while the dialog stayed open; each one starts that form afresh.
+  const [fresh, setFresh] = useState<Record<SavingSource, number>>({ design: 0, clone: 0, record: 0 });
+  const [saved, setSaved] = useState<Saved | null>(null);
+  // The current handlers and tab, for the listeners attached once and for saves that finish later.
+  const live = useRef({ onEscape: () => {}, requestClose: (): boolean => true, mode });
   const report = useMemo(() => {
     const reporter = (source: keyof Losses) => (losing: string | null) => {
       if (lossesRef.current[source] !== losing) {
@@ -140,6 +174,9 @@ function CreationDialog({
     setAsking(false);
   }
   const questionShown = asking && loss !== '';
+  // What the save left in the dialog, as it stands now: work finished or cleared since drops out.
+  const stillHere = saved ? listed(saved.still.flatMap((source) => losses[source] ?? [])) : '';
+  const savedText = saved ? `Saved "${saved.name}".${stillHere ? ` Still here: ${stillHere}.` : ''}` : '';
 
   useLayoutEffect(() => {
     const dialog = dialogRef.current;
@@ -195,19 +232,22 @@ function CreationDialog({
   useEffect(() => {
     if (questionShown) {
       keepRef.current?.focus();
-    } else if (questionWasShown.current) {
-      // The question went, taking its focused button with it, unless the person had moved on already.
-      const active = document.activeElement;
-      if (active === null || active === document.body || active === dialogRef.current) {
-        const target = lastFocus.current;
-        target?.focus();
-        if (document.activeElement !== target) {
-          dialogRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus();
-        }
-      }
+    } else if (questionWasShown.current && focusLost(dialogRef.current)) {
+      // The question went by itself, taking its focused button with it; the person had not moved on.
+      focusBack(dialogRef.current, lastFocus.current);
     }
     questionWasShown.current = questionShown;
   }, [questionShown]);
+
+  // Saved from the tab in view: say so where the person can see it, and keep focus off the page.
+  useEffect(() => {
+    if (saved?.here) {
+      savedRef.current?.scrollIntoView({ block: 'nearest' });
+      if (focusLost(dialogRef.current)) {
+        focusBack(dialogRef.current, null);
+      }
+    }
+  }, [saved]);
 
   /** Closes at once when nothing would be lost; otherwise asks first. Answers whether it closed. */
   const requestClose = (): boolean => {
@@ -218,18 +258,53 @@ function CreationDialog({
     setAsking(true);
     return false;
   };
+  /** The answer "keep editing", by click, key or Escape: the question goes and the person is back where they were. */
+  const keepEditing = () => {
+    setAsking(false);
+    focusBack(dialogRef.current, lastFocus.current);
+  };
   /** Escape on the question means "keep editing"; anywhere else it is a request to close. */
   const onEscape = () => {
     if (questionShown) {
-      setAsking(false);
+      keepEditing();
     } else {
       requestClose();
     }
   };
   useEffect(() => {
-    live.current = { onEscape, requestClose };
+    live.current = { onEscape, requestClose, mode };
   });
   useBackLayer(true, requestClose);
+
+  /**
+   * A form saved its voice. With nothing else in the dialog to lose, the dialog closes as it always did.
+   * Otherwise it stays: that form starts afresh, and the dialog says what was saved and what is still here.
+   */
+  const created = (source: SavingSource) => (detail: VoiceDetail) => {
+    const still = SOURCES.filter((other) => other !== source && lossesRef.current[other] !== null);
+    if (still.length === 0) {
+      onCreated(detail, true);
+      return;
+    }
+    report[source](null); // Saved: closing no longer loses it, even before the fresh form says so.
+    setFresh((counts) => ({ ...counts, [source]: counts[source] + 1 }));
+    setSaved({ name: detail.summary.name, still, here: source === live.current.mode });
+    onCreated(detail, false);
+  };
+  // A form's next action, or its failure, replaces the word that a voice was saved.
+  const paneError = useCallback(
+    (message: string | null) => {
+      setSaved(null);
+      onError(message);
+    },
+    [onError],
+  );
+  const changeMode = (next: CreationMode) => {
+    if (next !== mode) {
+      setSaved(null);
+    }
+    onModeChange(next);
+  };
 
   const onTabKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const choosable = MODES.filter((tab) => !(capturing && tab !== 'record'));
@@ -238,7 +313,7 @@ function CreationDialog({
       return;
     }
     event.preventDefault();
-    onModeChange(next);
+    changeMode(next);
     tabRefs.current[next]?.focus();
   };
 
@@ -246,10 +321,11 @@ function CreationDialog({
     if (tab === 'design') {
       return (
         <DesignPane
+          formKey={fresh.design}
           config={config}
           onBatchCreated={onBatchCreated}
-          onCreated={onCreated}
-          onError={onError}
+          onCreated={created('design')}
+          onError={paneError}
           onPlayReviewAudio={onPlayReviewAudio}
           onUnsaved={report.design}
           onBatchUnsaved={report.batch}
@@ -259,9 +335,10 @@ function CreationDialog({
     if (tab === 'clone') {
       return (
         <ClonePane
+          key={fresh.clone}
           config={config}
-          onCreated={onCreated}
-          onError={onError}
+          onCreated={created('clone')}
+          onError={paneError}
           onPlayReviewAudio={onPlayReviewAudio}
           onUnsaved={report.clone}
         />
@@ -269,9 +346,10 @@ function CreationDialog({
     }
     return (
       <RecordPane
+        key={fresh.record}
         config={config}
-        onCreated={onCreated}
-        onError={onError}
+        onCreated={created('record')}
+        onError={paneError}
         onPlayReviewAudio={onPlayReviewAudio}
         onUnsaved={report.record}
         onCapturing={setCapturing}
@@ -328,7 +406,7 @@ function CreationDialog({
               tabIndex={mode === tab ? 0 : -1}
               className="creation-tab"
               disabled={capturing && tab !== 'record'}
-              onClick={() => onModeChange(tab)}
+              onClick={() => changeMode(tab)}
             >
               <strong>{TAB_LABELS[tab]}</strong>
             </button>
@@ -340,12 +418,14 @@ function CreationDialog({
       <div className={questionShown ? 'creation-main is-asking' : 'creation-main'} tabIndex={-1}>
         {questionShown ? (
           <div className="close-guard-anchor">
+            {/* A click here leaves focus where it is: WebKit would move it to the column, losing the person's place. */}
             <div
               ref={questionRef}
               className="close-guard"
               role="alertdialog"
               aria-labelledby={`${id}-question`}
               aria-describedby={`${id}-loss`}
+              onMouseDown={(event) => event.preventDefault()}
             >
               <div className="close-guard-copy">
                 <h3 id={`${id}-question`} className="close-guard-title">
@@ -356,7 +436,7 @@ function CreationDialog({
                 </p>
               </div>
               <div className="close-guard-actions">
-                <button ref={keepRef} type="button" className="primary-button" onClick={() => setAsking(false)}>
+                <button ref={keepRef} type="button" className="primary-button" onClick={keepEditing}>
                   Keep editing
                 </button>
                 <button type="button" className="danger-button" onClick={onClose}>
@@ -375,6 +455,9 @@ function CreationDialog({
           {close}
         </div>
 
+        <p ref={savedRef} className={savedText ? 'creation-saved' : 'sr-only'} role="status">
+          {savedText}
+        </p>
         <p className={errorMessage ? 'edge-message' : 'edge-message sr-only'} role="alert">
           {errorMessage}
         </p>

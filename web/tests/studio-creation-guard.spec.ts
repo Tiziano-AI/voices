@@ -9,7 +9,7 @@ if (!baseUrl || !screenshotDir) {
   throw new Error('PLAYWRIGHT_BASE_URL and PLAYWRIGHT_SCREENSHOT_DIR are required.');
 }
 
-const LOSS = 'Closing now loses the voice you were describing.';
+const LOSS = 'Closing now loses the name you typed in Design.';
 
 async function openDesign(page: Page) {
   await page.goto(baseUrl as string);

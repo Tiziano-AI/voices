@@ -111,6 +111,7 @@ await runFixture('many', 'tests/studio-board-large.spec.ts');
 await runFixture('seeded', 'tests/studio-creation.spec.ts');
 await runFixture('seeded', 'tests/studio-creation-guard.spec.ts');
 await runFixture('seeded', 'tests/studio-creation-question.spec.ts');
+await runFixture('seeded', 'tests/studio-creation-save.spec.ts');
 await runFixture('seeded', 'tests/studio-creation-layout.spec.ts');
 await runFixture('seeded', 'tests/studio-batch.spec.ts');
 await runFixture('seeded', 'tests/studio-record.spec.ts');

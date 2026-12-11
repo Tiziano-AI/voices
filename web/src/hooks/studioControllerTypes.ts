@@ -84,7 +84,7 @@ export interface StudioControllerActions {
   cancelDeckJob: (which: DeckJob) => void;
   toggleCompare: (voiceId: string) => void;
   deleteVoice: (voice: VoiceSummary) => Promise<void>;
-  voiceCreated: (detail: VoiceDetail) => Promise<void>;
+  voiceCreated: (detail: VoiceDetail, close: boolean) => Promise<void>;
   batchCreated: (preferredVoiceId: string | null) => Promise<void>;
   playAudio: (source: AudioSource) => Promise<AudioPlayResult>;
   stopAudio: () => void;

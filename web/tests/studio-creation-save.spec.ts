@@ -178,3 +178,40 @@ test('a design that finishes while another tab is being typed in keeps the dialo
   await dialog.getByRole('tab', { name: 'Design', exact: true }).click();
   await expect(confirmation(dialog)).toHaveCount(0);
 });
+
+test('on a phone, a design saved behind a scrolled form marks its tab and leaves the field being typed in where it is', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 664 });
+  let release: () => void = () => {};
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route('**/api/jobs/design', async (route) => {
+    await released;
+    await route.continue();
+  });
+  const dialog = await openOn(page, 'Design');
+  await describe(dialog, 'Harbor Voice');
+  await panel(dialog, 'Design').getByRole('button', { name: 'Create voice', exact: true }).click();
+  await dialog.getByRole('tab', { name: 'Clone file', exact: true }).click();
+  const transcript = panel(dialog, 'Clone file').getByPlaceholder('Leave blank to run local STT first.');
+  await transcript.click();
+  await transcript.evaluate((field) => field.scrollIntoView({ block: 'start' }));
+  await page.keyboard.type('Hello');
+  const before = (await transcript.boundingBox())?.y;
+
+  release();
+  const designTab = dialog.getByRole('tab', { name: 'Design', exact: true });
+  await expect(designTab.locator('.creation-tab-saved')).toBeVisible();
+  await expect(confirmation(dialog)).toHaveText(
+    'Saved "Harbor Voice". Still here: the transcript you typed in Clone file.',
+  );
+  expect(Math.abs(((await transcript.boundingBox())?.y ?? 0) - (before ?? 0))).toBeLessThan(1);
+  await expect(confirmation(dialog)).not.toBeInViewport();
+  await page.keyboard.type(' there.');
+  await expect(transcript).toHaveValue('Hello there.');
+
+  await designTab.click();
+  await expect(designTab.locator('.creation-tab-saved')).toHaveCount(0);
+});

@@ -279,8 +279,23 @@
 }
 
 .creation-tab {
+  position: relative;
   padding: 0.68rem 0.78rem;
   text-align: left;
+}
+
+/* A voice saved from a tab not in view: that tab says so without moving anything. */
+.creation-tab-saved {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 0.68rem;
+  font-weight: 600;
+  line-height: 1.5;
 }
 
 .creation-tab[aria-selected="true"] {

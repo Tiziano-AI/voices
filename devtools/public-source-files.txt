@@ -397,9 +397,11 @@ web/src/hooks/useStudioController.ts
 web/src/lib/api.ts
 web/src/lib/appState.ts
 web/src/lib/backLayer.ts
+web/src/lib/holdPlace.ts
 web/src/lib/jobStatus.ts
 web/src/lib/jobs.ts
 web/src/lib/previewInput.ts
+web/src/lib/tabKeys.ts
 web/src/lib/themes.ts
 web/src/lib/types.ts
 web/src/main.tsx

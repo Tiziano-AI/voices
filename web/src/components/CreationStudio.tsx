@@ -11,6 +11,8 @@ import {
 } from 'react';
 
 import { useBackLayer } from '../lib/backLayer';
+import { holdPlace, type Place, placeOf } from '../lib/holdPlace';
+import { tabAfterKey } from '../lib/tabKeys';
 import type { AudioSource, CreationMode, UiConfig, VoiceDetail } from '../lib/types';
 import { ClonePane } from './creation/ClonePane';
 import { DesignPane } from './creation/DesignPane';
@@ -47,6 +49,7 @@ interface Saved {
   name: string;
   still: Source[];
   here: boolean;
+  tab: SavingSource;
 }
 
 function modeHeading(mode: CreationMode): string {
@@ -72,25 +75,6 @@ function modeCopy(mode: CreationMode): string {
 /** Everything closing would lose, in words; empty when nothing would be. */
 function lossOf(losses: Losses): string {
   return listed(SOURCES.map((source) => losses[source]).filter((text): text is string => text !== null));
-}
-
-/** The tab an arrow, Home or End key moves to among those that can be chosen, or null for any other key. */
-function tabAfterKey(key: string, current: CreationMode, choosable: CreationMode[]): CreationMode | null {
-  const at = choosable.indexOf(current);
-  switch (key) {
-    case 'ArrowRight':
-    case 'ArrowDown':
-      return choosable[(at + 1) % choosable.length] ?? null;
-    case 'ArrowLeft':
-    case 'ArrowUp':
-      return choosable[(at - 1 + choosable.length) % choosable.length] ?? null;
-    case 'Home':
-      return choosable[0] ?? null;
-    case 'End':
-      return choosable.at(-1) ?? null;
-    default:
-      return null;
-  }
 }
 
 /** Whether focus fell out of every control: to the page, the dialog, or its column, where WebKit leaves a click. */
@@ -133,6 +117,7 @@ function CreationDialog({
   const questionRef = useRef<HTMLDivElement>(null);
   const keepRef = useRef<HTMLButtonElement>(null);
   const savedRef = useRef<HTMLParagraphElement>(null);
+  const placeRef = useRef<Place | null>(null);
   const tabRefs = useRef<Partial<Record<CreationMode, HTMLButtonElement | null>>>({});
   // Where the person was last, outside the question; focus goes back there when the question goes.
   const lastFocus = useRef<HTMLElement | null>(null);
@@ -239,6 +224,14 @@ function CreationDialog({
     questionWasShown.current = questionShown;
   }, [questionShown]);
 
+  // Saved from another tab: what the person is looking at stays put; that tab carries a mark.
+  useLayoutEffect(() => {
+    if (saved && !saved.here) {
+      holdPlace(placeRef.current, savedRef.current);
+    }
+    placeRef.current = null;
+  }, [saved]);
+
   // Saved from the tab in view: say so where the person can see it, and keep focus off the page.
   useEffect(() => {
     if (saved?.here) {
@@ -288,7 +281,9 @@ function CreationDialog({
     }
     report[source](null); // Saved: closing no longer loses it, even before the fresh form says so.
     setFresh((counts) => ({ ...counts, [source]: counts[source] + 1 }));
-    setSaved({ name: detail.summary.name, still, here: source === live.current.mode });
+    const here = source === live.current.mode;
+    placeRef.current = here ? null : placeOf(document.getElementById(`${id}-panel-${live.current.mode}`));
+    setSaved({ name: detail.summary.name, still, here, tab: source });
     onCreated(detail, false);
   };
   // A form's next action, or its failure, replaces the word that a voice was saved.
@@ -408,7 +403,12 @@ function CreationDialog({
               disabled={capturing && tab !== 'record'}
               onClick={() => changeMode(tab)}
             >
-              <strong>{TAB_LABELS[tab]}</strong>
+              <strong id={`${id}-name-${tab}`}>{TAB_LABELS[tab]}</strong>
+              {saved && !saved.here && saved.tab === tab ? (
+                <span className="creation-tab-saved" aria-hidden="true">
+                  Saved
+                </span>
+              ) : null}
             </button>
           ))}
         </div>
@@ -468,7 +468,7 @@ function CreationDialog({
             key={tab}
             role="tabpanel"
             id={`${id}-panel-${tab}`}
-            aria-labelledby={`${id}-tab-${tab}`}
+            aria-labelledby={`${id}-name-${tab}`}
             hidden={mode !== tab}
           >
             {visited.includes(tab) ? pane(tab) : null}

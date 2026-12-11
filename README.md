@@ -16,12 +16,12 @@ preview you heard rather than generating it again.
 [Commands](#command-reference) · [Agent plugin](PLUGIN.md) ·
 [Development](devtools/README.md)
 
-## Release 0.5.0
+## Release 0.5.1
 
-Adds native DGX Spark support alongside Apple Silicon Mac: Torch-free CPython
-3.15 `voices.service` on loopback, isolated Python 3.14 GPU worker in a
-delegated cgroup with cooperative `gpu-slot` custody, durable Studio jobs and
-crash-safe publications on both homes, and retirement of legacy `--compute dgx`.
+Patches 0.5.0's two homes, Apple Silicon Mac and DGX Spark. The Studio's
+creation dialog keeps each tab's draft and asks before Close, Escape or Back
+loses work; Spark service commands call a unit they cannot read unknown, not
+stopped; the guidance says what holds on each home.
 Needs Python 3.15. Voice quality needs your own listening.
 
 ## Requirements
@@ -32,10 +32,11 @@ Needs Python 3.15. Voice quality needs your own listening.
 - [pnpm](https://pnpm.io/installation) and Node.js for source builds; `web/package.json` selects their versions
 - FFmpeg on `PATH` for audio import/review, recording, `transcribe` and `align`
 
-Model snapshots also need disk space and free unified memory. Check the
-selected model's requirements; this project has not qualified a minimum-memory
-configuration. Inference stays local, with no cloud fallback. Missing models
-may download from Hugging Face when first used; their licenses apply separately.
+Model snapshots need disk space and free unified memory; no minimum-memory
+configuration has been qualified. Inference stays local, with no cloud fallback.
+Models use pinned, immutable revisions under their own licenses. A Mac reads the
+shared Hugging Face cache and downloads a missing model on first use; a Spark
+reads DGX's hub offline and fetches only with `voices model fetch --download`.
 
 ## Setup
 
@@ -51,13 +52,11 @@ Run pnpm with `--dir web` to select the package's build toolchain. The Python
 and pnpm locks own dependency resolution; ambient tools are not replaced.
 
 Build the web bundle **before** Python sync: Hatch includes it during setup.
-A prebuilt wheel includes the UI and needs neither Node nor pnpm. See
-[installation and removal](devtools/README.md#repository-and-global-command).
+A prebuilt wheel includes the UI and needs neither Node nor pnpm.
 
 `uv run voices` uses this checkout. A separately installed global `voices`
 command does not change when you edit source or run `uv sync`; see
 [global installation](devtools/README.md#repository-and-global-command).
-Models use pinned, immutable revisions in the standard shared Hugging Face cache.
 
 ## First saved result
 
@@ -68,13 +67,16 @@ Check setup, then start the studio for your home:
 uv run voices --json doctor
 uv run voices ui
 
-# DGX Spark (then open http://127.0.0.1:8765, or tunnel port 8765)
+# DGX Spark, installed CLI; then open http://127.0.0.1:8765 (or tunnel it)
 voices --json doctor
+voices engine install --wheelhouse DIR --python PATH  # CPython 3.14.9
+voices model fetch --download
 voices service install
 voices service start
 ```
 
-Doctor checks setup without loading a model. In the studio:
+Doctor checks setup without loading a model (on a Spark, its `refusals` name
+what [the service lacks](docs/spark-engine.md)). In the studio:
 
 1. Choose **Design**, say who speaks and to whom, and give a typical line.
 2. Save the voice, enter a line you want to use, and preview it.
@@ -85,7 +87,7 @@ queued work and unsaved takes for a day. Voices live under `~/.voices`; exports
 go to `./outputs` (Mac) or `~/.local/share/voices/outputs` (Spark).
 
 For the same path in the terminal, preview with `--dry-run`, then create the
-voice and render a line. Generation may download models:
+voice and render a line:
 
 ```bash
 voice=(--id bike_mechanic --name "Bike Mechanic" --language English
@@ -105,7 +107,7 @@ plugin preserves your voice library, renders, reviews and model cache.
 
 The [Voices plugin](PLUGIN.md) packages `skills/voices-local-studio` for Agent
 Plugins and Claude Code. Install CLI/models independently; the plugin runs no
-setup, hook, downloader or MCP server. Removal preserves CLI, cache and audio.
+setup, hook, downloader or MCP server.
 
 ## Command reference
 
@@ -152,9 +154,9 @@ uv run voices doctor
 uv run voices --json doctor
 ```
 
-- reports the effective voice library path and validated voice count
-- reports the output root, bundled studio bundle, and FFmpeg availability
-- reports `auth_required: false`, runtime identity (executable, source SHA-256, selected dependency versions), configured model IDs/revisions and library precedence
+- reports the library path and voice count, output root, studio bundle and FFmpeg
+- reports `home`, `auth_required: false`, runtime identity (executable, source SHA-256, selected dependency versions) and library precedence
+- models: a Mac's cache and pinned IDs/revisions; a Spark's checkpoints in DGX's hub, speech engine, service and `refusals`
 - exits with the library-integrity error if the saved voice library contains invalid entries
 
 ### `languages`
@@ -222,7 +224,6 @@ uv run voices --json clone save \
   --name "Matteo"
 ```
 
-- `ffmpeg` must be available on `PATH`
 - `--transcript` seeds the review draft when you already have a correct transcript; when omitted, local STT creates the draft
 - `clone review` writes the draft and a normalized WAV sibling; `clone save` does not add another transcript-approval prompt
 - `clone save --overwrite` replaces an existing saved voice at the same id
@@ -242,14 +243,13 @@ uv run voices --json record plan --mode guided --language English
 - `guided` mode uses a curated per-language script and auto-stops after `30s`
 - `free` mode records until you stop it and enforces a minimum usable duration
 - both modes play the captured take, run STT and show the transcript so you can `accept`, `retry`, `edit` or `play` before save
-- in the browser, a failed transcript review keeps the captured take for **Retry review** or **Download take**, without reopening the microphone; Reset or closing the recording panel discards that unsaved browser take
 - `--name` must be non-empty after trimming; with `--overwrite` and no `--id`, `record` overwrites the slug derived from the approved name instead of adding a suffixed id
-- `ffmpeg` must be available on `PATH`
 - `record plan` reports the guided script, target duration, free-mode minimum, and stop rule without using the microphone
+- a Spark refuses both (no microphone): use the studio's **Record live**, or `clone review --audio`
 
 ### `say`
 
-Speak immediately through macOS speakers.
+Speak immediately through macOS speakers (a Spark refuses: use `render`).
 
 ```bash
 uv run voices say "Top of the shop, ninety." --voice bingo_caller
@@ -270,9 +270,9 @@ uv run voices render bingo_caller --text-file ./line.txt --play
 ```
 
 - `--text-file` reads render text from a file instead of a positional argument
-- `--out-dir` chooses the output root; the default is `./outputs`
-- `--play` plays the rendered WAV after saving it
-- `--model-revision` selects a full 40-hex Base revision; the default is `a6eb4f68e4b056f1215157bb696209bc82a6db48`
+- `--out-dir` chooses a Mac's output root (default `./outputs`); a Spark saves only to its service's outputs
+- `--play` plays the rendered WAV after saving it (a Spark refuses)
+- `--model-revision` selects a full 40-hex Base revision, by default the home's pin; a Spark accepts only its pin
 - schema-v2 sidecars keep `base_model_revision` and generation-time `runtime`; older ones leave them unknown, never reconstructed
 
 ### `transcribe` and `align`
@@ -281,15 +281,16 @@ Audio-only `transcribe` recognizes existing WAV; `align` estimates supplied-word
 times without verifying speech. See [commands, immutable revisions, JSON and
 limits](docs/audio-inference.md). Neither captures, plays or saves audio.
 
-### `service`, `release`, `jobs`, `model fetch` and `engine install`
+### `service`, `serve`, `release`, `jobs`, `model fetch`, `engine install`, `edge get`
 
 On a DGX Spark, `voices service install|start|stop|status|settle|uninstall`
-manages `voices.service`, `voices release` lets an idle GPU go, and
-`voices engine install` builds the locked [speech engine](docs/spark-engine.md).
+manages `voices.service`, which runs `voices serve`; `voices release` lets an
+idle GPU go; `voices engine install` builds the locked [speech engine](docs/spark-engine.md).
 `voices model fetch [--download]` checks or completes pinned checkpoints on
-either home, and `voices jobs show|wait|cancel <id>` follows jobs on the
-Spark [service](docs/spark-service.md) or Mac Studio (`--port`). Every Spark
-library, outputs and speech command is a [service client](docs/spark-cli.md).
+either home; `voices jobs show|wait|cancel <id>` follows jobs on the Spark
+[service](docs/spark-service.md) or Mac Studio (`--port`), and read-only
+`voices --json edge get /api/service` probes either. Spark library, outputs
+and inference commands are [service clients](docs/spark-cli.md).
 
 ### `list`, `resolve`, `show`, `outputs`, and `delete`
 
@@ -314,7 +315,7 @@ uv run voices delete bingo_caller --yes
 - `list` shows `id`, `lang`, `source` and wrapped `desc`, filtered by `--language`, `--source`, `--query`, `--limit`
 - `resolve` returns one exact or unambiguous saved `voice_id`
 - `show` prints the full persisted metadata plus derived `description` and `source_kind`
-- `outputs list` reads persisted render sidecars under `./outputs/<voice_id>/`
+- `outputs list` reads persisted render sidecars under `<output root>/<voice_id>/`
 - `outputs show` takes a WAV or sidecar file name and returns its metadata and paths
 - `delete --dry-run` previews without removing files; `--yes` skips the confirmation
 
@@ -343,13 +344,13 @@ If transcript review fails after recording, **Retry review** reuses the take and
 
 ## Saved assets
 
-Library precedence is `--library` > `VOICES_LIBRARY` > `~/.voices`. Each voice
-directory holds `reference.wav`, `reference.txt` and schema-v2 `voice.json`.
-Saved voices are reference assets, not trained models. Overwrite stages the
-replacement before swapping it in; missing, mismatched or symlinked assets
+Library precedence is `--library` > `VOICES_LIBRARY` > `~/.voices`; a Spark
+refuses any library but its service's. Each voice directory holds
+`reference.wav`, `reference.txt` and schema-v2 `voice.json`. Overwrite stages
+the replacement before swapping it in; missing, mismatched or symlinked assets
 fail integrity checks.
 
-Renders write `outputs/<voice_id>/<timestamp>__<slug>.{wav,json}` by default.
+Renders write `<output root>/<voice_id>/<timestamp>__<slug>.{wav,json}`.
 Collisions append `-2`, `-3`, and so on to both files. The sidecar names its
 matching WAV basename; writes and downloads reject symlinked or non-directory
 output owners. Unsaved studio takes are not renders.
@@ -391,7 +392,7 @@ PLAYWRIGHT_SKIP_BROWSER_GC=1 pnpm --dir web exec playwright install chromium
 uv run devtools/gate.py
 ```
 
-The first command installs Chromium without garbage-collecting shared browsers. The gate builds `web/dist`, runs fixture servers and validates `skills/voices-local-studio` without touching any installed skill; models and audio devices are mocked, so passing it does not prove speech quality or mic behavior ([details](devtools/README.md#packaging-and-deterministic-gate)).
+The gate builds `web/dist`, runs fixture servers and validates `skills/voices-local-studio` without touching any installed skill; models and audio devices are mocked, so passing it does not prove speech quality or mic behavior ([details](devtools/README.md#packaging-and-deterministic-gate)).
 
 ## License and assets
 

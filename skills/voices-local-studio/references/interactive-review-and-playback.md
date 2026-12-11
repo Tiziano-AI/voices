@@ -22,7 +22,8 @@ For bundled UI review:
 
 ## Agent-harness recipe
 
-When the agent is driving `voices record` through an interactive harness:
+When the agent is driving `voices record` through an interactive harness on a
+Mac (a DGX Spark refuses `record`; there the operator records in the Studio):
 
 1. ask the operator for the language first
 2. show the exact guided script for that language

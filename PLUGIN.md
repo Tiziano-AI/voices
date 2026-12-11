@@ -17,8 +17,10 @@ Mac or DGX Spark.
 - Plan disk space and free unified memory for local model inference. Consult
   the selected model's requirements; no minimum-memory configuration has been
   independently qualified by this project. There is no cloud fallback.
-- Qwen/MLX weights and their licenses are separate from the plugin. First
-  authorized model use may download a pinned snapshot from Hugging Face.
+- Qwen model weights (MLX conversions on a Mac) and their licenses are separate
+  from the plugin. On a Mac, first authorized model use may download a pinned
+  snapshot from Hugging Face; a DGX Spark downloads only through
+  `voices model fetch --download`.
 - This is guidance, not a cloud service or CLI installer. Installing it runs no
   setup, downloader, hook, MCP server, microphone capture, playback or inference.
 
@@ -47,9 +49,10 @@ Its bundled pack audit uses only Python's standard library and runs no models.
 
 Disabling the plugin removes its guidance from new work; an open chat may still
 retain it. Uninstalling removes the host-owned plugin while preserving the CLI,
-`~/.voices`, outputs, saved reviews and the shared Hugging Face cache. A running
-studio or accepted inference continues independently; stop the studio in its
-owning terminal. CLI removal and user-data deletion are separate operations.
+`~/.voices`, outputs, saved reviews and model checkpoints. A running Studio or
+accepted inference continues independently: stop a Mac's Studio in its owning
+terminal, a DGX Spark's with `voices service stop`. CLI removal and user-data
+deletion are separate operations.
 
 Do not install both native and standalone copies of this skill in the same
 host: choose one discovery owner. The repository's standalone sync is not a

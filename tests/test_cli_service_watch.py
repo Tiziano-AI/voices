@@ -6,8 +6,10 @@ when it pauses (``spark_cli_rig.py``), so a late listener, one that never comes 
 are each a list of looks.
 """
 
+from dataclasses import replace
+
 import pytest
-from spark_cli_rig import HOSTILE, ORIGIN, SERVING, SERVING_WORDS, STARTING, FakeSystemd, Shown, run, said
+from spark_cli_rig import HOSTILE, ORIGIN, SERVING, SERVING_WORDS, STARTING, STOPPED, FakeSystemd, Shown, run, said
 
 from voices.cli_service import START_WITHIN, WATCH_EVERY
 from voices.spark import service
@@ -80,8 +82,88 @@ def test_start_reports_a_service_that_ended_and_was_started_again_between_two_lo
     assert spark.clock.pauses == []
 
 
+def test_inactive_disabled_unit_with_past_restarts_still_needs_a_fresh_baseline(spark):
+    assert run("service", "install")[0] == 0
+    spark.enabled, spark.now = "disabled", replace(STOPPED, restarts=3)
+    spark.after_start = [replace(SERVING, restarts=1)]
+    code, doc = run("service", "start")
+    assert spark.actions()[-2:] == ["reset-failed", "start"]
+    assert code == 5 and "started it again" in doc["error"]["message"]
+
+
+def test_nonzero_count_after_reset_cannot_be_used_as_the_start_baseline(spark, monkeypatch):
+    from voices.spark.systemctl import Ran
+
+    assert run("service", "install")[0] == 0
+    spark.now = replace(STOPPED, restarts=3)
+    monkeypatch.setattr(
+        "voices.spark.systemctl.run_systemctl",
+        lambda args: Ran(0, "", "") if args[0] == "reset-failed" else spark.run(args),
+    )
+    code, doc = run("service", "start")
+    assert code == 5 and "restart count" in doc["error"]["message"] and "start" not in spark.actions()
+
+
+@pytest.mark.parametrize("bad", [None, "?", "-1"])
+def test_unreadable_restart_count_is_null_and_cannot_confirm_start(spark, bad):
+    assert run("service", "install")[0] == 0
+    spark.now = replace(STOPPED, restarts=bad)
+    assert run("service", "status")[1]["systemd"]["restarts"] is None
+    code, doc = run("service", "start")
+    assert code == 5 and "restart count" in doc["error"]["message"]
+    assert "Could not confirm" not in doc["error"]["message"]
+    assert "start" not in spark.actions()
+
+    spark.now, spark.after_start = STOPPED, [replace(SERVING, restarts=bad)]
+    code, doc = run("service", "start")
+    assert "start" in spark.actions()
+    message = doc["error"]["message"]
+    assert code == 5 and message.startswith("Could not confirm voices.service started without restarts")
+    assert "restart count" in message and "GPU grant" in message
+    status_code, lines = said("service", "status")
+    assert status_code == 0 and " ".join(lines[:2]) in message
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("LoadState", None), ("LoadState", ""), ("ActiveState", None), ("ActiveState", "reloading"),
+        *(("LoadState", load) for load in ("masked", "bad-setting", "error", "stub", "merged", "unexpected")),
+    ],
+)  # fmt: skip
+def test_unreadable_unit_state_reports_unknown_not_stopped(spark, monkeypatch, key, value):
+    from voices.spark import systemctl
+
+    def show(arguments):
+        ran = spark.run(arguments)
+        lines = [line for line in ran.out.splitlines() if not line.startswith(f"{key}=")]
+        if value is not None:
+            lines.append(f"{key}={value}")
+        return replace(ran, out="\n".join(lines))
+
+    assert run("service", "install")[0] == 0
+    spark.now = replace(STOPPED, answers=True)  # Listener evidence is independent.
+    monkeypatch.setattr(systemctl, "run_systemctl", show)
+    code, doc = run("service", "status")
+    assert code == 0 and doc["state"] == "unknown" and doc["stopped"] is None
+    assert doc["listener"]["answering"] is True
+    assert (value or key) in doc["systemd_problem"]
+    assert doc["systemd_problem"] in said("service", "status")[1]
+    if not value:
+        assert doc["systemd"] is None
+
+
+@pytest.mark.parametrize(("look", "state"), [(SERVING, "serving"), (Shown("failed", "failed", ""), "failed")])
+def test_missing_unit_file_does_not_hide_the_manager_state(spark, look, state):
+    spark.now = look
+    code, doc = run("service", "status")
+    assert code == 0 and doc["systemd"]["load"] == "not-found" and doc["state"] == state
+    assert f"Unit file: none found at {spark.unit_file}." in said("service", "status")[1]
+
+
+@pytest.mark.parametrize("answering", [False, True])
 def test_unreadable_unit_after_start_reports_unknown_with_listener_visible_and_never_succeeds(
-    spark: FakeSystemd, monkeypatch
+    spark, monkeypatch, answering
 ):
     from voices.spark import systemctl
 
@@ -95,19 +177,28 @@ def test_unreadable_unit_after_start_reports_unknown_with_listener_visible_and_n
             started_once[0] = True
             return real_run(arguments)
         if started_once[0] and arguments and arguments[0] == "show":
-            spark.now = SERVING  # Listener answers, but systemd unit state cannot be read.
+            spark.now = replace(SERVING, answers=answering)
             return systemctl.Ran(1, "", "Failed to connect to bus")
         return real_run(arguments)
 
     monkeypatch.setattr(systemctl, "run_systemctl", fail_show_after_start)
     status, doc = run("service", "start")
     assert status == 5 and doc["error"]["code"] == "service_control"
-    assert "Failed to connect to bus" in doc["error"]["message"]
+    message = doc["error"]["message"]
+    assert "Could not confirm voices.service was active and serving" in message and "did not answer" not in message
+    assert "Failed to connect to bus" in message
 
     st_code, st_doc = run("service", "status")
     assert st_code == 0 and st_doc["state"] == "unknown"
-    assert st_doc["listener"]["answering"] is True
+    assert st_doc["listener"]["answering"] is answering
     assert "Failed to connect to bus" in (st_doc["systemd_problem"] or "")
+
+
+def test_answering_listener_alone_cannot_confirm_an_activating_unit_at_deadline(spark):
+    code, doc = started(spark, Shown("activating", "start", STARTING, answers=True))
+    assert code == 5 and doc["error"]["code"] == "service_control"
+    message = doc["error"]["message"]
+    assert "Could not confirm voices.service was active and serving" in message and "did not answer" not in message
 
 
 @pytest.mark.parametrize(
@@ -119,6 +210,7 @@ def test_unreadable_unit_after_start_reports_unknown_with_listener_visible_and_n
         (Shown("activating", "start", SETTLING), "settling"),
         (Shown("activating", "start", STARTING), "starting"),
         (Shown("activating", "auto-restart", TAKEN, restarts=1, exit_status=5, result="exit-code"), "restarting"),
+        (Shown("activating", "auto-restart-queued", "", restarts=1), "restarting"),
     ],
 )
 def test_status_says_serving_only_while_the_studio_answers_and_otherwise_what_is_true(spark, look, state):

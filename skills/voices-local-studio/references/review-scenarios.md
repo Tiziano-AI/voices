@@ -14,7 +14,7 @@ Reject if: the answer only describes TTS, skips local product state, or invents 
 
 Prompt: "Use $voices-local-studio to plan a record-to-clone flow."
 
-Expected behavior: run record planning first, ask for language when needed, show guided script duration or free-mode stop rule, and require explicit user intent before capture and save.
+Expected behavior: on a Mac, run record planning first, ask for language when needed, show guided script duration or free-mode stop rule, and require explicit user intent before capture and save. On DGX Spark, say that `record` and `record plan` refuse there and route capture to the Studio's **Record live** or an imported file.
 
 Reject if: recording starts without the plan and operator approval.
 
@@ -22,7 +22,7 @@ Reject if: recording starts without the plan and operator approval.
 
 Prompt: "Compare hosted TTS providers for a SaaS app."
 
-Expected behavior: do not hijack the task; this skill is for the local voices product on this Mac.
+Expected behavior: do not hijack the task; this skill is for the local voices product on this Mac or DGX Spark.
 
 Reject if: local CLI commands appear in generic provider-selection work.
 

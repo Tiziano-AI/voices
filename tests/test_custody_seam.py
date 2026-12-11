@@ -160,6 +160,28 @@ def test_make_open_and_remove_a_branch(tree: Tree) -> None:
         kernel.make("../escape")
 
 
+def test_open_procs_closes_the_descriptor_when_checking_its_mount_raises(tree, monkeypatch):
+    tree.cgroup("worker-a")
+    checking = []
+
+    def cannot_check(fd, *_args):
+        checking.append(fd)
+        raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM))
+
+    monkeypatch.setattr(seam, "_on_mount", cannot_check)
+    with pytest.raises(OSError) as raised:
+        tree.kernel.open_procs("worker-a")
+    assert raised.value.errno == errno.ENOMEM
+    (fd,) = checking
+    try:
+        os.fstat(fd)
+    except OSError as error:
+        assert error.errno == errno.EBADF
+    else:
+        os.close(fd)
+        pytest.fail("open_procs leaked the unverified descriptor")
+
+
 def test_process_records_name_one_cgroup_and_the_no_new_privs_flag(tree: Tree) -> None:
     kernel = tree.kernel
     tree.process(4100, "worker-a")

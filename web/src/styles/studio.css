@@ -255,9 +255,13 @@
   backdrop-filter: blur(14px);
 }
 
-.creation-rail,
-.creation-main {
+.creation-rail {
   padding: 20px;
+}
+
+/* No padding on top: the header carries it, so the close question sticks flush to the column's top edge. */
+.creation-main {
+  padding: 0 20px 20px;
 }
 
 .creation-rail {
@@ -270,6 +274,7 @@
 
 .creation-tabs {
   display: grid;
+  align-items: stretch;
   margin-top: 24px;
 }
 
@@ -278,9 +283,14 @@
   text-align: left;
 }
 
-.creation-tab.is-active {
+.creation-tab[aria-selected="true"] {
   border-color: var(--accent-line);
   background: var(--accent-soft);
+}
+
+/* Close sits beside the form's heading; its copy in the rail is for narrow screens. */
+.creation-rail-copy .creation-close {
+  display: none;
 }
 
 .creation-main {
@@ -289,8 +299,14 @@
 }
 
 .modal-header {
+  padding-top: 20px;
   padding-bottom: 18px;
   border-bottom: 1px solid var(--line);
+}
+
+/* The close question lies over the heading; hidden rather than removed, it keeps its room. */
+.creation-main.is-asking .modal-header > div {
+  visibility: hidden;
 }
 
 .modal-header h3 {
@@ -483,12 +499,40 @@
   .creation-rail,
   .creation-main {
     min-height: 0;
+  }
+
+  .creation-rail {
     padding: 16px 20px;
   }
 
+  .creation-main {
+    padding: 0 20px 16px;
+  }
+
+  .modal-header {
+    padding-top: 16px;
+  }
+
+  /* Close moves beside the title: the rail stays put while the form scrolls, so Close stays in reach,
+     and on a screen too short for the rail it scrolls away with the title rather than cover a tab. */
   .creation-rail-copy {
-    display: grid;
-    gap: 8px;
+    display: flex;
+    gap: 12px;
+    min-height: 44px;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .creation-rail-copy h2 {
+    margin: 0;
+  }
+
+  .creation-rail-copy .creation-close {
+    display: inline-block;
+  }
+
+  .modal-header .creation-close {
+    display: none;
   }
 
   .creation-tabs {

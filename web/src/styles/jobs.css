@@ -83,3 +83,85 @@
   padding: 0;
   list-style: none;
 }
+
+/* Inside the creation dialog the notices sit in the form's own column, above the fields. */
+.creation-main .connection-banner,
+.creation-main .studio-banner {
+  margin-top: 12px;
+  border: 1px solid rgba(245, 197, 99, 0.5);
+}
+
+/*
+ * Asked before the creation dialog closes with unsaved work. It lies over the top of the form's column and
+ * takes no room there, so nothing under it moves (a Stop button stays under the finger), and it stays in
+ * view however far the column is scrolled.
+ */
+.close-guard-anchor {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  height: 0;
+}
+
+.close-guard {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.75rem 0.9rem;
+  border: 1px solid var(--line-strong);
+  background: var(--panel-3);
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.6);
+}
+
+.close-guard-copy {
+  display: grid;
+  gap: 2px;
+  flex: 1 1 16rem;
+}
+
+.close-guard-title,
+.close-guard-text {
+  margin: 0;
+}
+
+.close-guard-title {
+  font-size: 1rem;
+}
+
+.close-guard-actions {
+  display: flex;
+  gap: 10px;
+}
+
+/* A finger needs 44 px: on touch screens and in narrow windows no control is shorter than that. */
+@media (pointer: coarse), (max-width: 760px) {
+  .micro-button,
+  .text-button,
+  .ghost-button,
+  .primary-button,
+  .danger-button,
+  .creation-tab,
+  .checkbox-row,
+  summary,
+  select,
+  input:not([type="checkbox"], [type="radio"], [type="range"]) {
+    min-height: 44px;
+  }
+
+  .micro-button {
+    padding-inline: 0.7rem;
+  }
+
+  .checkbox-row input {
+    width: 22px;
+    height: 22px;
+    flex: none;
+  }
+
+  /* Stays a list item, which is what draws its disclosure triangle; the padding centres a line in the 44 px. */
+  summary {
+    padding-block: calc((44px - 1lh) / 2);
+  }
+}

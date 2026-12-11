@@ -45,11 +45,12 @@ voices --json transcribe --audio ./speech.wav --language English \
 
 All three options are required. Use public language names such as `English` or
 `Italian` (case-insensitive), not ISO codes. The revision must be a full
-immutable 40-hex commit SHA from this home's catalogue: on Mac MLX, `doctor`
-exposes `models.stt` and `model_revisions.stt`; on DGX Spark, `doctor` exposes
-`models.checkpoints.asr`. Human mode prints the transcript. Spark generation
-records worker-source/CUDA identity, not a Mac MLX runtime; no supplied
-transcript is sent to ASR.
+immutable 40-hex commit SHA. A Mac accepts any commit of its MLX ASR model and
+fetches one it lacks on first use; `doctor` exposes the pin as `models.stt` and
+`model_revisions.stt` (the examples here use the Mac's pins). A DGX Spark
+accepts only its pin, `models.checkpoints.asr.revision` in `doctor`. Human mode prints
+the transcript. Spark generation records worker-source/CUDA identity, not a Mac
+MLX runtime; no supplied transcript is sent to ASR.
 
 JSON returns `transcript`, normalized `language`, `model_id`, `model_revision`,
 `runtime` and `audio`. The audio object contains the absolute original `path`
@@ -61,9 +62,10 @@ observed before inference, using the same contract as doctor, render and align.
 The actual WAV container is checked before normalization; the extension alone
 does not establish its type. FFmpeg normalizes in memory, and the original
 file hash is checked again before inference. Changed source bytes fail closed.
-The existing `mlx_stt` adapter owns pinned snapshot loading, ASR generation and
-runtime cache under `serialized_mlx_runtime()`; no parallel ASR API or private
-runtime is introduced.
+On a Mac the `mlx_stt` adapter loads the snapshot and recognizes under
+`serialized_mlx_runtime()`; on a DGX Spark the service's worker recognizes with
+its pinned ASR checkpoint ([Spark engine](spark-engine.md)). There is no other
+ASR path.
 
 An ASR transcript is independent recognition evidence, not a verdict on
 pronunciation, delivery or listening quality. No supplied-text alignment or
@@ -79,18 +81,21 @@ voices --json align --audio ./speech.wav --text-file ./line.txt \
   --model-revision 53c8c0e46733eec430e4b53dd6471d0e5dee45f8
 ```
 
-This uses `mlx-community/Qwen3-ForcedAligner-0.6B-bf16`, not ASR. Unlike
-`transcribe`, the exact revision is optional and defaults to the configured
-immutable aligner revision. JSON contains model/runtime identity, the same
+This uses the home's forced aligner, not ASR:
+`mlx-community/Qwen3-ForcedAligner-0.6B-bf16` on a Mac,
+`Qwen/Qwen3-ForcedAligner-0.6B-hf` on a DGX Spark. Unlike `transcribe`, the
+exact revision is optional and defaults to the home's pinned aligner revision;
+a Spark refuses any other. JSON contains model/runtime identity, the same
 original and normalized `audio` identity as transcription, exact supplied
 `text`, public `language`, and `words` with `text`, `start`, `end` in seconds.
 
 `spoken_content_verified=false`: supplied-text alignment does not prove those
 words were spoken. `timing_basis="qwen-forced-aligner-estimator-adjusted"` and
 `timing_diagnostics=null` remain explicit. Zero-width words are allowed; no raw
-adjustment diagnostics exist. On MLX, Japanese needs `nagisa` and Korean
-`soynlp`; absent local tokenizers fail before model loading. Explicit DGX
-selection leaves tokenizer dependencies with its remote runtime, not the Mac.
+adjustment diagnostics exist. On a Mac, Japanese needs `nagisa` and Korean
+`soynlp` in the Voices environment; without them alignment fails before model
+loading. A DGX Spark's engine has neither, so the service refuses Japanese and
+Korean alignment at submit. Both report `missing_dependency`.
 
 ## Failures and interpretation
 
@@ -99,8 +104,11 @@ global `--json` mode; stdout contains exactly one JSON document. Invalid input
 fails before model loading; malformed inference results are `generation`
 errors. Missing local dependencies report `missing_dependency`; undecodable or
 empty audio reports `audio_conversion`. A failed command has no library or
-output mutation to reconcile; a model snapshot may have entered the shared
-cache. Retrying after correcting the reported input/setup does not replay an
-application effect or overwrite the source on the local path. An uncertain DGX
-transport instead requires same-invocation inspect/collect before any new work;
-it is never automatically replayed, even for read-only ASR/alignment.
+output mutation to reconcile; on a Mac a model snapshot may have entered the
+shared cache. Retrying after correcting the reported input/setup replays no
+application effect and never overwrites the source file. On a DGX Spark a
+submit whose answer was lost is sent again under the command's own client key,
+so the service never queues it twice; after 120 s without the service the
+command ends with `service_not_running`: it names `voices jobs wait <id>` for a
+job it was following, or says the job may have been queued when the submit's
+own answer was lost ([Spark CLI](spark-cli.md#waiting-for-a-job)).

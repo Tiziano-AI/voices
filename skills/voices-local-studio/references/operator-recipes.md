@@ -17,10 +17,39 @@ voices --json jobs show <job_id>
 voices --json release
 ```
 
-Library, outputs and speech commands act as loopback clients of `voices.service`.
-`say`, `render --play` and `record` refuse on Spark (`device_unavailable`); use
-`render`, the browser Studio or `clone review --audio`. Use `voices service settle`
-only when the service is stopped and `service status` reports a kept GPU grant.
+Library, outputs and inference commands act as loopback clients of `voices.service`.
+Leave `--library`, `VOICES_LIBRARY` and `--out-dir` unset: another library or
+outputs folder than the service's is refused (`invalid_input`). There are no
+speakers or microphone: `say`, `render --play`, `record` and `record plan` refuse
+(`device_unavailable`). Render instead: the Studio does not list CLI renders, so
+the operator downloads the WAV from the Studio's address at
+`/api/outputs/<voice_id>/<wav name>`,
+or speaks the line in the Studio. The operator records in the Studio's
+**Record live**, or uploads a recording in its **Clone file**, which also plays
+the take for approval; `clone review --audio` imports a file already on the
+Spark, whose review WAV nothing there can play.
+
+If `doctor` lists `refusals`, the service cannot start. For a missing speech
+engine or checkpoint, with the operator's installation intent,
+`voices engine install --wheelhouse <dir> --python <cpython-3.14.9>` and
+`voices model fetch --download` supply them. A command that runs a job and
+loses the service retries for 120 s under its own client key, so nothing is
+queued twice; it then ends with `service_not_running`. Read its message before
+sending anything again:
+
+- it names `voices jobs wait <id>`: the service kept that job, so follow it
+- it says a job may have been queued (the submit's own answer was lost): look
+  for it with `voices --json edge get "/api/jobs?active=true"` or in the
+  Studio's queue; the same check finds a job whose command was killed
+- it says a voice may have been saved or deleted (never resent): check with
+  `voices --json show <voice_id>`
+- it names nothing: `voices service start`
+
+`service_control` on a reconnect means another Voices now answers on the port;
+stop and report it.
+
+Use `voices service settle` only when the service is stopped and
+`service status` reports a kept GPU grant.
 
 ## Direct local playback
 
@@ -31,7 +60,7 @@ When the user wants to hear something now:
 3. resolve a likely candidate with `voices --json resolve <id-or-name>` when the choice is not exact
 4. read a candidate with `voices --json show <voice_id>`: `voice.reference_text` is the line the voice was saved with, and every later line continues from it. `list` cannot tell clone voices apart, because their description is only "Imported reference voice"
 5. choose a suitable existing voice; if none fits and creation was not requested, offer the closest available voice or explain the need to create one before proceeding
-6. use `voices say "<text>" --voice <voice_id>` for immediate playback
+6. on a Mac, use `voices say "<text>" --voice <voice_id>` for immediate playback (a DGX Spark refuses `say`: see [DGX Spark native service](#dgx-spark-native-service))
 7. use `voices --json render <voice_id> --text-file <path>` when a file artifact also matters
 
 ```bash
@@ -65,8 +94,10 @@ voices --json align --audio <audio-path> --text-file <text-path> \
   --model-revision 53c8c0e46733eec430e4b53dd6471d0e5dee45f8
 ```
 
-These example revisions are for MLX; the standard shared cache resolves
-immutable snapshots, never `refs/main`. DGX uses its selected retained revisions.
+These example revisions are the Mac's pins; a Mac resolves any full commit
+through the shared Hugging Face cache, never `refs/main`. On DGX Spark leave
+`--model-revision` out or give its pin from `doctor` (`models.checkpoints`):
+it has no other revision and refuses one.
 Render's new sidecar records its revision and observed runtime; inspect it via
 `outputs show`. Alignment returns exact supplied text, original audio hash,
 normalized waveform identity and `words` with `text/start/end` in seconds.
@@ -74,10 +105,11 @@ normalized waveform identity and `words` with `text/start/end` in seconds.
 independently recognized. Times are estimator-adjusted; zero-width words are
 allowed. `timing_diagnostics` is null because raw corrections are unavailable.
 Do not use alignment instead of audio-only ASR or listening to assess omissions.
-Neither capture nor playback is started by alignment. On MLX, Japanese requires
-`nagisa` and Korean requires `soynlp`; a missing dependency fails before loading
-the model. DGX keeps tokenizer dependencies in its remote runtime. Report a
-missing dependency rather than silently installing packages or switching engines.
+Neither capture nor playback is started by alignment. On a Mac, Japanese requires
+`nagisa` and Korean requires `soynlp`; a missing one fails before loading the
+model. A DGX Spark's engine has neither, so it always refuses Japanese and Korean
+alignment. Both report `missing_dependency`: report it rather than silently
+installing packages or switching engines.
 
 ## Audio-only recognition
 
@@ -90,7 +122,7 @@ voices --json transcribe --audio <wav-path> --language Italian \
 
 Use a public language name (`English`, `Italian`, or another `languages` label),
 not a language code. Check `doctor` for this home's configured ASR revision
-(`model_revisions.stt` on Mac; `models.checkpoints.asr` on DGX Spark).
+(`model_revisions.stt` on Mac; `models.checkpoints.asr.revision` on DGX Spark).
 This command takes no supplied text and makes no clone candidate,
 voice, review file, capture or playback. Retain `transcript` with its original
 and normalized `audio` hashes, `model_id`, `model_revision` and `runtime` when
@@ -99,7 +131,9 @@ review, not an automatic pronunciation or listening-quality verdict.
 
 ## Interactive record flow in an agent harness
 
-When the agent is about to run `voices record` interactively:
+When the agent is about to run `voices record` interactively on a Mac (a DGX
+Spark refuses `record` and `record plan`; capture there goes through the Studio's
+**Record live** or a file imported as below):
 
 1. ask the operator to choose the language first
 2. run `voices --json record plan --mode guided --language <language>` or the free-mode equivalent
@@ -114,6 +148,6 @@ When the agent is about to run `voices record` interactively:
 When the operator already has an audio file:
 
 1. use `voices --json clone review --audio <path> --language <language> --review-out <review.json>`
-2. if no transcript exists yet, let the selected backend's STT draft it
-3. inspect the review JSON and play the normalized review WAV when needed
+2. if no transcript exists yet, leave out `--transcript` and this home's ASR drafts it
+3. inspect the review JSON and play the normalized review WAV when needed (on a DGX Spark the operator reviews and plays the take in the Studio's **Clone file** instead)
 4. save only after the operator approves audio and transcript with `voices --json clone save --review <review.json> --id <id> --name <name>`

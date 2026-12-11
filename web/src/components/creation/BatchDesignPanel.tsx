@@ -10,6 +10,8 @@ interface BatchDesignPanelProps {
   config: UiConfig;
   onBatchCreated: (preferredVoiceId: string | null) => Promise<void>;
   onError: (message: string | null) => void;
+  /** Says what closing the dialog would lose from this panel right now, or null when nothing. */
+  onUnsaved: (losing: string | null) => void;
 }
 
 const MISSING_REFERENCE_TEXT = 'Missing: add "text" to this row or fill Shared text.';
@@ -146,7 +148,7 @@ function runLabel(dryRun: boolean, busy: boolean): string {
  * Runs a prompt pack and shows its outcome beside the controls that started it.
  * Changing what the pack would design clears the previous outcome, so no preview outlives its inputs.
  */
-export function BatchDesignPanel({ config, onBatchCreated, onError }: BatchDesignPanelProps) {
+export function BatchDesignPanel({ config, onBatchCreated, onError, onUnsaved }: BatchDesignPanelProps) {
   const [open, setOpen] = useState(false);
   const [file, setFile] = useState<File | null>(null);
   const [text, setText] = useState('');
@@ -161,6 +163,21 @@ export function BatchDesignPanel({ config, onBatchCreated, onError }: BatchDesig
   const runAbortRef = useRef<AbortController | null>(null);
   const runRef = useRef<HTMLDivElement>(null);
   const packHintId = useId();
+  // A pack already designed and saved has nothing left to lose.
+  const saved = result !== null && !result.dry_run;
+  const unsaved = busy
+    ? 'the prompt pack that is running'
+    : saved
+      ? null
+      : file
+        ? 'the prompt pack you loaded'
+        : text.trim()
+          ? 'the shared text you typed for the prompt pack'
+          : null;
+
+  useEffect(() => {
+    onUnsaved(unsaved);
+  }, [onUnsaved, unsaved]);
 
   useEffect(() => {
     setLanguage(config.default_language);

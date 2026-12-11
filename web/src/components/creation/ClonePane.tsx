@@ -4,9 +4,9 @@ import { useReviewJob } from '../../hooks/useReviewJob';
 import { saveClone } from '../../lib/api';
 import type { CloneReviewDraft } from '../../lib/types';
 import { JobNotice } from '../JobNotice';
-import { type CreationPaneProps, displayNameFromVoiceId } from './shared';
+import { type CreationPaneProps, displayNameFromVoiceId, typedLoss } from './shared';
 
-export function ClonePane({ config, onCreated, onError, onPlayReviewAudio }: CreationPaneProps) {
+export function ClonePane({ config, onCreated, onError, onPlayReviewAudio, onUnsaved }: CreationPaneProps) {
   const [cloneFile, setCloneFile] = useState<File | null>(null);
   const [cloneLanguage, setCloneLanguage] = useState(config.default_language);
   const [cloneName, setCloneName] = useState('');
@@ -21,6 +21,18 @@ export function ClonePane({ config, onCreated, onError, onPlayReviewAudio }: Cre
   const [saveBusy, setSaveBusy] = useState(false);
   const saveRequestIdRef = useRef(0);
   const saveAbortControllerRef = useRef<AbortController | null>(null);
+  const recording = reviewJob.busy || saveBusy || cloneFile !== null || cloneReview !== null;
+  const unsaved = recording
+    ? 'the recording you were cloning'
+    : typedLoss('Clone file', [
+        ['name', cloneName],
+        ['voice id', cloneVoiceId],
+        ['transcript', cloneTranscript],
+      ]);
+
+  useEffect(() => {
+    onUnsaved(unsaved);
+  }, [onUnsaved, unsaved]);
 
   useEffect(
     () => () => {

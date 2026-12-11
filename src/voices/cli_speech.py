@@ -9,7 +9,7 @@ import typer
 from voices.cli_json import CliContext, context_from_typer, emit_json, model_object, run_cli_action
 from voices.cli_spark import PLAY_INSTEAD, SAY_INSTEAD, given, no_device, on_spark, spark_service
 from voices.cli_support import LibraryOption, console, play_wav, resolve_render_text, select_voice_id
-from voices.config import DEFAULT_OUTPUT_DIR, get_library_path
+from voices.config import DEFAULT_OUTPUT_DIR, OUT_DIR_HELP, get_library_path
 from voices.domain.errors import InvalidInputError
 from voices.jobs.stages import RenderJob
 from voices.store.library_store import write_wav
@@ -65,7 +65,7 @@ def register_speech_commands(root: typer.Typer) -> None:
         text: Annotated[str | None, typer.Argument(help="Text to synthesize.")] = None,
         text_file: Annotated[Path | None, typer.Option("--text-file", help="Read text from file instead.")] = None,
         language: Annotated[str | None, typer.Option("--language", help="Override voice language.")] = None,
-        out_dir: Annotated[Path, typer.Option("--out-dir", help="Output directory.")] = DEFAULT_OUTPUT_DIR,
+        out_dir: Annotated[Path, typer.Option("--out-dir", help=OUT_DIR_HELP)] = DEFAULT_OUTPUT_DIR,
         model_revision: Annotated[
             str | None,
             typer.Option("--model-revision", help="Exact Base model commit SHA (40 hexadecimal characters)."),

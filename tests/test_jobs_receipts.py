@@ -361,3 +361,23 @@ def test_startup_unreadable_job_folder_reserves_capacity_until_recovered(base, m
     assert first_json.is_file()
     jobs3 = runner(base, FakeEngine(), limits=limits)
     assert [job.id for job in jobs3.jobs()] == [first.id]
+
+
+def test_file_in_place_of_job_counts_its_own_bytes_plus_receipt_headroom(base):
+    folder = base / "jobs"
+    folder.mkdir()
+    damaged = folder / ("f" * 32)
+    with damaged.open("wb") as file:
+        file.truncate(12 * 1024**2)
+    # Either the file or receipt alone would fit. Both together fill the budget before the preview arrives.
+    budget = damaged.stat().st_size + MAX_RECEIPT_BYTES
+    jobs = runner(base, FakeEngine(), limits=JobLimits(take_bytes=budget))
+    with pytest.raises(JobQueueFullError):
+        jobs.submit(SECOND, client_key="two")
+    assert damaged.is_file() and jobs.jobs() == []
+
+    # A symlink at the same name holds only the link's bytes, never its target's.
+    target = base / "other-file"
+    damaged.rename(target)
+    damaged.symlink_to(target)
+    assert jobs.submit(SECOND, client_key="two").id != damaged.name

@@ -9,9 +9,11 @@ import { type CreationPaneProps, creationFailure } from './shared';
 
 interface DesignPaneProps extends CreationPaneProps {
   onBatchCreated: (preferredVoiceId: string | null) => Promise<void>;
+  /** Says what closing would lose from the prompt-pack panel, as `onUnsaved` does for the rest of this form. */
+  onBatchUnsaved: (losing: string | null) => void;
 }
 
-export function DesignPane({ config, onBatchCreated, onCreated, onError }: DesignPaneProps) {
+export function DesignPane({ config, onBatchCreated, onCreated, onError, onUnsaved, onBatchUnsaved }: DesignPaneProps) {
   const [designName, setDesignName] = useState('');
   const [designVoiceId, setDesignVoiceId] = useState('');
   const [designInstruct, setDesignInstruct] = useState('');
@@ -22,6 +24,12 @@ export function DesignPane({ config, onBatchCreated, onCreated, onError }: Desig
   const [designJob, setDesignJob] = useState<JobView | null>(null);
   // The design job this form follows; aborting it cancels the job, so closing the form saves nothing late.
   const designRunRef = useRef<AbortController | null>(null);
+  const typed = [designName, designVoiceId, designInstruct, designText].some((value) => value.trim() !== '');
+  const unsaved = designBusy ? 'the voice design that is running' : typed ? 'the voice you were describing' : null;
+
+  useEffect(() => {
+    onUnsaved(unsaved);
+  }, [onUnsaved, unsaved]);
 
   useEffect(() => {
     setDesignLanguage(config.default_language);
@@ -137,7 +145,7 @@ export function DesignPane({ config, onBatchCreated, onCreated, onError }: Desig
       </div>
       <JobNotice job={designJob} label="the voice design" onCancel={stopDesign} />
 
-      <BatchDesignPanel config={config} onBatchCreated={onBatchCreated} onError={onError} />
+      <BatchDesignPanel config={config} onBatchCreated={onBatchCreated} onError={onError} onUnsaved={onBatchUnsaved} />
     </section>
   );
 }

@@ -109,6 +109,8 @@ test('reset invalidates an older permission request without retiring the new cap
   await expect(dialog.getByRole('button', { name: 'Stop', exact: true })).toBeVisible();
   expect(await page.evaluate(() => (window as unknown as CaptureWindow).__captureProbe.startedRecorders)).toBe(1);
   await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(dialog.getByRole('alertdialog')).toContainText('Closing now loses the take you are recording.');
+  await dialog.getByRole('button', { name: 'Close anyway', exact: true }).click();
   await expect
     .poll(() => page.evaluate(() => (window as unknown as CaptureWindow).__captureProbe.activeTracks))
     .toBe(0);
@@ -134,6 +136,12 @@ test('failed review keeps the captured bytes for download and an explicit retry'
   await dialog.getByRole('button', { name: 'Stop', exact: true }).click();
   await expect(dialog.getByRole('button', { name: 'Retry review', exact: true })).toBeVisible();
   await expect(dialog.getByRole('button', { name: 'Start recording', exact: true })).toBeDisabled();
+  // The microphone is off, so the other tabs are free again and the take is spoken of as recorded.
+  await expect(dialog.getByRole('tab', { name: 'Design', exact: true })).toBeEnabled();
+  await expect(dialog.getByRole('tab', { name: 'Clone file', exact: true })).toBeEnabled();
+  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(dialog.getByRole('alertdialog')).toContainText('Closing now loses the take you recorded.');
+  await dialog.getByRole('button', { name: 'Keep editing', exact: true }).click();
   const downloadEvent = page.waitForEvent('download');
   await dialog.getByRole('link', { name: 'Download take', exact: true }).click();
   const download = await downloadEvent;
@@ -160,4 +168,30 @@ test('reset explicitly discards a failed take and permits a new recording', asyn
   await dialog.getByRole('button', { name: 'Reset', exact: true }).click();
   await expect(dialog.getByRole('link', { name: 'Download take', exact: true })).toHaveCount(0);
   await expect(dialog.getByRole('button', { name: 'Start recording', exact: true })).toBeEnabled();
+});
+
+test('only Record live can be chosen while the microphone is asked for and while it records', async ({ page }) => {
+  const dialog = await openRecorder(page);
+  const tab = (name: string) => dialog.getByRole('tab', { name, exact: true });
+  const othersAre = async (state: 'enabled' | 'disabled') => {
+    for (const name of ['Design', 'Clone file']) {
+      await (state === 'enabled' ? expect(tab(name)).toBeEnabled() : expect(tab(name)).toBeDisabled());
+    }
+    await expect(tab('Record live')).toBeEnabled();
+  };
+  await page.evaluate(() => {
+    (window as unknown as CaptureWindow).__captureProbe.deferred = true;
+  });
+  await dialog.getByRole('button', { name: 'Start recording', exact: true }).click();
+  await expect(dialog.getByRole('button', { name: 'Requesting mic…', exact: true })).toBeVisible();
+  await othersAre('disabled');
+  await page.evaluate(() => (window as unknown as CaptureWindow).__captureProbe.grantNext());
+  await expect(dialog.getByRole('button', { name: 'Stop', exact: true })).toBeVisible();
+  await othersAre('disabled');
+  // The arrow keys cannot reach them either.
+  await tab('Record live').focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(tab('Record live')).toHaveAttribute('aria-selected', 'true');
+  await dialog.getByRole('button', { name: 'Stop', exact: true }).click();
+  await othersAre('enabled');
 });

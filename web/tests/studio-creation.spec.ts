@@ -108,6 +108,7 @@ for (const [tab, input, field] of [
     await expect(dialog).toBeVisible();
     await expect(dialog.getByLabel(field, { exact: true })).toHaveValue('Kept name');
     await page.keyboard.press('Escape');
+    await dialog.getByRole('alertdialog').getByRole('button', { name: 'Close anyway', exact: true }).click();
     await expect(dialog).toHaveCount(0);
   });
 }
@@ -130,7 +131,7 @@ for (const [width, height] of [
       ['Clone file', 'Clone from an existing recording'],
       ['Design', 'Design a fresh reference voice'],
     ] as const) {
-      const button = dialog.getByRole('button', { name: tab, exact: true });
+      const button = dialog.getByRole('tab', { name: tab, exact: true });
       await button.scrollIntoViewIfNeeded();
       const [railBox, buttonBox] = await Promise.all([rail.boundingBox(), button.boundingBox()]);
       if (!railBox || !buttonBox) throw new Error('The rail and its tabs must have visible geometry.');
@@ -155,7 +156,7 @@ test('stacked on a short screen, the rail leaves most of the height to the form'
     main: element.querySelector('.creation-main')?.clientHeight ?? 0,
   }));
   expect(heights.main / heights.dialog).toBeGreaterThan(0.6);
-  const record = dialog.getByRole('button', { name: 'Record live', exact: true });
+  const record = dialog.getByRole('tab', { name: 'Record live', exact: true });
   await record.scrollIntoViewIfNeeded();
   await record.click();
   await expect(dialog.getByRole('heading', { name: 'Record a voice live' })).toBeAttached();
@@ -266,6 +267,9 @@ test('creation sheet resets review state after close and reopen', async ({ page 
   await dialog.getByRole('button', { name: 'Review transcript', exact: true }).click();
   await expect(dialog.getByRole('button', { name: 'Save clone', exact: true })).toBeVisible();
   await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(dialog.getByRole('alertdialog')).toContainText('Closing now loses the recording you were cloning.');
+  await dialog.getByRole('button', { name: 'Close anyway', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
 
   await page.getByRole('main').getByRole('button', { name: 'Clone file', exact: true }).click();
   dialog = page.getByRole('dialog');

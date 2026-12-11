@@ -23,7 +23,10 @@ RECORD_ELSEWHERE: Final = (
     "`voices clone review --audio <file> --review-out <review.json>`."
 )
 SAY_INSTEAD: Final = f'{NO_SPEAKERS} Save the line with `voices render <voice> "<text>"`, or listen in the Studio.'
-PLAY_INSTEAD: Final = f"{NO_SPEAKERS} Leave out --play: the WAV is saved, and the Studio in your browser plays it."
+PLAY_INSTEAD: Final = (
+    f"{NO_SPEAKERS} Leave out --play: the WAV is saved, and the Studio's address under "
+    "/api/outputs/<voice>/<file> downloads it."
+)
 RECORD_INSTEAD: Final = f"{NO_MICROPHONE} {RECORD_ELSEWHERE}"
 PLAN_INSTEAD: Final = f"`voices record plan` plans a recording from this machine's microphone. {RECORD_INSTEAD}"
 

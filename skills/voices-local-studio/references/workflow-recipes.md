@@ -4,7 +4,7 @@
 
 Use when the user wants the agent to read a line, narrate a summary, or speak text with the local product.
 
-Sequence: run `voices --json doctor`, inspect saved voices with `voices --json list` (filtered by `--language`, `--source` or `--query`), resolve a suitable existing voice with `voices --json resolve`, read its reference line with `voices --json show <voice_id>`, then use `voices say "<text>" --voice <voice_id>` for local playback or `voices --json render <voice_id>` for a saved artifact. [Direct local playback](operator-recipes.md#direct-local-playback) has the exact commands. If none fits, surface the actual choice: use the closest available voice or create a new reusable one. An empty library requires creation before speech, not silent permission to create. Return transcript, voice id, and output path when a file is rendered.
+Sequence: run `voices --json doctor`, inspect saved voices with `voices --json list` (filtered by `--language`, `--source` or `--query`), resolve a suitable existing voice with `voices --json resolve`, read its reference line with `voices --json show <voice_id>`, then use `voices say "<text>" --voice <voice_id>` for local playback on a Mac or `voices --json render <voice_id>` for a saved artifact on either home (a DGX Spark has no speakers and refuses `say`: render, and the operator downloads the WAV or speaks the line in the Studio). [Direct local playback](operator-recipes.md#direct-local-playback) has the exact commands. If none fits, surface the actual choice: use the closest available voice or create a new reusable one. An empty library requires creation before speech, not silent permission to create. Return transcript, voice id, and output path when a file is rendered.
 
 ## Design one voice
 
@@ -53,13 +53,13 @@ Use `record` when:
 - there is no prepared audio file yet
 - you still want the saved result to become a normal reusable clone voice
 
-For `record` and transcript-assisted clone work, capture or upload audio, play the take, inspect the STT draft, accept/retry/edit/replay, and save only after the operator approves audio and transcript. Use `clone review` plus `clone save` for imported audio and `record plan` before interactive microphone capture.
+For `record` and transcript-assisted clone work, capture or upload audio, play the take, inspect the STT draft, accept/retry/edit/replay, and save only after the operator approves audio and transcript. Use `clone review` plus `clone save` for imported audio and, on a Mac, `record plan` before interactive microphone capture; on DGX Spark `record` and `record plan` refuse, and the operator records in the Studio's **Record live**.
 
 ## Use `say` vs `render`
 
 Use `say` when:
 
-- you need fast ephemeral audition on this Mac
+- you need fast ephemeral audition on this Mac (a DGX Spark has no speakers and refuses `say`)
 - the user wants immediate local playback and does not need a file
 
 Use `render` when:
@@ -83,7 +83,6 @@ The UI is helpful for browse-and-compare loops. The CLI remains canonical for co
 
 Studio lifecycle:
 
-- start with `voices ui` on the desired port; it listens only on `127.0.0.1`
-- use the terminal session that launched `voices ui` as the process owner
-- if the port is already occupied, stop the owning process or choose another port
+- on a Mac, start with `voices ui` on the desired port; it listens only on `127.0.0.1`, the terminal session that launched it owns the process, and an occupied port means stopping the owning process or choosing another port
+- on DGX Spark, `voices.service` serves the Studio on `127.0.0.1:8765` and `voices ui` refuses: check it with `voices --json service status`, start it with `voices service start` and stop it with `voices service stop`
 - do not invent `ui status`, `ui stop`, runtime lock files, or `/api/health` checks; the current product does not expose them

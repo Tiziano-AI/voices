@@ -60,7 +60,9 @@ is tried again every second for 120 s: a submit under the same key, a wait on th
 lost, nothing more is sent until what answers is identified again: a Voices running other source is
 `service_version_mismatch`, one keeping another library or outputs than the one the command first reached is
 `service_control`, and either gets nothing more. A restarted service runs the job again from its store and the
-command follows it there. Past 120 s the command ends with `service_not_running`, naming `voices jobs wait <id>`. A save or
+command follows it there. Past 120 s the command ends with `service_not_running`, naming `voices jobs wait <id>` for a job it was following; when the
+submit's own answer was lost it knows no id and says the job may have been queued, which the Studio's queue or
+`voices edge get "/api/jobs?active=true"` shows. A save or
 a delete is no job: a lost answer says it may have happened and names `voices show <id>`, and nothing is sent again.
 
 Ctrl-C asks the service to cancel the job and follows it to its end: `job_cancelled`, exit 130, saying so (whether

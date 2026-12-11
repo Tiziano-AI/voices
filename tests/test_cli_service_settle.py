@@ -8,6 +8,7 @@ and the listener are stand-ins (``spark_cli_rig.py``).
 """
 
 import os
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -180,6 +181,102 @@ def test_uninstall_refuses_while_a_grant_stays_recorded_then_removes_the_unit(sp
     assert doc["status"]["state"] == "not_installed"
 
 
+@pytest.mark.parametrize("existing_state", [False, True])
+def test_uninstall_with_nothing_to_remove_creates_neither_state_nor_lock(spark, tmp_path, existing_state):
+    home = tmp_path / "home"
+    if existing_state:
+        SparkState(home / ".local/state/voices").prepare()
+    before = set(home.rglob("*"))
+    code, doc = run("service", "uninstall")
+    assert code == 0 and doc["removed"] is False and doc["status"]["state"] == "not_installed"
+    assert set(home.rglob("*")) == before and spark.actions() == []
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_uninstall_without_unit_or_lock_file_still_checks_the_grant(spark, host, tmp_path, masked):
+    grant = recorded(tmp_path / "home", host)
+    if masked:
+        spark.unit_file.parent.mkdir(parents=True)
+        spark.unit_file.symlink_to("/dev/null")
+        spark.load = "masked"
+    (tmp_path / "home/.local/state/voices/spark/model.lock").unlink()  # No writer holds this fixture's lock.
+    code, doc = run("service", "uninstall")
+    assert code == 5 and doc["error"]["code"] == "grant_unsettled"
+    assert grant in doc["error"]["message"] and "voices service settle" in doc["error"]["message"]
+    assert "stays installed" not in doc["error"]["message"] and spark.actions() == []
+    assert (tmp_path / "home/.local/state/voices/spark/grant.json").is_file()
+    if masked:
+        assert "systemctl --user unmask voices.service" in doc["error"]["message"]
+        return
+    assert run("service", "settle")[0] == 0
+    code, doc = run("service", "uninstall")
+    assert code == 0 and doc["removed"] is False
+
+
+@pytest.mark.parametrize("take_during_show", [False, True])
+def test_uninstall_without_unit_file_cannot_declare_no_grant_while_its_writer_holds_the_lock(
+    spark, tmp_path, monkeypatch, take_during_show
+):
+    state = SparkState(tmp_path / "home/.local/state/voices")
+    with ExitStack() as held:
+
+        def take_lock():
+            state.prepare()
+            lock = ServiceLock.try_take(state)
+            assert lock is not None
+            held.callback(lock.close)
+
+        if take_during_show:
+
+            def show(arguments):
+                if not state.spark.exists():
+                    take_lock()
+                return spark.run(arguments)
+
+            monkeypatch.setattr("voices.spark.systemctl.run_systemctl", show)
+        else:
+            take_lock()
+        code, doc = run("service", "uninstall")
+    assert code == 2 and doc["error"]["code"] == "service_running" and spark.actions() == []
+    assert "systemctl --user status" in doc["error"]["message"]
+
+
+def test_masked_uninstall_reports_the_held_lock_without_removing_the_mask(spark, tmp_path):
+    spark.unit_file.parent.mkdir(parents=True)
+    spark.unit_file.symlink_to("/dev/null")
+    spark.load = "masked"
+    state = SparkState(tmp_path / "home/.local/state/voices")
+    state.prepare()
+    lock = ServiceLock.try_take(state)
+    assert lock is not None
+    try:
+        code, doc = run("service", "uninstall")
+    finally:
+        lock.close()
+    assert code == 2 and doc["error"]["code"] == "service_running"
+    message = doc["error"]["message"]
+    assert "lock is held" in message and "masked" in message and "systemctl --user unmask voices.service" in message
+    assert spark.actions() == [] and spark.unit_file.is_symlink()
+
+
+@pytest.mark.parametrize(
+    ("active", "code", "reason"), [("active", 2, "service_running"), ("inactive", 5, "service_control")]
+)
+def test_uninstall_without_unit_file_leaves_a_manager_known_unit_alone(spark, monkeypatch, active, code, reason):
+    from dataclasses import replace
+
+    def show(arguments):
+        ran = spark.run(arguments)
+        return replace(ran, out=ran.out.replace("LoadState=not-found", "LoadState=loaded"))
+
+    spark.now = replace(spark.now, active=active)
+    monkeypatch.setattr("voices.spark.systemctl.run_systemctl", show)
+    actual, doc = run("service", "uninstall")
+    assert actual == code and doc["error"]["code"] == reason and spark.actions() == []
+    assert "systemctl --user" in doc["error"]["message"]
+    assert "`voices service stop`" not in doc["error"]["message"]
+
+
 def test_uninstall_clears_a_failed_unit_before_disable_on_systemd_255(spark: FakeSystemd) -> None:
     from spark_cli_rig import Shown
 
@@ -206,6 +303,9 @@ def test_install_and_uninstall_hold_service_lock_across_unit_mutation(
     try:
         status, doc = run("service", "install")
         assert status == 2 and doc["error"]["code"] == "service_running" and not spark.unit_file.exists()
+        message = doc["error"]["message"]
+        assert "lock is held" in message and "systemctl --user status" in message
+        assert "expected" not in message and "missing" not in message
     finally:
         lock.close()
 

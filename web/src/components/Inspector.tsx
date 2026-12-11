@@ -1,3 +1,4 @@
+import { useBackLayer } from '../lib/backLayer';
 import type { VoiceDetail, VoiceSummary } from '../lib/types';
 
 interface InspectorProps {
@@ -21,6 +22,11 @@ export function Inspector({
   onDeleteVoice,
   onPlayReference,
 }: InspectorProps) {
+  useBackLayer(open, () => {
+    onClose();
+    return true;
+  });
+
   return (
     <div className={`inspector-shell ${open ? 'is-open' : ''}`} aria-hidden={!open} inert={!open}>
       <button type="button" className="inspector-scrim" onClick={onClose} aria-label="Close details" />

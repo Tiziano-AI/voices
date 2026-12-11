@@ -17,7 +17,7 @@ The loop creates/imports a reference through `design`, `clone` or `record`, revi
 
 Python manifests/lock and `web/package.json`/`web/pnpm-lock.yaml` own dependency selections.
 
-- External consumers invoke the single installed `voices` CLI and share the standard Hugging Face cache, owning no second checkout, Python/venv, model cache, provisioner or fallback.
+- External consumers invoke the single installed `voices` CLI and its home's checkpoints (a Mac's shared Hugging Face cache, a DGX Spark's offline DGX hub), owning no second checkout, Python/venv, model cache, provisioner or fallback.
 - `voices.adapter.model_snapshot` resolves full 40-hex revisions, never mutable `refs/main`. `voices.catalog` owns each home's pinned checkpoints; only the Mac's accept another full commit. Render and align permit explicit revisions; transcribe requires one. Design and clone/record STT use the pins.
 - `mlx_qwen` loads the resolved snapshot, supplying Base `text/ref_audio/ref_text/lang_code` or VoiceDesign `text/instruct/language`. `_collect_audio` exhausts all generator chunks and post-yield cleanup under `serialized_mlx_runtime()`. Loading, generation, STT, alignment and cache clearing share that process-global lock.
 - Base consumes captured bytes and clears the weak upstream ICL cache under that lock; [performance identity](docs/performance-identity.md) owns the capture/decoder/cache contract.
@@ -62,7 +62,7 @@ Root `plugin.json` and `.claude-plugin/plugin.json` discover `skills/voices-loca
 ### Voice library root
 
 - Default library path: `~/.voices`
-- Override precedence: `--library` > `VOICES_LIBRARY` > default. Every CLI/UI ingress expands `~` and resolves the selected root to one absolute local path before reads, writes, or JSON path projection.
+- Override precedence: `--library` > `VOICES_LIBRARY` > default. Every CLI/UI ingress expands `~` and resolves the selected root to one absolute local path before reads, writes, or JSON path projection. On a DGX Spark a command that reads or changes voices refuses a selected root that is not the service's (`invalid_input`); `doctor` only reports it.
 - `voice_id` grammar: `^[a-z0-9]+(?:[-_][a-z0-9]+)*$`
 
 ### Per-voice layout
@@ -92,12 +92,12 @@ Sidecar names and `output_audio` must be matching canonical basenames. The outpu
 ## CLI projection contracts
 
 - `voices --json <command>` is the one machine surface. Success and product-domain failures emit one JSON document to stdout; progress, diagnostics, playback prompts and Rich output never share stdout. Collections return `items/count/limit`, reads canonical models/paths, writes `voice` or `artifact`/paths, and errors `error.code/message/exit_code`.
-- `voices doctor` replaces readiness/status and never loads models. It reports `home`, `auth_required=false`, library precedence, effective library and voice count, output root, studio bundle and FFmpeg readiness, runtime identity (source SHA-256, selected package versions), and pinned MLX model IDs/revisions.
+- `voices doctor` replaces readiness/status and never loads models. It reports `home`, `auth_required=false`, library precedence, effective library and voice count, output root, studio bundle and FFmpeg readiness, runtime identity (source SHA-256, selected package versions), and the home's models: on a Mac the model cache and pinned MLX model IDs/revisions (`models`, `model_revisions`); on a DGX Spark each pinned checkpoint's state in DGX's hub (`models.checkpoints`), the speech engine, the service and the `refusals` that would stop `voices serve`.
 - Read/discovery commands are `languages`, filtered `list`, `resolve`, `show`, `outputs list`, and `outputs show`. `resolve` accepts exact id, exact display name, or one unambiguous fuzzy id/name/description match.
-- Write/playback commands are `design`, `design-batch`, `render`, `say` and `delete`; all but `render` and `say` have dry runs; render writes a schema-v2 sidecar and WAV.
+- Write/playback commands are `design`, `design-batch`, `render`, `say` and `delete`; all but `render` and `say` have dry runs; render writes a schema-v2 sidecar and WAV. A DGX Spark has no speakers: `say` and `render --play` refuse (`device_unavailable`).
 - `render --model-revision` pins a full 40-hex Base revision. `align` uses Qwen3-ForcedAligner for supplied-word times, never spoken-content verification. `transcribe` requires WAV, public language and explicit ASR revision, recognizing without supplied text. [Existing-audio inference](docs/audio-inference.md) owns their JSON fields, shared audio identity, validation, dependencies and claim limits.
 - Clone import is explicit: `clone review --audio ... --review-out review.json` writes review JSON plus normalized WAV; `clone save --review ... --id ... --name ...` is the only CLI step persisting an imported clone review.
-- `record` is interactive FFmpeg `avfoundation` microphone capture and saves a normal clone voice after transcript/playback review. `record plan` is the non-interactive script/timing/stop-rule read; JSON mode does not start capture.
+- On a Mac, `record` is interactive FFmpeg `avfoundation` microphone capture and saves a normal clone voice after transcript/playback review. `record plan` is the non-interactive script/timing/stop-rule read; JSON mode does not start capture. A DGX Spark has no microphone: both refuse (`device_unavailable`), and the Studio's **Record live** captures in the browser instead.
 - `ui` serves the Mac studio on `127.0.0.1` (`voices.service` on Spark); engine work runs as [jobs](docs/studio-jobs.md) kept across restarts, one listener per library/outputs pair; board positions are ephemeral. Closing a panel or switching voice cancels its jobs; a publication under way finishes. Reconcile library state before replaying an interrupted save.
 - Browser hooks split ownership: `useStudioController` (bootstrap/selection/creation), `usePerformanceSession` (preview/compare/export), `useAudioSession` (`playing` only after `play()` resolves), `useAuditionBoard` (cards/attempts/freshness/exports), `useRecorder` (mic/metering/cleanup for `RecordPane`), `lib/jobs` & `useReviewJob` (job submit/watch/cancel), `studioControllerTypes` (envelope). `StudioShell` only composes.
 - [Performance identity](docs/performance-identity.md) owns freshness, coverage, attempt/export identity and preconditions.

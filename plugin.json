@@ -1,20 +1,20 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "voices",
-  "version": "0.5.0",
-  "description": "Create reusable voices, audition speech and keep exact performances on your Apple Silicon Mac with your own local Voices CLI and models.",
+  "version": "0.5.1",
+  "description": "Create reusable voices, audition speech and keep exact performances on your Apple Silicon Mac or DGX Spark with your own local Voices CLI and models.",
   "author": { "name": "Tiziano AI", "url": "https://github.com/Tiziano-AI" },
   "homepage": "https://github.com/Tiziano-AI/voices",
   "repository": "https://github.com/Tiziano-AI/voices",
   "license": "MIT",
-  "keywords": ["speech", "voice", "tts", "local", "apple-silicon", "mlx"],
+  "keywords": ["speech", "voice", "tts", "local", "apple-silicon", "mlx", "dgx-spark"],
   "extensions": {
     "com.openai": {
       "requires_local_executor": true,
       "interface": {
         "displayName": "Voices",
         "shortDescription": "Your on-device voice studio",
-        "longDescription": "Design reusable voices, review recordings, compare lines and save the performance you chose as WAV with provenance. Requires an Apple Silicon Mac, a separately installed Voices CLI and Qwen/MLX models. Model terms and disk/unified-memory requirements apply separately; no minimum-memory configuration has been qualified. This plugin supplies agent guidance, not a runtime or cloud service. Installation starts no inference or recording. Removal preserves your CLI, models and audio and leaves any running studio under its terminal's control.",
+        "longDescription": "Design reusable voices, review recordings, compare lines and save the performance you chose as WAV with provenance. Requires a separately installed Voices CLI on an Apple Silicon Mac (with MLX Qwen models) or a DGX Spark (with its locked CUDA engine and pinned Qwen checkpoints). Model terms and disk/unified-memory requirements apply separately; no minimum-memory configuration has been qualified. This plugin supplies agent guidance, not a runtime or cloud service. Installation starts no inference or recording. Removal preserves your CLI, models and audio and leaves a running Studio running: stop it in its terminal on a Mac, or with `voices service stop` on a DGX Spark.",
         "developerName": "Tiziano AI",
         "category": "Productivity",
         "websiteURL": "https://github.com/Tiziano-AI/voices",

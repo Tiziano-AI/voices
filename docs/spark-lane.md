@@ -77,7 +77,7 @@ command runs under `Custody.mutex` after `Custody.may(grant, phase, leader)`.
 | `hello_within`, `open_within`, `load_within`, `call_within` | `10`, `120`, `300`, `600 s` | Worker exchange timeouts. |
 
 Unified memory is read from `/proc` (never reserved) with a `16 GiB` host floor (`0.33 GiB` Torch import; load peaks
-`7.83`, `7.68`, `8.60`, `4.15 GiB` for `design`, `base`, `asr`, `align`). Unreadable `/proc` fails with
+`9.09`, `7.68`, `8.60`, `4.15 GiB` for `design`, `base`, `asr`, `align`). Unreadable `/proc` fails with
 `MemoryReadingError`.
 
 `voices.spark.worker_engine.WorkerEngine(lane, catalogue=SPARK)` runs each call under `lane.call` in a private

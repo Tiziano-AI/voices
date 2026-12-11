@@ -34,6 +34,8 @@ for (const how of ['Close', 'Escape'] as const) {
     } else {
       await page.keyboard.press('Escape');
     }
+    await expect(dialog.getByRole('alertdialog')).toContainText('Closing now loses the voice design that is running.');
+    await dialog.getByRole('button', { name: 'Close anyway', exact: true }).click();
     await expect(dialog).toHaveCount(0);
     await expect.poll(() => newestDesignState(page)).toBe('cancelled');
     await page.waitForTimeout(1400);
@@ -66,6 +68,8 @@ test('closing during a real prompt-pack run leaves no late rows and no new voice
   await dialog.getByRole('button', { name: 'Design and save voices', exact: true }).click();
   await expect(dialog.getByRole('button', { name: 'Designing…', exact: true })).toBeVisible();
   await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(dialog.getByRole('alertdialog')).toContainText('Closing now loses the prompt pack that is running.');
+  await dialog.getByRole('button', { name: 'Close anyway', exact: true }).click();
   await expect(dialog).toHaveCount(0);
   await expect.poll(() => newestDesignState(page)).toBe('cancelled');
   await page.waitForTimeout(2600);

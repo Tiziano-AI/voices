@@ -191,7 +191,9 @@ breaking same-id ties by higher revision then folder): before anything runs, eve
 or record for its key stays out of the runnable queue and recovery (`job_record_damaged`) until that file is readable or
 removed. Each set-aside copy, unreadable record/receipt and unfinished publication is listed in `problems` while present
 and left untouched. A staged take or captured file whose bytes no longer match fails its stage with `job_record_damaged`
-(a `publishing` stage settles its publication first).
+(a `publishing` stage settles its publication first). An unreadable job still counts against the take budget:
+its files' bytes plus 8 MiB of receipt headroom. If the job ID names a file or symlink instead of a folder, only the
+entry's own bytes count toward its size; the same headroom applies and a link's target is never followed.
 
 Ended jobs and key receipts are kept for 24 hours (`KEEP_ENDED`). Unreadable or unindexed receipt files still count
 toward `JobLimits.receipts` (1,024) and are reclaimed only after reading establishes expiry; at the cap only expired

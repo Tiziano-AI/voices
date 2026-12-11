@@ -31,6 +31,10 @@ class Ran:
 Systemctl = Callable[[Sequence[str]], Ran]
 
 
+def unmask_hint(name: str = UNIT) -> str:
+    return f"`systemctl --user unmask {name}` removes the mask."
+
+
 def run_systemctl(arguments: Sequence[str], *, timeout: float = TIMEOUT) -> Ran:
     """Run ``systemctl --user`` with ``arguments``, bounded, with no shell."""
     if timeout <= 0:
@@ -71,7 +75,18 @@ class UnitState:
     exit_status: int | None
     result: str
     says: str
-    restarts: int
+    restarts: int | None
+
+    def diagnosis(self, name: str = UNIT) -> str:
+        hint = unmask_hint(name) if self.load == "masked" else f"Check `systemctl --user status {name}` for details."
+        return f"systemd reports LoadState={self.load} and ActiveState={self.active} for {name}. {hint}"
+
+    def restart_count(self) -> int:
+        if self.restarts is None:
+            raise ServiceControlError(
+                f"systemd did not report a valid restart count. Check `systemctl --user show {UNIT} -p NRestarts`."
+            )
+        return self.restarts
 
 
 class UserUnit:
@@ -87,17 +102,38 @@ class UserUnit:
         if ran.status != 0:
             raise ServiceControlError(f"systemd cannot be asked about {self.name}: {ran.err or 'no reason given'}.")
         shown = {key: value for key, _, value in (line.partition("=") for line in ran.out.splitlines())}
+        for key in ("LoadState", "ActiveState"):
+            if not shown.get(key, "").strip():
+                raise ServiceControlError(f"systemd did not report {key}. Check `systemctl --user status {self.name}`.")
+        count = shown.get("NRestarts", "")
         return UnitState(
-            load=shown.get("LoadState", ""),
-            active=shown.get("ActiveState", ""),
+            load=shown["LoadState"],
+            active=shown["ActiveState"],
             sub=shown.get("SubState", ""),
             enabled=shown.get("UnitFileState", ""),
             main_pid=_number(shown.get("MainPID")) or None,
             exit_status=_number(shown.get("ExecMainStatus")),
             result=shown.get("Result", ""),
             says=shown.get("StatusText", ""),
-            restarts=_number(shown.get("NRestarts")) or 0,
+            restarts=_number(count) if count.isascii() and count.isdecimal() else None,
         )
+
+    def prepare_start(self) -> None:
+        """Clear failures and establish zero restarts before asking systemd to start the unit."""
+        shown = self._loaded()
+        if (shown.active, shown.enabled, shown.restarts) == ("inactive", "disabled", 0):
+            return  # A disabled unit can unload between commands; reset-failed does not load it.
+        self.act("reset-failed")
+        if self._loaded().restart_count() != 0:
+            raise ServiceControlError(
+                f"systemd did not clear the restart count. Check `systemctl --user status {self.name}` before starting."
+            )
+
+    def _loaded(self) -> UnitState:
+        shown = self.show()
+        if shown.load != "loaded":
+            raise ServiceControlError(shown.diagnosis(self.name))
+        return shown
 
     def act(self, *arguments: str) -> None:
         """Run one ``systemctl --user`` action on the unit (``daemon-reload`` takes none); raise

@@ -292,6 +292,28 @@ def test_transient_cgroup_procs_io_error_exits_75_without_slot_calls(rig: LaneRi
     assert "Input/output error" in words and rig.calls() == []
 
 
+@pytest.mark.parametrize("fault", [errno.EIO, errno.ENOMEM, errno.EACCES, "wrong mount"])
+def test_fdinfo_proof_keeps_the_grant_and_distinguishes_io_from_wrong_mount(rig, monkeypatch, fault):
+    old = record_grant(rig)
+    read_text = Path.read_text
+
+    def read(path, *args, **kwargs):
+        if path.parent == rig.tree.proc / "self/fdinfo":
+            if isinstance(fault, int):
+                raise OSError(fault, os.strerror(fault))
+            return "mnt_id:\t99\n"
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read)
+    service = Service(rig, studio(lambda _client: pytest.fail("served without custody proof")))
+    if fault in (errno.EIO, errno.ENOMEM):
+        assert os.strerror(fault) in again(service)
+    else:
+        words = refused(service)
+        assert (os.strerror(fault) if isinstance(fault, int) else "mount id 99") in words
+    assert old in (rig.state.spark / grant.RECORD).read_text() and rig.calls() == ["reserve"]
+
+
 @pytest.mark.parametrize("sig", ["SIGTERM", "SIGINT"])
 def test_serve_exits_zero_immediately_on_stop_signal_during_blocked_startup(sig: str):
     import signal

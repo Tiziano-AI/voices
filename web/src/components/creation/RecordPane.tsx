@@ -4,14 +4,19 @@ import { useReviewJob } from '../../hooks/useReviewJob';
 import { saveClone } from '../../lib/api';
 import type { CloneReviewDraft } from '../../lib/types';
 import { JobNotice } from '../JobNotice';
-import { type CreationPaneProps, displayNameFromVoiceId } from './shared';
+import { type CreationPaneProps, displayNameFromVoiceId, typedLoss } from './shared';
 
 function takeFilename(blob: Blob): string {
   const extension = blob.type.includes('mp4') ? 'mp4' : blob.type.includes('ogg') ? 'ogg' : 'webm';
   return `recorded-take.${extension}`;
 }
 
-export function RecordPane({ config, onCreated, onError, onPlayReviewAudio }: CreationPaneProps) {
+interface RecordPaneProps extends CreationPaneProps {
+  /** Told whenever the microphone starts or stops being in use, so the dialog keeps this form in view meanwhile. */
+  onCapturing: (capturing: boolean) => void;
+}
+
+export function RecordPane({ config, onCreated, onError, onPlayReviewAudio, onUnsaved, onCapturing }: RecordPaneProps) {
   const { audioBlob, consumeAudioBlob, elapsedSeconds, error, isRecording, level, reset, start, status, stop } =
     useRecorder();
   const [recordLanguage, setRecordLanguage] = useState(config.default_language);
@@ -36,6 +41,31 @@ export function RecordPane({ config, onCreated, onError, onPlayReviewAudio }: Cr
   const recordModeRef = useRef(recordMode);
   const recordNameRef = useRef(recordName);
   const recordVoiceIdRef = useRef(recordVoiceId);
+  // The microphone is in use only while it is being asked for or recording; a stopped take is merely held.
+  const capturing = status === 'requesting' || status === 'recording';
+  const taken = audioBlob !== null || recordReview !== null || recordReviewBusy || recordSaveBusy;
+  // A custom script counts once it says something other than the language's own script.
+  const writtenScript =
+    customGuidedScript && guidedScript !== (config.guided_scripts[recordLanguage] ?? '') ? guidedScript : '';
+  // Waiting for microphone permission holds no take yet, so only what was typed counts then.
+  const unsaved =
+    status === 'recording'
+      ? 'the take you are recording'
+      : taken
+        ? 'the take you recorded'
+        : typedLoss('Record live', [
+            ['name', recordName],
+            ['voice id', recordVoiceId],
+            ['guided script', writtenScript],
+          ]);
+
+  useEffect(() => {
+    onUnsaved(unsaved);
+  }, [onUnsaved, unsaved]);
+
+  useEffect(() => {
+    onCapturing(capturing);
+  }, [capturing, onCapturing]);
 
   useEffect(() => {
     recordLanguageRef.current = recordLanguage;

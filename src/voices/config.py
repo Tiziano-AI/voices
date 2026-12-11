@@ -7,6 +7,7 @@ ALIGNER_SAMPLE_RATE = 16_000
 
 DEFAULT_LIBRARY = Path.home() / ".voices"
 DEFAULT_OUTPUT_DIR = Path("./outputs")
+OUT_DIR_HELP = "Output directory on a Mac; a DGX Spark uses only its service's outputs."
 DEFAULT_LANGUAGE = DEFAULT_LANGUAGE_LABEL
 FALLBACK_SAMPLE_RATE = 24_000
 STT_SAMPLE_RATE = 16_000

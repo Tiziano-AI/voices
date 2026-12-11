@@ -11,7 +11,7 @@ only when the watch pauses, so no test waits for real.
 import json
 import sys
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -50,7 +50,7 @@ class Shown:
     sub: str
     says: str
     answers: bool = False
-    restarts: int = 0
+    restarts: int | str | None = 0  # None omits NRestarts; a string can stand for a malformed property.
     exit_status: int = 0
     result: str = "success"
     admits: str | None = None
@@ -84,6 +84,7 @@ class FakeSystemd:
         self.control: tuple[int, str] | None = None  # The control process running now, and its invocation.
         self.calls: list[list[str]] = []
         self.now, self.enabled, self._unloaded = STOPPED, "disabled", False
+        self.load: str | None = None  # The manager need not agree with the install path.
         self.after_start: list[Shown] = [SERVING]
         self.clock = WatchClock()
         self._script: list[Shown] = []
@@ -96,7 +97,8 @@ class FakeSystemd:
                 self.now = self._script.pop(0) if len(self._script) > 1 else self._script[0]
             now = self.now
             shown = {
-                "LoadState": "loaded" if self.unit_file.is_file() else "not-found", "ActiveState": now.active,
+                "LoadState": self.load or ("loaded" if self.unit_file.is_file() else "not-found"),
+                "ActiveState": now.active,
                 "SubState": now.sub, "UnitFileState": self.enabled,
                 "MainPID": "4242" if now.active == "active" else "0", "ExecMainStatus": str(now.exit_status),
                 "Result": now.result, "StatusText": now.says, "NRestarts": str(now.restarts),
@@ -104,7 +106,7 @@ class FakeSystemd:
                 "InvocationID": self.control[1] if self.control else "",
             }  # fmt: skip
             asked = next(word for word in words if word.startswith("--property=")).removeprefix("--property=")
-            shown = {key: shown[key] for key in asked.split(",")}
+            shown = {key: shown[key] for key in asked.split(",") if key != "NRestarts" or now.restarts is not None}
             return systemctl.Ran(0, "".join(f"{key}={value}\n" for key, value in shown.items()), "")
         if words[0] == "start":
             self._unloaded = False
@@ -127,6 +129,8 @@ class FakeSystemd:
                 )
             if self.now.active == "failed":
                 self.now = STOPPED
+            elif isinstance(self.now.restarts, int):
+                self.now = replace(self.now, restarts=0)
         return systemctl.Ran(0, "", "")
 
     def listener(self, port: int) -> Listener:

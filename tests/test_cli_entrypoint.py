@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 import typer
@@ -74,6 +75,56 @@ def test_json_success_remains_machine_readable():
     assert result.returncode == 0
     assert result.stderr == ""
     assert isinstance(json.loads(result.stdout), dict)
+
+
+def _spark_entrypoint() -> None:
+    """Run the actual entry point in a child with the test home, manager and listener."""
+    from dataclasses import replace
+
+    from spark_cli_rig import SERVING, Shown, run, spark_home
+
+    spark = spark_home(pytest.MonkeyPatch(), Path(sys.argv.pop(1)))
+    case = sys.argv.pop(1)
+    if case == "manager-only":
+        spark.now = SERVING
+    elif case == "manager-only-failed":
+        spark.now = Shown("failed", "failed", "", exit_status=1, result="exit-code")
+    else:
+        assert run("service", "install")[0] == 0
+        if case == "disabled":
+            spark.run(["disable"])
+        else:
+            assert case == "missing-count"
+            spark.after_start = [replace(SERVING, restarts=None)]
+    cli_entrypoint.main()
+
+
+@pytest.mark.parametrize(
+    ("case", "command", "code", "reason"),
+    [
+        ("disabled", "start", 0, None),
+        ("missing-count", "start", 5, "service_control"),
+        ("manager-only", "uninstall", 2, "service_running"),
+        ("manager-only-failed", "uninstall", 5, "service_control"),
+    ],
+)
+def test_spark_service_process_exit_and_single_document(tmp_path: Path, case, command, code, reason):
+    script = "from test_cli_entrypoint import _spark_entrypoint; _spark_entrypoint()"
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), case, "--json", "service", command],
+        cwd=Path(__file__).parent,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == code, (result.stdout, result.stderr)
+    assert result.stderr == ""
+    doc = json.loads(result.stdout)
+    if reason is None:
+        assert doc["status"]["state"] == "serving" and doc["status"]["systemd"]["restarts"] == 0
+    else:
+        assert doc["error"]["code"] == reason and doc["error"]["exit_code"] == code
 
 
 @pytest.mark.parametrize("exit_code", [0, 7, 130])

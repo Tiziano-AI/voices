@@ -27,9 +27,9 @@ export function StudioShell({ controller }: StudioShellProps) {
     Object.keys(state.compareArtifacts).length > 0 ||
     state.auditionBoard.candidates.length > 0;
 
-  return (
-    <div className="studio-shell">
-      <div className="studio-background" />
+  // Shown on the page, or inside the creation dialog while that covers the page: never both at once.
+  const notices = (
+    <>
       {state.jobConnection === 'lost' ? (
         <p className="connection-banner" role="alert">
           {studioConnectionLostMessage()} Queued and running work carries on once it is back.
@@ -52,6 +52,13 @@ export function StudioShell({ controller }: StudioShellProps) {
           onDismiss={actions.dismissRefusedCancels}
         />
       ) : null}
+    </>
+  );
+
+  return (
+    <div className="studio-shell">
+      <div className="studio-background" />
+      {state.creationOpen ? null : notices}
       {state.jobProblems.length > 0 ? (
         <div className="studio-banner job-problems-banner" role="status">
           <ul>
@@ -66,15 +73,7 @@ export function StudioShell({ controller }: StudioShellProps) {
         mode={state.creationMode}
         config={state.uiConfig}
         errorMessage={state.creationMessage ?? state.edgeMessage}
-        cancelNotice={
-          state.jobCancelNotice ? (
-            <CancelNotice
-              text={state.jobCancelNotice}
-              refused={state.jobCancelRefused}
-              onDismiss={actions.dismissRefusedCancels}
-            />
-          ) : null
-        }
+        notices={notices}
         onModeChange={actions.changeCreationMode}
         onClose={actions.closeCreation}
         onBatchCreated={actions.batchCreated}

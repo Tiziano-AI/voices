@@ -11,6 +11,7 @@ GPU-slot command runs. ``docs/spark-service.md`` owns this.
 
 import os
 import pwd
+import stat
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,7 +23,7 @@ from voices.spark.custody.grant_store import last_settle
 from voices.spark.custody.settle import RECOVER, Stopped, stopped
 from voices.spark.grant import GrantRecord, SparkState, peek
 from voices.spark.places import SparkPlaces
-from voices.spark.systemctl import UnitState, UserUnit
+from voices.spark.systemctl import UnitState, UserUnit, unmask_hint
 from voices.spark.unit import UNIT, named_origin, unit_path
 
 Stage = Literal["settling", "starting", "serving", "stopping", "refused"]
@@ -34,6 +35,10 @@ LINGER: Final = Path("/var/lib/systemd/linger")
 _STAGES: Final[dict[str, Stage]] = {stage: stage for stage in get_args(Stage)}
 _WORDS: Final[dict[State, str]] = {"not_installed": "not installed", "not_answering": "running but not answering"}
 _JOURNAL: Final = f"`journalctl --user -u {UNIT}` says why."
+_ENTRY_KINDS: Final = {
+    stat.S_IFDIR: "a directory", stat.S_IFIFO: "a FIFO", stat.S_IFSOCK: "a socket",
+    stat.S_IFBLK: "a block device", stat.S_IFCHR: "a character device",
+}  # fmt: skip
 
 
 def status_line(stage: Stage, text: str) -> str:
@@ -55,6 +60,24 @@ def lingering(folder: Path = LINGER) -> bool | None:
     return (folder / pwd.getpwuid(os.getuid()).pw_name).exists()
 
 
+def unit_file_obstruction(path: Path, *, mask_hint: bool = True) -> str | None:
+    """When no regular unit file was found, describe the entry without opening it; only absence has no message."""
+    try:
+        mode = path.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            target = path.readlink()
+            if target == Path("/dev/null"):
+                return f"{UNIT} is masked: {path} links to /dev/null." + (f" {unmask_hint()}" if mask_hint else "")
+            kind = f"a symbolic link to {target}"
+        else:
+            kind = _ENTRY_KINDS.get(stat.S_IFMT(mode), "not a regular unit file")
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        return f"Cannot inspect {path}: {error.strerror or error}."
+    return f"{path} is {kind}."
+
+
 @dataclass(frozen=True, slots=True)
 class ServiceStatus:
     """The service as found: a ``state`` word, the service's own last words, and each source's reading."""
@@ -71,6 +94,7 @@ class ServiceStatus:
     linger: bool | None
     unit_origin: str | None = None
     stopped: Stopped | None = None  # How the GPU stands, once the service is stopped or failed.
+    unit_file_problem: str | None = None
 
     @property
     def admitted_origin(self) -> str | None:
@@ -142,8 +166,12 @@ class ServiceStatus:
         if self.installed:
             enabled = f" ({unit.enabled})" if unit is not None and unit.enabled else ""
             lines.append(f"Unit: {self.unit_path}{enabled}.")
-        else:
+        elif self.unit_file_problem is not None:
+            lines.append(self.unit_file_problem)
+        elif self.state == "not_installed":
             lines.append(f"Unit: not installed; `voices service install` writes {self.unit_path}.")
+        else:
+            lines.append(f"Unit file: none found at {self.unit_path}.")
         if self.linger is False:
             lines.append("Lingering is off: the service runs only while you are logged in, and not after a reboot.")
         return lines
@@ -185,8 +213,11 @@ def read_status(
     except VoicesError as error:
         record, grant_problem = None, str(error)
     installed = path.is_file()
+    obstruction = None if installed else unit_file_obstruction(path, mask_hint=shown is None or shown.load != "masked")
     stage, says = stage_of(shown.says) if shown is not None and shown.says else (None, None)
     state = _state(installed, shown, stage, listener.answering)
+    if state == "unknown" and shown is not None:
+        problem = shown.diagnosis()
     gone = None
     if state in ("stopped", "failed") and grant_problem is None:
         try:
@@ -195,16 +226,16 @@ def read_status(
             grant_problem = str(error)
     return ServiceStatus(
         state, says, path, installed, shown, problem, listener, record, grant_problem, linger(),
-        unit_origin=_unit_origin(path) if installed else None, stopped=gone,
+        unit_origin=_unit_origin(path) if installed else None, stopped=gone, unit_file_problem=obstruction,
     )  # fmt: skip
 
 
 def _state(installed: bool, unit: UnitState | None, stage: Stage | None, answering: bool) -> State:
     """Serving only while systemd confirms the unit active and the listener answers."""
-    if unit is None:
+    if unit is None or unit.load not in ("loaded", "not-found"):
         return "unknown"
-    if not installed and unit.load == "not-found":
-        return "not_installed"
+    if unit.active == "inactive":
+        return "not_installed" if not installed and unit.load == "not-found" else "stopped"
     if unit.active == "active":
         if stage == "stopping":
             return stage
@@ -212,12 +243,12 @@ def _state(installed: bool, unit: UnitState | None, stage: Stage | None, answeri
             return "serving"
         return "not_answering" if stage == "serving" else "starting"
     if unit.active == "activating":  # Until it says it is ready, once its Studio answers.
-        if unit.sub == "auto-restart":
+        if unit.sub in ("auto-restart", "auto-restart-queued"):
             return "restarting"
         return stage if stage in ("settling", "stopping") else "starting"
     if unit.active == "deactivating":
         return "stopping"
-    return "failed" if unit.active == "failed" else "stopped"
+    return "failed" if unit.active == "failed" else "unknown"
 
 
 def _unit_origin(path: Path) -> str | None:
@@ -240,5 +271,11 @@ def _gpu(gone: Stopped) -> str:
 def _failure(unit: UnitState, restarting: bool) -> str:
     if unit.exit_status == EXIT_REFUSED:
         return f"It refused to start (exit status {EXIT_REFUSED}): a restart cannot fix it. {_JOURNAL}"
-    again = " and systemd starts it again in a few seconds" if restarting else ""
+    again = ""
+    if restarting:
+        again = (
+            " and systemd has queued its restart"
+            if unit.sub == "auto-restart-queued"
+            else " and systemd starts it again in a few seconds"
+        )
     return f"It ended with exit status {unit.exit_status} ({unit.result}){again}. {_JOURNAL}"

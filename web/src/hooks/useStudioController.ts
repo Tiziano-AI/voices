@@ -247,8 +247,16 @@ export function useStudioController(): StudioController {
       setOverrideLanguage,
       setCreationMessage,
       openCreation,
-      closeCreation: () => setCreationOpen(false),
+      // A take or clone review played from the dialog has no Stop there, so it ends with its tab or the dialog.
+      closeCreation: () => {
+        audioSession.stop();
+        setCreationOpen(false);
+      },
       changeCreationMode: (mode) => {
+        if (mode === creationMode) {
+          return; // The tab already shown: nothing changes, and what plays keeps playing.
+        }
+        audioSession.stop();
         setCreationMode(mode);
         setCreationMessage(null);
       },

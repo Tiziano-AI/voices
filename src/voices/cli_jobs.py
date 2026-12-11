@@ -23,7 +23,12 @@ jobs_app = typer.Typer(help="Show, wait for or cancel one job of the running Voi
 JobIdArgument = Annotated[str, typer.Argument(help="The job's id, as its command or the Studio shows it.")]
 PortOption = Annotated[
     int | None,
-    typer.Option("--port", min=1, max=65535, help="Port of the listener on 127.0.0.1, as `voices ui --port` gave it."),
+    typer.Option(
+        "--port",
+        min=1,
+        max=65535,
+        help="Port of a Mac Studio's 127.0.0.1 listener, as `voices ui --port` gave it; leave it out on a DGX Spark.",
+    ),
 ]
 
 

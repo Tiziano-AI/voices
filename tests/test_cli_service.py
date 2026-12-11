@@ -5,11 +5,12 @@ to a fake transport. ``test_cli_service_watch.py`` covers how ``service start`` 
 the public origin; ``test_cli_service_settle.py`` the settles, and what a stopped service left of the GPU.
 """
 
+import os
 from pathlib import Path
 
 import httpx
 import pytest
-from spark_cli_rig import SERVING_WORDS, FakeSystemd, Shown, run, runner
+from spark_cli_rig import SERVING, SERVING_WORDS, FakeSystemd, Shown, run, runner, said
 
 import voices
 from voices import cli_service
@@ -100,6 +101,79 @@ def test_start_and_stop_refuse_until_the_unit_is_installed(spark: FakeSystemd):
         status, doc = run("service", command)
         assert status == 5 and "`voices service install`" in doc["error"]["message"]
     assert spark.actions() == []
+
+
+@pytest.mark.parametrize("load", ["masked", "bad-setting", "not-found"])
+@pytest.mark.parametrize("after_reset", [False, True])
+def test_start_refuses_an_unusable_load_state_before_its_next_action(spark, monkeypatch, load, after_reset):
+    assert run("service", "install")[0] == 0
+    before = spark.actions()
+    if not after_reset:
+        spark.load = load
+
+    def manager(arguments):
+        ran = spark.run(arguments)
+        if arguments[0] == "reset-failed":
+            spark.load = load
+        return ran
+
+    monkeypatch.setattr("voices.spark.systemctl.run_systemctl", manager)
+    code, doc = run("service", "start")
+    assert code == 5 and doc["error"]["code"] == "service_control"
+    assert f"LoadState={load}" in doc["error"]["message"]
+    if load == "masked":
+        assert "systemctl --user unmask voices.service" in doc["error"]["message"]
+    assert spark.actions() == before + (["reset-failed"] if after_reset else [])
+
+
+@pytest.mark.parametrize("command", ["install", "start", "stop", "status", "uninstall"])
+def test_dev_null_mask_is_named_and_left_in_place(spark, command):
+    spark.unit_file.parent.mkdir(parents=True)
+    spark.unit_file.symlink_to("/dev/null")
+    spark.load = spark.enabled = "masked"
+
+    code, doc = run("service", command)
+    if command == "status":
+        assert code == 0 and doc["state"] == "unknown"
+        assert "systemctl --user unmask voices.service" in doc["systemd_problem"]
+        message = "\n".join(said("service", "status")[1])
+        assert "/dev/null" in message
+    else:
+        assert code == 5 and doc["error"]["code"] == "service_control"
+        message = doc["error"]["message"]
+    assert "masked" in message and "systemctl --user unmask voices.service" in message
+    assert not any(words in message.lower() for words in ("not installed", "no unit file", "none found"))
+    assert spark.unit_file.readlink() == Path("/dev/null") and spark.actions() == []
+
+
+@pytest.mark.parametrize("kind", ["directory", "symbolic link", "FIFO"])
+def test_nonregular_unit_entry_is_described_without_opening_or_removing_it(spark, kind):
+    path = spark.unit_file
+    path.parent.mkdir(parents=True)
+    if kind == "directory":
+        path.mkdir()
+    elif kind == "symbolic link":
+        path.symlink_to("missing-target")
+    else:
+        os.mkfifo(path)
+
+    for command in ("install", "start", "stop"):
+        code, doc = run("service", command)
+        assert code == 5 and kind in doc["error"]["message"] and str(path) in doc["error"]["message"]
+    for command in ("status", "uninstall"):
+        code, lines = said("service", command)
+        assert code == 0 and any(kind in line and str(path) in line for line in lines)
+    assert path.exists(follow_symlinks=False) and spark.actions() == []
+
+
+@pytest.mark.parametrize("command", ["start", "stop"])
+def test_active_service_without_unit_file_points_to_status(spark, command):
+    spark.now = SERVING
+    code, doc = run("service", command)
+    message = doc["error"]["message"]
+    assert code == 5 and doc["error"]["code"] == "service_control"
+    assert f"No unit file at {spark.unit_file}" in message and "`voices service status`" in message
+    assert "not installed" not in message and spark.actions() == []
 
 
 def test_stop_stops_the_unit_and_says_whether_a_grant_stays_recorded(spark: FakeSystemd):

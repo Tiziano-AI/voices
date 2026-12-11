@@ -2,11 +2,11 @@
 
 ## Saved result
 
-- `record` is the easiest ingress into the clone workflow
+- on a Mac, `record` is the easiest ingress into the clone workflow; on DGX Spark it refuses (no microphone) and the Studio's **Record live** records in the browser instead
 - a successful record flow ends with a saved clone voice in the library
 - imported audio and recorded audio converge on the same persisted clone contract
 - imported clone work is two-phase: `clone review` creates the durable review handoff, and `clone save` persists the approved voice
-- `record plan` is the non-interactive way to inspect scripts, timing, and stop rules before microphone capture
+- on a Mac, `record plan` is the non-interactive way to inspect scripts, timing, and stop rules before microphone capture; a DGX Spark refuses it too
 - only the operator-approved transcript becomes the final saved transcript
 
 ## Guided vs free

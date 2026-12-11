@@ -23,7 +23,7 @@ key's receipt. No receipt is dropped before its own time, so while ``JobLimits.r
 time is up make room, and past the bounds new work is refused instead.
 """
 
-import errno
+import os
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -45,6 +45,7 @@ from voices.jobs.takes import (
     JobLimits,
     RecordTooLargeError,
 )
+from voices.store import durable
 
 KEEP_ENDED = timedelta(hours=24)  # How long an ended job, and its key's receipt, is kept after it ended.
 RECORD_SLACK = 64  # What a record's revision and times may add between its room being reserved and its commit.
@@ -186,19 +187,26 @@ class TakeRoom:
             raise JobQueueFullError(f"{refusal} {RECEIPTS_HELD}" if receipts_full else refusal)
 
     def _unreadable_sizes(self, counted: set[str] | frozenset[str]) -> dict[str, int]:
-        """Count unreadable job folders with conservative failure headroom until removed or reloaded."""
+        """Charge unreadable jobs their bytes plus receipt headroom, without following a damaged entry's links."""
+        names = self._book.unreadable_jobs() - counted
+        if not names:
+            return {}
+        store = self._book.store
         found: dict[str, int] = {}
-        for name in sorted(self._book.unreadable_jobs() - counted):
+        with self._book.recording():
+            root = durable.open_directory(store.root)
             try:
-                with self._book.recording():
-                    found[name] = self._book.store.size(name) + MAX_RECEIPT_BYTES
-            except JobNotFoundError:
-                continue
-            except Exception as error:
-                if isinstance(error.__cause__, OSError) and error.__cause__.errno in (errno.ENOTDIR, errno.ELOOP):
-                    found[name] = MAX_RECEIPT_BYTES
-                    continue
-                raise
+                for name in sorted(names):
+                    entry = durable.entry(root, name)
+                    if entry is None:
+                        continue
+                    try:
+                        size = store.size(name) if durable.is_directory(entry) else entry.st_size
+                    except JobNotFoundError:
+                        continue
+                    found[name] = size + MAX_RECEIPT_BYTES
+            finally:
+                os.close(root)
         return found
 
     def _reserved(self) -> tuple[dict[str, _Arriving], dict[str, tuple[int, int, int]]]:

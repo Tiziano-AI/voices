@@ -6,6 +6,19 @@ export interface CreationPaneProps {
   onCreated: (detail: VoiceDetail) => void;
   onError: (message: string | null) => void;
   onPlayReviewAudio: (source: AudioSource) => void;
+  /** Says in words what closing the dialog would lose from this form right now, or null when nothing. */
+  onUnsaved: (losing: string | null) => void;
+}
+
+/** Joins parts as a sentence would: "a", "a and b", "a, b and c". */
+export function listed(parts: string[]): string {
+  return parts.length < 2 ? parts.join('') : `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}`;
+}
+
+/** What closing would lose from fields typed into on a tab, named by their labels: "the name and transcript you typed in Clone file". */
+export function typedLoss(tab: string, fields: Array<[label: string, value: string]>): string | null {
+  const typed = fields.filter(([, value]) => value.trim() !== '').map(([label]) => label);
+  return typed.length === 0 ? null : `the ${listed(typed)} you typed in ${tab}`;
 }
 
 export function displayNameFromVoiceId(voiceId: string): string {

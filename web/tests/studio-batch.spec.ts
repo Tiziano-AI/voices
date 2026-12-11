@@ -80,6 +80,7 @@ test('prompt-pack dry run previews each row beside the controls, then the real r
   await expect(status).toHaveText('Designed and saved 1 voice to the library.');
   await expect(batch.getByRole('article').filter({ hasText: 'batch_voice' })).toBeVisible();
   await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(dialog).toHaveCount(0); // Designed and saved: nothing left to ask about.
   await expect(
     page.getByRole('list', { name: 'Saved voices' }).getByRole('button', { name: 'Select Batch Voice (batch_voice)' }),
   ).toBeVisible();

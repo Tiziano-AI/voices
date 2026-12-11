@@ -1,7 +1,7 @@
 [project]
 name = "voices"
-version = "0.5.0"
-description = "Local MLX voice library CLI using Qwen3-TTS"
+version = "0.5.1"
+description = "Local Qwen3-TTS voice library CLI and Studio for Apple Silicon Mac and DGX Spark"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -13,13 +13,13 @@ dependencies = [
   # The Mac home's in-process MLX engine; the DGX Spark home's engine lives in its own environment.
   "mlx-audio>=0.6.10; sys_platform == 'darwin'",
   "mlx>=0.32.5; sys_platform == 'darwin'",
-  "transformers>=5.27.0; sys_platform == 'darwin'",
-  "huggingface-hub>=2.6.0",
+  "transformers>=5.27.1; sys_platform == 'darwin'",
+  "huggingface-hub>=2.7.0",
   "typer>=0.29.3",
   "rich>=15.0.0",
   "numpy>=2.5.5",
   "pydantic>=2.14.4",
-  "fastapi>=0.166.0",
+  "fastapi>=0.167.0",
   "starlette>=1.10.0",
   "httpx>=0.29.0",
   "uvicorn>=0.56.0",
@@ -86,6 +86,6 @@ reportUnknownVariableType = "error"
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
-    "ruff>=0.17.6",
+    "ruff>=0.17.7",
     "httpx2>=2.18.1",
 ]

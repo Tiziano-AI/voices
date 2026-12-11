@@ -26,7 +26,7 @@ def register_transcription_commands(root: typer.Typer) -> None:
     ) -> None:
         """Recognize words from a WAV; no capture, playback or voice/library writes.
 
-        Runs local ASR and may download its pinned snapshot to the shared model cache.
+        On a Mac, runs ASR here and may download its model; on a DGX Spark, the service runs its pinned one offline.
         Global --json returns transcript, input audio hashes, model and runtime identity.
         No supplied transcript is accepted; recognition is not a quality verdict.
         """

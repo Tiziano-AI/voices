@@ -193,9 +193,12 @@ class Kernel:
                 raise OSError(f"{self.path(branch)} cannot be opened: {_text(opened)}")
             directory, root_mnt = opened
             fd = os.open("cgroup.procs", _WRITE, dir_fd=directory)
-            if not _on_mount(fd, directory, self.proc, root_mnt):
+            try:
+                if not _on_mount(fd, directory, self.proc, root_mnt):
+                    raise OSError(f"{self.path(branch)}/cgroup.procs is not a cgroup file")
+            except BaseException:
                 os.close(fd)
-                raise OSError(f"{self.path(branch)}/cgroup.procs is not a cgroup file")
+                raise
             return fd
 
     def remove(self, branch: str) -> None:
@@ -370,7 +373,7 @@ def _mnt_id(proc: Path, fd: int) -> str | None:
         text = path.read_text(encoding="ascii")
     except FileNotFoundError:
         return "?" if sys.platform == "linux" and proc == PROC else None
-    except OSError, UnicodeDecodeError:
+    except UnicodeDecodeError:
         return "?"
     for line in text.splitlines():
         if line.startswith("mnt_id:"):

@@ -396,6 +396,7 @@ web/src/hooks/useReviewJob.ts
 web/src/hooks/useStudioController.ts
 web/src/lib/api.ts
 web/src/lib/appState.ts
+web/src/lib/backLayer.ts
 web/src/lib/jobStatus.ts
 web/src/lib/jobs.ts
 web/src/lib/previewInput.ts
@@ -420,6 +421,9 @@ web/tests/studio-board-large.spec.ts
 web/tests/studio-board.spec.ts
 web/tests/studio-cancel.spec.ts
 web/tests/studio-compare-recovery.spec.ts
+web/tests/studio-creation-guard.spec.ts
+web/tests/studio-creation-layout.spec.ts
+web/tests/studio-creation-question.spec.ts
 web/tests/studio-creation.spec.ts
 web/tests/studio-faults.spec.ts
 web/tests/studio-gateway.spec.ts

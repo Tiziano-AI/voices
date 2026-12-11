@@ -123,10 +123,11 @@ A Saturday planetarium show for small children. The first answer would be
 
 ## Listen and adjust
 
-Play lines from the real text with `say`: an ordinary one, a long one, one
-with the hard names or numbers, one where the mood turns. When the voice will
-be heard somewhere else, `render` a WAV and play it there, or say that you
-could not: Mac speakers are not earbuds or a car. Ask whether it sounds like
+Play lines from the real text with `say` on a Mac (on DGX Spark, `render` them
+and play the downloaded WAVs, or speak them in the Studio): an ordinary one, a long one, one with the hard names
+or numbers, one where the mood turns. When the voice will be heard somewhere
+else, `render` a WAV and play it there, or say that you could not: Mac speakers
+are not earbuds or a car. Ask whether it sounds like
 this person talking to this listener there, and whether it holds across
 different lines.
 

@@ -31,9 +31,9 @@ from voices.spark import service
 from voices.spark.client import ServiceClient
 from voices.spark.custody.seam import Kernel
 from voices.spark.custody.settle import RECOVER, Kept, Refused, Settled, settle_after_stop, settle_by_operator
-from voices.spark.grant import ServiceLock, SparkState, peek
+from voices.spark.grant import LOCK, RECORD, ServiceLock, SparkState, peek, spark_missing
 from voices.spark.places import PORT, SparkPlaces
-from voices.spark.service_status import ServiceStatus, read_status
+from voices.spark.service_status import ServiceStatus, read_status, unit_file_obstruction
 from voices.spark.slot_cli import SlotCli
 from voices.spark.systemctl import UnitState, UserUnit
 from voices.spark.unit import (
@@ -45,6 +45,7 @@ from voices.spark.unit import (
     voices_executable,
     write_unit,
 )
+from voices.store import durable
 
 START_WITHIN: Final = 10.0  # How long `service start` watches for the service's Studio to answer.
 WATCH_EVERY: Final = 0.25
@@ -112,9 +113,11 @@ def install(ctx: typer.Context, public_origin: PublicOriginOption = None) -> Non
         voices, path = voices_executable(), unit_path()
         if not voices.is_file():
             raise ServiceControlError(f"There is no `voices` command at {voices} for the unit to run.")
+        if not path.is_file() and (obstruction := unit_file_obstruction(path)) is not None:
+            raise ServiceControlError(f"{obstruction} Nothing was written.")  # Never opened: a FIFO would block.
         text = unit_text(voices, origin)
         unit = UserUnit()
-        with _unit_lock(unit, action="installing"):
+        with _unit_guard(unit, action="installing"):
             before = _named_origin(path)
             write_unit(path, text)
             unit.act("daemon-reload")
@@ -139,8 +142,7 @@ def start(ctx: typer.Context) -> None:
     def run() -> None:
         _on_spark("service start")
         unit = _installed()
-        unit.act("reset-failed")
-        restarts = unit.show().restarts
+        unit.prepare_start()
         try:
             unit.act("start")
         except ServiceControlError as error:
@@ -151,7 +153,7 @@ def start(ctx: typer.Context) -> None:
             if found.state in _ENDED:
                 raise ServiceControlError(" ".join(found.lines()[:2])) from None
             raise
-        _report(context.json_output, {}, _watch_start(unit, restarts), [])
+        _report(context.json_output, {}, _watch_start(unit), [])
 
     run_cli_action(context, run)
 
@@ -255,44 +257,75 @@ def uninstall(ctx: typer.Context) -> None:
         _on_spark("service uninstall")
         path, unit = unit_path(), UserUnit()
         removed = path.is_file()
+        obstruction = None if removed else unit_file_obstruction(path)
         if removed:
             unit.act("stop")  # Outside the service lock so ExecStopPost can take it and settle any recorded grant.
-            with _unit_lock(unit, action="uninstalling") as shown:
+        with _unit_guard(unit, action="uninstalling", inspect_only=not removed, obstruction=obstruction) as shown:
+            if removed:
                 if shown.active == "failed":
                     unit.act("reset-failed")  # Clear failed state before disable unloads a stopped unit (systemd 255).
                 unit.act("disable")
                 path.unlink()
                 unit.act("daemon-reload")
-        said = [f"Removed {UNIT} ({path})." if removed else f"{UNIT} was not installed."]
+            elif (shown.load, shown.active) != ("not-found", "inactive"):
+                raise ServiceControlError(
+                    f"{obstruction or f'No unit file at {path}.'} Nothing was removed. "
+                    f"Check `systemctl --user show {UNIT} -p FragmentPath -p ActiveState` for the unit it knows."
+                )
+        said = [f"Removed {UNIT} ({path})." if removed else f"No {UNIT} installation to remove."]
         _report(context.json_output, {"removed": removed, "unit_file": str(path)}, _status(unit), said)
 
     run_cli_action(context, run)
 
 
+def _no_custody_files(state: SparkState) -> bool:
+    if spark_missing(state):
+        return True
+    with state.directory() as folder:
+        try:
+            return durable.entry(folder, RECORD) is None and durable.entry(folder, LOCK) is None
+        except OSError:
+            return False  # Cannot prove absence; use the normal locked check.
+
+
 @contextmanager
-def _unit_lock(unit: UserUnit, *, action: str) -> Iterator[UnitState]:
-    """Hold the service lock across grant verification and unit mutation, refusing while running or unsettled."""
+def _unit_guard(
+    unit: UserUnit, *, action: str, inspect_only: bool = False, obstruction: str | None = None
+) -> Iterator[UnitState]:
+    """Verify custody under the lock before changing the unit; a read-only check need not create custody files."""
     state = SparkState(SparkPlaces.default().state)
+    next_step = (
+        f"Stop a running service with `voices service stop` before {action}."
+        if unit_path().is_file()
+        else f"Check `systemctl --user status {UNIT}` before {action}."
+    )
+    if obstruction:
+        next_step = f"{obstruction} {next_step}"
+
+    def stopped_unit() -> UnitState:
+        shown = unit.show()
+        if shown.active not in _STOPPED_UNIT:
+            raise ServiceRunningError(f"{UNIT} is {shown.active}. {next_step}")
+        return shown
+
+    if inspect_only and _no_custody_files(state):
+        shown = stopped_unit()
+        if _no_custody_files(state):  # A writer could have taken the first lock while systemd answered.
+            yield shown
+            return
     state.prepare()
     lock = ServiceLock.try_take(state)
     if lock is None:
-        raise ServiceRunningError(
-            f"{UNIT} is running (or a process it left still holds its lock), so it stays as it is: stop it with "
-            f"`voices service stop` before {action}."
-        )
+        raise ServiceRunningError(f"The service lock is held. {next_step}")
     try:
-        shown = unit.show()
-        if shown.active not in _STOPPED_UNIT:
-            state_label = shown.active or "in an unknown state"
-            raise ServiceRunningError(
-                f"{UNIT} is {state_label}, so it stays as it is: stop it with `voices service stop` before {action}."
-            )
+        shown = stopped_unit()
         recorded = peek(state)
         if recorded is not None:
             if action == "uninstalling":
                 raise GrantUnsettledError(
-                    f"{UNIT} is stopped but a GPU grant ({recorded.grant}) is still recorded, so it stays installed: "
+                    f"A GPU grant ({recorded.grant}) is still recorded. Nothing was removed: "
                     "run `voices service settle` until it is given back, then uninstall again."
+                    + (f" {obstruction}" if obstruction else "")
                 )
             raise GrantUnsettledError(
                 f"A GPU grant ({recorded.grant}) is still recorded, so {UNIT} stays as it is: `voices service "
@@ -312,8 +345,13 @@ def _on_spark(command: str) -> None:
 
 
 def _installed() -> UserUnit:
-    if not unit_path().is_file():
-        raise ServiceControlError(f"{UNIT} is not installed; `voices service install` installs it.")
+    path = unit_path()
+    if not path.is_file():
+        raise ServiceControlError(
+            unit_file_obstruction(path)
+            or f"No unit file at {path}. Check `voices service status` "
+            "before writing a unit with `voices service install`."
+        )
     return UserUnit()
 
 
@@ -343,7 +381,7 @@ def _origin_change(before: str | None, now: str | None) -> list[str]:
     return [f"From its next start the Studio admits {now} instead of {before}, besides {local}."]
 
 
-def _watch_start(unit: UserUnit, restarts: int) -> ServiceStatus:
+def _watch_start(unit: UserUnit) -> ServiceStatus:
     """Watch a service just started until its Studio answers, so a command run next finds it. An end on the way,
     a restart included, is reported as it is; a Studio that has not answered by the end of the watch, whatever the
     service is doing meanwhile, is an error that says what it does."""
@@ -352,13 +390,25 @@ def _watch_start(unit: UserUnit, restarts: int) -> ServiceStatus:
         status = _status(unit)
         if status.state in _ENDED:
             raise ServiceControlError(" ".join(status.lines()[:2]))
-        if status.unit is not None and status.unit.restarts > restarts:
+        if status.unit is not None and status.unit.restarts is None:
+            raise ServiceControlError(
+                f"Could not confirm {UNIT} started without restarts: systemd did not report a valid restart count. "
+                + " ".join(status.lines()[:2])
+                + " The service may already hold a GPU grant. Check `voices service status`."
+            )
+        if status.unit is not None and status.unit.restarts != 0:
             raise ServiceControlError(
                 f"{UNIT} ended since it was started, and systemd started it again. {status.lines()[0]} {_JOURNAL}"
             )
         if status.state == "serving" and status.unit is not None and status.unit.active == "active":
             return status
         if _monotonic() >= deadline:
+            if status.state == "unknown" or status.listener.answering:
+                raise ServiceControlError(
+                    f"Could not confirm {UNIT} was active and serving within {START_WITHIN:g} s. "
+                    + " ".join(status.lines()[:2])
+                    + " Check `voices service status`."
+                )
             raise ServiceControlError(
                 f"{UNIT} started, but its Studio did not answer within {START_WITHIN:g} s. "
                 + " ".join(status.lines()[:2])

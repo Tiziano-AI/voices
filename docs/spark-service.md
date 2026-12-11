@@ -75,18 +75,24 @@ The service prints `<stage>: <words>` to stderr (the journal) and sends `STATUS=
 unit file's public origin, `grant.json` and `settle.json`, and `/var/lib/systemd/linger`. It never runs `gpu-slot`.
 When stopped, `stopped` distinguishes the two states: GPU given back (`given_back: true`, noting any leftover record)
 or grant kept (`given_back: false`, with `grant`, `reason` and `recover` command).
+The JSON field `systemd.restarts` is `null` if systemd supplies no valid restart count; zero is a measured count.
+Voices interprets the active state only for `LoadState=loaded` or `not-found`. A missing unit file does not erase
+the manager's runtime state: a `not-found` unit can still be active or failed. A mask at the install path is a
+symbolic link to `/dev/null`, not a missing file. `start`, `stop`, `status` and `uninstall` leave the mask in place
+and name `systemctl --user unmask voices.service`. Other obstructions, such as a directory or a dangling link,
+are identified in the command's output rather than reported as missing.
 
 | State | Meaning |
 | --- | --- |
-| `not_installed` | No unit file and systemd knows none |
+| `not_installed` | No unit file and systemd reports both `not-found` and `inactive` |
 | `serving` | Active and the listener answers |
 | `settling`, `stopping` | Active or activating at that stage |
 | `starting` | Activating or active and not answering yet |
 | `not_answering` | Active and saying `serving`, but the listener does not answer |
-| `restarting` | Waiting for systemd `RestartSec` after a failure |
+| `restarting` | Waiting for systemd's restart delay, or the restart is already queued |
 | `failed` | Ended in failure (`78` is a refusal) |
 | `stopped` | Not running (`stopped` reports whether the GPU was given back or a grant stays kept) |
-| `unknown` | systemd could not be asked (listener reachability is still reported separately) |
+| `unknown` | systemd did not answer, left the load or active state missing or blank, or reported a state Voices cannot interpret (including load states `masked`, `error`, `bad-setting`, `stub`, `merged` or an unfamiliar value). Listener reachability is still reported; there is no stopped-GPU verdict. |
 
 ## The unit
 
@@ -100,7 +106,7 @@ as a comment above it (`tests/test_unit_text.py` pins the exact text).
 | `Type`, `NotifyAccess` | `notify`, `main` | Unit becomes active only once `READY=1` is sent after the Studio answers; only the main process notifies. |
 | `TimeoutStartSec` | `90` | Covers start-time settlement (`25 s`), readiness checks, recovery and binding before watchdog begins. |
 | `WatchdogSec` | `30` | Main process pings `WATCHDOG=1` each healthy custodian pass while sentinel notice reads stay `<= 5 s` fresh; silence ends the unit and runs `ExecStopPost`. |
-| `Restart`, `RestartSec`, `StartLimitIntervalSec`, `StartLimitBurst` | `on-failure`, `3`, `60`, `3` | Restarts after crash, watchdog kill or exit `70`/`75`; `service start` runs `reset-failed` first. |
+| `Restart`, `RestartSec`, `StartLimitIntervalSec`, `StartLimitBurst` | `on-failure`, `3`, `60`, `3` | Restarts after crash, watchdog kill or exit `70`/`75`; [service start](#commands) checks for restarts. |
 | `RestartPreventExitStatus` | `78` | Refusals no restart can cure are not retried. |
 | `Delegate`, `DelegateSubgroup` | `yes`, `service` | Runs the service in `C/service` so each worker runs in its own `C/worker-<grant>` cgroup. |
 | `KillMode`, `TimeoutStopSec` | `mixed`, `30` | `SIGTERM` goes to the service alone so it exits immediately; `ExecStopPost` kills and proves the rest empty. |
@@ -121,17 +127,33 @@ All refuse on a Mac with `wrong_home` (exit `2`; `serve` exits `78`).
 
 - `voices serve [--public-origin URL]`: run the service (unit only; refuses `--json`).
 - `voices service install [--public-origin URL]`: take `model.lock`, verify the unit is stopped and no grant is
-  recorded (`service_running` exit `2` / `grant_unsettled` exit `5`), write unit, `daemon-reload`, `enable`.
-- `voices service start`: `reset-failed`, `start` (surfacing unit status text if `Type=notify` startup fails with exit
-  `78`/`75`) and watch up to `10 s` for the listener to answer.
-- `voices service stop`: stop unit (triggering `ExecStopPost` settlement) and report status.
+  recorded (`service_running` exit `2` / `grant_unsettled` exit `5`), write unit, `daemon-reload`, `enable`. A held
+  lock also prevents a first install; the refusal does not require an existing unit file. A mask or any
+  other non-regular entry at the unit path is named and refused before the lock is taken, and left as it is.
+- `voices service start`: refuse before `reset-failed` or `start` if systemd reports a load state other than
+  `loaded`. Start an inactive, disabled unit with zero restarts directly: systemd may unload it between commands.
+  Otherwise run `reset-failed` and verify that the unit is still loaded and the restart count is zero. After
+  issuing `start`, watch up to `10 s` for an active unit and an answering listener with zero observed restarts.
+  A missing or invalid count at that point means startup **could not be confirmed**: the command reports the
+  observed status and exits `5`, but the service may already be running with a GPU grant. Check
+  `voices service status`. A `Type=notify` failure reports the unit's status text when available.
+- `voices service stop`: stop the unit (triggering `ExecStopPost` settlement) and report status. Both `start` and
+  `stop` refuse if there is no file at the install path. Check `voices service status` before installing: systemd
+  may still be running the service.
 - `voices service status`: read unit, listener, origin, grant/stopped state and linger status.
 - `voices service settle [--within 25] [--after-stop]`: operator settle refuses while the service holds `model.lock`
   (`service_running`, exit `2`) and exits `5` (`grant_unsettled`) if kept; `--after-stop` is the unit's `ExecStopPost`
   caller (`C/.control`), refuses outside it (`service_control`, exit `5`) and exits `0` even when a grant stays kept.
-- `voices service uninstall`: stop unit outside `model.lock` so `ExecStopPost` settles, then take `model.lock`, verify
-  stopped and no grant recorded (`service_running` exit `2` / `grant_unsettled` exit `5`), disable, `reset-failed`,
-  unlink and `daemon-reload`.
+- `voices service uninstall`: when the unit file exists, stop outside `model.lock` so `ExecStopPost` can settle.
+  Under the lock, verify the unit is stopped and no grant is recorded. Run `reset-failed` **only if failed**, then
+  disable, unlink and `daemon-reload`. When the file is absent, do not stop or change a unit that may belong to a
+  different install. A running service or held lock refuses with `service_running` (exit `2`); a recorded grant
+  refuses with `grant_unsettled` (exit `5`), even if `model.lock` is absent. If the unit file is absent but systemd
+  still knows a stopped or failed unit, uninstall refuses with `service_control` (exit `5`); inspect
+  `systemctl --user show voices.service -p FragmentPath
+  -p ActiveState`. Only `not-found` and `inactive` with no grant or held lock means nothing to remove. A no-op
+  uninstall creates neither the state directory nor a lock file. For a stopped service's recorded grant, use
+  `voices service settle`; never delete its record by hand.
 - `voices release`: ask the running service to release the GPU once idle (`service_not_running`, exit `3` if stopped).
 
 ## Doctor

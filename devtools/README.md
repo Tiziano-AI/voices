@@ -6,8 +6,9 @@ environment. The repository's development environment is an editable install of
 this checkout; the global command is not, and shares neither its source nor its
 dependency environment.
 
-External consumers use the one installed `voices` CLI and the standard shared
-Hugging Face cache. Repository `uv run` is a development surface, not another
+External consumers use the one installed `voices` CLI and its home's
+checkpoints: a Mac's standard shared Hugging Face cache, a DGX Spark's offline
+DGX hub. Repository `uv run` is a development surface, not another
 project's integration. Do not provision private source/Python/venv copies,
 duplicate model caches, fallbacks or legacy backups. After verified replacement,
 retire obsolete implementation paths; preserve user audio and provenance.
@@ -58,9 +59,15 @@ The web build precedes Python sync because Hatch force-includes `web/dist`
 even for editable installation. For a prebuilt wheel, install that exact wheel
 with its matching exported runtime constraints; Node/pnpm and a source checkout
 are not runtime dependencies. No installer downloads model weights or installs
-an agent skill. Stop a running studio through its owning terminal before an
-authorized replacement. `uv tool uninstall voices` removes the tool environment,
-not the library, model cache, outputs, review files or separately installed
+an agent skill. Before an authorized replacement, stop a running Studio: a
+Mac's through its owning terminal, a DGX Spark's with `voices service stop`.
+On the new install a DGX Spark then runs `voices service install` (the unit is
+written only then; repeat `--public-origin`, which installing without removes)
+and `voices service start`; a service left on old source answers
+`service_version_mismatch`. On a DGX Spark, run
+`voices service uninstall` before removing the command, so no unit names a
+missing `voices`. `uv tool uninstall voices` removes the tool environment, not
+the library, model checkpoints, outputs, review files or separately installed
 agent guidance. Do not delete those user assets as uninstall cleanup.
 
 The `uv` receipt retains parsed exact constraints. A future global upgrade must
@@ -68,7 +75,8 @@ regenerate them from the new lock. Doctor's `runtime.executable` identifies
 which environment actually ran. `runtime.source_sha256` fingerprints installed
 Python source bytes at observation, not a Git commit or previously imported
 bytecode. `runtime.packages` has the declared selected-dependency scope.
-Doctor also reports the cache and immutable default model revisions; model
+Doctor also reports the home's pinned checkpoints (on a Mac the cache and
+default revisions, on a DGX Spark each snapshot's state in DGX's hub); model
 resolution must use full SHA snapshots, never mutable `refs/main`.
 Do not upgrade unrelated global `mlx-audio`
 or ambient Node installations to prove Voices is current.
@@ -82,8 +90,8 @@ at the pinned commit), verify the pinned revision with offline mode. Do not
 hand-write cache metadata, use mutable refs, duplicate caches or private
 provisioning fallbacks.
 
-The ForcedAligner snapshot's top-level config declares `qwen3_asr`. The adapter
-must call `load(snapshot_path, strict=True, model_type="qwen3_forced_aligner")`
+The Mac's MLX ForcedAligner snapshot's top-level config declares `qwen3_asr`.
+The adapter must call `load(snapshot_path, strict=True, model_type="qwen3_forced_aligner")`
 and retain its concrete model check. A fake loader cannot catch wrong upstream
 dispatch: exercise that dispatch with a faithful config fixture and the real
 installed CLI before claiming alignment readiness.
@@ -111,8 +119,9 @@ through the web project's selected Node runtime, not a Python-distributed Node
 binary. Run the project check separately with
 `pnpm --dir web exec basedpyright --project ..`. Ruff and Basedpyright check
 `src/voices/spark_worker` (`protocol.py`, `confine.py`, `main.py`, `engines.py`)
-and `tests/fakes/fake_engines.py` as Python 3.14, the DGX Spark engine
-environment's interpreter; everything else is 3.15.
+as Python 3.14, the DGX Spark engine environment's interpreter, and Ruff also
+`tests/fakes/fake_engines.py` (Basedpyright skips `tests/`); everything else is
+3.15.
 `uv run python devtools/sync_skill.py --check` is a separate read-only check for
 an explicitly managed standalone skill. Plain sync replaces that installation;
 it is not a prerequisite for testing and is not a native plugin installer.

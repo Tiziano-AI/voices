@@ -107,6 +107,7 @@ test('on a DGX Spark a running design says Cancel stops it at once, and a render
   await expect(designing).toHaveCount(0);
   await expect(dialog.getByRole('button', { name: 'Create voice', exact: true })).toBeEnabled();
   await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Close anyway', exact: true }).click(); // The description is still typed.
 
   await page.getByLabel('Line', { exact: true }).fill('Save this line as a clip.');
   await page.getByRole('button', { name: 'Render export', exact: true }).click();

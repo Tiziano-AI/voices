@@ -30,8 +30,12 @@ button {
   cursor: pointer;
 }
 
+/* Drawn by the Studio rather than the system, selects and fields need their disabled look spelled out too.
+   A disabled textarea is left as it is: the guided script must stay readable while it is read aloud. */
 button:disabled,
-button[aria-disabled="true"] {
+button[aria-disabled="true"],
+select:disabled,
+input:disabled:not([type="checkbox"], [type="radio"]) {
   cursor: not-allowed;
   opacity: 0.48;
 }

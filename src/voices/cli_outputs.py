@@ -16,7 +16,7 @@ from voices.cli_json import (
 )
 from voices.cli_spark import given, on_spark, spark_service
 from voices.cli_support import console
-from voices.config import DEFAULT_OUTPUT_DIR
+from voices.config import DEFAULT_OUTPUT_DIR, OUT_DIR_HELP
 from voices.store.output_store import OutputArtifact, list_output_artifacts, output_artifact_for_name
 
 outputs_app = typer.Typer(help="Inspect persisted render output artifacts.")
@@ -68,7 +68,7 @@ def list_outputs(
     ctx: typer.Context,
     voice: Annotated[str, typer.Option("--voice", help="Voice ID whose outputs should be listed.")],
     limit: Annotated[int | None, typer.Option("--limit", help="Maximum output artifacts to return.")] = None,
-    out_dir: Annotated[Path, typer.Option("--out-dir", help="Output directory.")] = DEFAULT_OUTPUT_DIR,
+    out_dir: Annotated[Path, typer.Option("--out-dir", help=OUT_DIR_HELP)] = DEFAULT_OUTPUT_DIR,
 ) -> None:
     """List persisted render artifacts for one voice."""
     context = context_from_typer(ctx)
@@ -97,7 +97,7 @@ def show_output(
     ctx: typer.Context,
     voice_id: Annotated[str, typer.Argument(help="Voice identifier.")],
     filename_or_path: Annotated[str, typer.Argument(help="WAV or JSON sidecar filename.")],
-    out_dir: Annotated[Path, typer.Option("--out-dir", help="Output directory.")] = DEFAULT_OUTPUT_DIR,
+    out_dir: Annotated[Path, typer.Option("--out-dir", help=OUT_DIR_HELP)] = DEFAULT_OUTPUT_DIR,
 ) -> None:
     """Show one persisted render artifact."""
     context = context_from_typer(ctx)

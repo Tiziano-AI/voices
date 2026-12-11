@@ -9,7 +9,7 @@ later lines. Listen before spending effort on the transcript.
 
 Voices imports local formats the installed FFmpeg can decode. Imported files
 have no separate extension or duration allowlist; free recording enforces its
-minimum before transcript review. Use `record plan` to inspect that minimum.
+minimum before transcript review. On a Mac, `record plan` shows that minimum.
 
 Clean source quality matters more than meeting a hosted service's numeric
 limits. [Alibaba's recording guidance](https://www.alibabacloud.com/help/en/model-studio/voice-cloning-user-guide)

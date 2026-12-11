@@ -64,6 +64,8 @@ test('cancels made while the queue is paused are held and said so where they wer
   await dialog.getByRole('button', { name: 'Cancel the voice design', exact: true }).click();
   await expect(dialog.locator('.cancel-banner')).toHaveText(held(4));
   await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Close anyway', exact: true }).click(); // The description is still typed.
+  await expect(dialog).toHaveCount(0);
   const paused = (await (await page.request.get(`${baseUrl}/api/service`)).json()) as {
     queue: { cancels_held: number; stalled: object | null };
   };

@@ -78,13 +78,15 @@ or grant kept (`given_back: false`, with `grant`, `reason` and `recover` command
 The JSON field `systemd.restarts` is `null` if systemd supplies no valid restart count; zero is a measured count.
 Voices interprets the active state only for `LoadState=loaded` or `not-found`. A missing unit file does not erase
 the manager's runtime state: a `not-found` unit can still be active or failed. A mask at the install path is a
-symbolic link to `/dev/null`, not a missing file. `start`, `stop`, `status` and `uninstall` leave the mask in place
-and name `systemctl --user unmask voices.service`. Other obstructions, such as a directory or a dangling link,
-are identified in the command's output rather than reported as missing.
+symbolic link to `/dev/null`, not a missing file. Voices leaves it in place and names
+`systemctl --user unmask voices.service`. In status and doctor, `unit_file.installed` means the install entry
+itself is a regular file owned by this user. `unit_file.problem` describes an obstruction or inspection error,
+otherwise it is `null`. Even a link to a working unit is not an installation: Voices neither reads its target's
+public origin nor manages that unit through the link. The manager and listener can still report a running service.
 
 | State | Meaning |
 | --- | --- |
-| `not_installed` | No unit file and systemd reports both `not-found` and `inactive` |
+| `not_installed` | No managed unit file and systemd reports both `not-found` and `inactive`; check `unit_file.problem` before installing |
 | `serving` | Active and the listener answers |
 | `settling`, `stopping` | Active or activating at that stage |
 | `starting` | Activating or active and not answering yet |
@@ -128,8 +130,8 @@ All refuse on a Mac with `wrong_home` (exit `2`; `serve` exits `78`).
 - `voices serve [--public-origin URL]`: run the service (unit only; refuses `--json`).
 - `voices service install [--public-origin URL]`: take `model.lock`, verify the unit is stopped and no grant is
   recorded (`service_running` exit `2` / `grant_unsettled` exit `5`), write unit, `daemon-reload`, `enable`. A held
-  lock also prevents a first install; the refusal does not require an existing unit file. A mask or any
-  other non-regular entry at the unit path is named and refused before the lock is taken, and left as it is.
+  lock also prevents a first install; the refusal does not require an existing unit file. A link, another user's
+  file or any other non-regular entry is named and refused before the lock is taken, and left as it is.
 - `voices service start`: refuse before `reset-failed` or `start` if systemd reports a load state other than
   `loaded`. Start an inactive, disabled unit with zero restarts directly: systemd may unload it between commands.
   Otherwise run `reset-failed` and verify that the unit is still loaded and the restart count is zero. After
@@ -138,15 +140,16 @@ All refuse on a Mac with `wrong_home` (exit `2`; `serve` exits `78`).
   observed status and exits `5`, but the service may already be running with a GPU grant. Check
   `voices service status`. A `Type=notify` failure reports the unit's status text when available.
 - `voices service stop`: stop the unit (triggering `ExecStopPost` settlement) and report status. Both `start` and
-  `stop` refuse if there is no file at the install path. Check `voices service status` before installing: systemd
+  `stop` require this user's regular unit file. Check `voices service status` before installing: systemd
   may still be running the service.
 - `voices service status`: read unit, listener, origin, grant/stopped state and linger status.
 - `voices service settle [--within 25] [--after-stop]`: operator settle refuses while the service holds `model.lock`
   (`service_running`, exit `2`) and exits `5` (`grant_unsettled`) if kept; `--after-stop` is the unit's `ExecStopPost`
   caller (`C/.control`), refuses outside it (`service_control`, exit `5`) and exits `0` even when a grant stays kept.
-- `voices service uninstall`: when the unit file exists, stop outside `model.lock` so `ExecStopPost` can settle.
+- `voices service uninstall`: with this user's regular unit file, stop outside `model.lock` so `ExecStopPost` can settle.
   Under the lock, verify the unit is stopped and no grant is recorded. Run `reset-failed` **only if failed**, then
-  disable, unlink and `daemon-reload`. When the file is absent, do not stop or change a unit that may belong to a
+  disable, unlink and `daemon-reload`. Recheck the file after waiting for systemd and before removal. If it changed,
+  inspect status: stop or disable may already have run. With an absent or obstructed path, do not change a unit from a
   different install. A running service or held lock refuses with `service_running` (exit `2`); a recorded grant
   refuses with `grant_unsettled` (exit `5`), even if `model.lock` is absent. If the unit file is absent but systemd
   still knows a stopped or failed unit, uninstall refuses with `service_control` (exit `5`); inspect

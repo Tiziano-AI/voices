@@ -9,7 +9,6 @@ names ``voices ui``, which runs the Studio itself. ``docs/spark-service.md`` own
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from pathlib import Path
 from typing import Annotated, Final
 
 import typer
@@ -33,13 +32,12 @@ from voices.spark.custody.seam import Kernel
 from voices.spark.custody.settle import RECOVER, Kept, Refused, Settled, settle_after_stop, settle_by_operator
 from voices.spark.grant import LOCK, RECORD, ServiceLock, SparkState, peek, spark_missing
 from voices.spark.places import PORT, SparkPlaces
-from voices.spark.service_status import ServiceStatus, read_status, unit_file_obstruction
+from voices.spark.service_status import ServiceStatus, UnitFile, inspect_unit, read_status
 from voices.spark.slot_cli import SlotCli
 from voices.spark.systemctl import UnitState, UserUnit
 from voices.spark.unit import (
     SETTLE_WITHIN,
     UNIT,
-    named_origin,
     unit_path,
     unit_text,
     voices_executable,
@@ -113,12 +111,14 @@ def install(ctx: typer.Context, public_origin: PublicOriginOption = None) -> Non
         voices, path = voices_executable(), unit_path()
         if not voices.is_file():
             raise ServiceControlError(f"There is no `voices` command at {voices} for the unit to run.")
-        if not path.is_file() and (obstruction := unit_file_obstruction(path)) is not None:
-            raise ServiceControlError(f"{obstruction} Nothing was written.")  # Never opened: a FIFO would block.
+        entry = inspect_unit(path)
+        if entry.problem:
+            raise ServiceControlError(f"{entry.problem} Nothing was written.")
         text = unit_text(voices, origin)
         unit = UserUnit()
-        with _unit_guard(unit, action="installing"):
-            before = _named_origin(path)
+        with _unit_guard(unit, entry, action="installing"):
+            entry.require_unchanged()
+            before = entry.origin()
             write_unit(path, text)
             unit.act("daemon-reload")
             unit.act("enable")
@@ -141,8 +141,9 @@ def start(ctx: typer.Context) -> None:
 
     def run() -> None:
         _on_spark("service start")
-        unit = _installed()
+        entry, unit = _installed(), UserUnit()
         unit.prepare_start()
+        entry.require_unchanged()
         try:
             unit.act("start")
         except ServiceControlError as error:
@@ -165,7 +166,8 @@ def stop(ctx: typer.Context) -> None:
 
     def run() -> None:
         _on_spark("service stop")
-        unit = _installed()
+        _installed()
+        unit = UserUnit()
         unit.act("stop")
         _report(context.json_output, {}, _status(unit), [])
 
@@ -256,20 +258,23 @@ def uninstall(ctx: typer.Context) -> None:
     def run() -> None:
         _on_spark("service uninstall")
         path, unit = unit_path(), UserUnit()
-        removed = path.is_file()
-        obstruction = None if removed else unit_file_obstruction(path)
+        entry = inspect_unit(path)
+        removed = entry.info is not None
         if removed:
             unit.act("stop")  # Outside the service lock so ExecStopPost can take it and settle any recorded grant.
-        with _unit_guard(unit, action="uninstalling", inspect_only=not removed, obstruction=obstruction) as shown:
+        with _unit_guard(unit, entry, action="uninstalling") as shown:
             if removed:
+                entry.require_unchanged()
                 if shown.active == "failed":
                     unit.act("reset-failed")  # Clear failed state before disable unloads a stopped unit (systemd 255).
+                    entry.require_unchanged()
                 unit.act("disable")
+                entry.require_unchanged()
                 path.unlink()
                 unit.act("daemon-reload")
             elif (shown.load, shown.active) != ("not-found", "inactive"):
                 raise ServiceControlError(
-                    f"{obstruction or f'No unit file at {path}.'} Nothing was removed. "
+                    f"{entry.problem or f'No unit file at {path}.'} Nothing was removed. "
                     f"Check `systemctl --user show {UNIT} -p FragmentPath -p ActiveState` for the unit it knows."
                 )
         said = [f"Removed {UNIT} ({path})." if removed else f"No {UNIT} installation to remove."]
@@ -289,18 +294,16 @@ def _no_custody_files(state: SparkState) -> bool:
 
 
 @contextmanager
-def _unit_guard(
-    unit: UserUnit, *, action: str, inspect_only: bool = False, obstruction: str | None = None
-) -> Iterator[UnitState]:
+def _unit_guard(unit: UserUnit, entry: UnitFile, *, action: str) -> Iterator[UnitState]:
     """Verify custody under the lock before changing the unit; a read-only check need not create custody files."""
     state = SparkState(SparkPlaces.default().state)
     next_step = (
         f"Stop a running service with `voices service stop` before {action}."
-        if unit_path().is_file()
+        if entry.info is not None
         else f"Check `systemctl --user status {UNIT}` before {action}."
     )
-    if obstruction:
-        next_step = f"{obstruction} {next_step}"
+    if entry.problem:
+        next_step = f"{entry.problem} {next_step}"
 
     def stopped_unit() -> UnitState:
         shown = unit.show()
@@ -308,7 +311,7 @@ def _unit_guard(
             raise ServiceRunningError(f"{UNIT} is {shown.active}. {next_step}")
         return shown
 
-    if inspect_only and _no_custody_files(state):
+    if action == "uninstalling" and entry.info is None and _no_custody_files(state):
         shown = stopped_unit()
         if _no_custody_files(state):  # A writer could have taken the first lock while systemd answered.
             yield shown
@@ -325,7 +328,7 @@ def _unit_guard(
                 raise GrantUnsettledError(
                     f"A GPU grant ({recorded.grant}) is still recorded. Nothing was removed: "
                     "run `voices service settle` until it is given back, then uninstall again."
-                    + (f" {obstruction}" if obstruction else "")
+                    + (f" {entry.problem}" if entry.problem else "")
                 )
             raise GrantUnsettledError(
                 f"A GPU grant ({recorded.grant}) is still recorded, so {UNIT} stays as it is: `voices service "
@@ -344,27 +347,19 @@ def _on_spark(command: str) -> None:
         )
 
 
-def _installed() -> UserUnit:
-    path = unit_path()
-    if not path.is_file():
+def _installed() -> UnitFile:
+    entry = inspect_unit(unit_path())
+    if entry.info is None:
         raise ServiceControlError(
-            unit_file_obstruction(path)
-            or f"No unit file at {path}. Check `voices service status` "
+            entry.problem
+            or f"No unit file at {entry.path}. Check `voices service status` "
             "before writing a unit with `voices service install`."
         )
-    return UserUnit()
+    return entry
 
 
 def _status(unit: UserUnit) -> ServiceStatus:
     return read_status(SparkPlaces.default(), unit)
-
-
-def _named_origin(path: Path) -> str | None:
-    """The public origin the unit installed at ``path`` names, before it is replaced."""
-    try:
-        return named_origin(path.read_text(encoding="utf-8"))
-    except OSError, UnicodeDecodeError:
-        return None
 
 
 def _origin_change(before: str | None, now: str | None) -> list[str]:

@@ -17,6 +17,10 @@ voices --json jobs show <job_id>
 voices --json release
 ```
 
+Check `unit_file.problem` in service status before managing the unit. Report
+an obstruction rather than replacing it: even a working link is not a Voices
+installation. The service may still be running.
+
 Library, outputs and inference commands act as loopback clients of `voices.service`.
 Leave `--library`, `VOICES_LIBRARY` and `--out-dir` unset: another library or
 outputs folder than the service's is refused (`invalid_input`). There are no

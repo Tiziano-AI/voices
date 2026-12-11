@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Literal, get_args
 
-from voices.domain.errors import EXIT_REFUSED, VoicesError
+from voices.domain.errors import EXIT_REFUSED, ServiceControlError, VoicesError
 from voices.spark.client import Listener, probe
 from voices.spark.custody.grant_store import last_settle
 from voices.spark.custody.settle import RECOVER, Stopped, stopped
@@ -60,22 +60,61 @@ def lingering(folder: Path = LINGER) -> bool | None:
     return (folder / pwd.getpwuid(os.getuid()).pw_name).exists()
 
 
-def unit_file_obstruction(path: Path, *, mask_hint: bool = True) -> str | None:
-    """When no regular unit file was found, describe the entry without opening it; only absence has no message."""
+@dataclass(frozen=True, slots=True)
+class UnitFile:
+    """The install entry itself, independent of what systemd may have loaded."""
+
+    path: Path
+    info: os.stat_result | None = None  # Only this user's regular file.
+    problem: str | None = None
+
+    def _matches(self, other: os.stat_result | None) -> bool:
+        if self.info is None or other is None:
+            return self.info is other
+        return os.path.samestat(self.info, other) and self.info.st_ctime_ns == other.st_ctime_ns
+
+    def origin(self) -> str | None:
+        """Read only the file inspected, even if a link or FIFO replaced it before open."""
+        if self.info is None:
+            return None
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            with os.fdopen(fd, encoding="utf-8") as file:
+                if self._matches(os.fstat(fd)):
+                    return named_origin(file.read())
+        except OSError, UnicodeDecodeError:
+            return None
+        return None
+
+    def require_unchanged(self) -> None:
+        """Recheck after waiting for systemd or the service lock, before acting on the earlier observation."""
+        current = inspect_unit(self.path)
+        if current.problem or not self._matches(current.info):
+            reason = current.problem or f"{self.path} changed."
+            raise ServiceControlError(f"{reason} Check `voices service status` before continuing.")
+
+
+def inspect_unit(path: Path, *, mask_hint: bool = True) -> UnitFile:
+    """Classify without opening the entry or following a link, including a link to a valid unit."""
     try:
-        mode = path.lstat().st_mode
-        if stat.S_ISLNK(mode):
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode):
+            if info.st_uid == os.getuid():
+                return UnitFile(path, info)
+            kind = "another user's file"
+        elif stat.S_ISLNK(info.st_mode):
             target = path.readlink()
             if target == Path("/dev/null"):
-                return f"{UNIT} is masked: {path} links to /dev/null." + (f" {unmask_hint()}" if mask_hint else "")
+                mask = f"{UNIT} is masked: {path} links to /dev/null."
+                return UnitFile(path, problem=mask + (f" {unmask_hint()}" if mask_hint else ""))
             kind = f"a symbolic link to {target}"
         else:
-            kind = _ENTRY_KINDS.get(stat.S_IFMT(mode), "not a regular unit file")
+            kind = _ENTRY_KINDS.get(stat.S_IFMT(info.st_mode), "not a regular unit file")
     except FileNotFoundError:
-        return None
+        return UnitFile(path)
     except OSError as error:
-        return f"Cannot inspect {path}: {error.strerror or error}."
-    return f"{path} is {kind}."
+        return UnitFile(path, problem=f"Cannot inspect {path}: {error.strerror or error}.")
+    return UnitFile(path, problem=f"{path} is {kind}.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,7 +146,7 @@ class ServiceStatus:
             "unit": UNIT,
             "state": self.state,
             "says": self.says,
-            "unit_file": {"path": str(self.unit_path), "installed": self.installed},
+            "unit_file": {"path": str(self.unit_path), "installed": self.installed, "problem": self.unit_file_problem},
             "public_origin": {"admitted": self.admitted_origin, "unit": self.unit_origin},
             "systemd": None if unit is None else {
                 "load": unit.load, "active": unit.active, "sub": unit.sub, "enabled": unit.enabled,
@@ -212,8 +251,8 @@ def read_status(
         record, grant_problem = peek(state_root), None
     except VoicesError as error:
         record, grant_problem = None, str(error)
-    installed = path.is_file()
-    obstruction = None if installed else unit_file_obstruction(path, mask_hint=shown is None or shown.load != "masked")
+    entry = inspect_unit(path, mask_hint=shown is None or shown.load != "masked")
+    installed = entry.info is not None
     stage, says = stage_of(shown.says) if shown is not None and shown.says else (None, None)
     state = _state(installed, shown, stage, listener.answering)
     if state == "unknown" and shown is not None:
@@ -226,7 +265,7 @@ def read_status(
             grant_problem = str(error)
     return ServiceStatus(
         state, says, path, installed, shown, problem, listener, record, grant_problem, linger(),
-        unit_origin=_unit_origin(path) if installed else None, stopped=gone, unit_file_problem=obstruction,
+        unit_origin=entry.origin(), stopped=gone, unit_file_problem=entry.problem,
     )  # fmt: skip
 
 
@@ -249,13 +288,6 @@ def _state(installed: bool, unit: UnitState | None, stage: Stage | None, answeri
     if unit.active == "deactivating":
         return "stopping"
     return "failed" if unit.active == "failed" else "unknown"
-
-
-def _unit_origin(path: Path) -> str | None:
-    try:
-        return named_origin(path.read_text(encoding="utf-8"))
-    except OSError, UnicodeDecodeError:
-        return None
 
 
 def _gpu(gone: Stopped) -> str:

@@ -18,6 +18,7 @@ from voices.cli import app
 from voices.runtime_identity import source_sha256
 from voices.spark.client import ServiceClient
 from voices.spark.service import SETTLING
+from voices.spark.service_status import inspect_unit
 
 
 def test_install_writes_the_unit_for_this_voices_reloads_systemd_and_enables_it(spark: FakeSystemd, tmp_path):
@@ -174,6 +175,65 @@ def test_active_service_without_unit_file_points_to_status(spark, command):
     assert code == 5 and doc["error"]["code"] == "service_control"
     assert f"No unit file at {spark.unit_file}" in message and "`voices service status`" in message
     assert "not installed" not in message and spark.actions() == []
+
+
+@pytest.mark.parametrize("command", ["install", "start", "stop", "status", "uninstall"])
+def test_link_to_a_loaded_unit_is_not_a_voices_installation(spark, tmp_path, command):
+    target = tmp_path / "external.service"
+    text = "ExecStart=/other/voices serve --public-origin https://other.example.com\n"
+    target.write_text(text)
+    path = spark.unit_file
+    path.parent.mkdir(parents=True)
+    path.symlink_to(target)
+    spark.load = "loaded"
+
+    code, doc = run("service", command)
+
+    assert spark.actions() == []
+    assert path.readlink() == target and target.read_text() == text
+    assert not (tmp_path / "home/.local/state/voices").exists()
+    if command == "status":
+        assert code == 0 and doc["state"] == "stopped"
+        assert doc["unit_file"]["installed"] is False and doc["public_origin"]["unit"] is None
+        assert "symbolic link" in doc["unit_file"]["problem"]
+        assert any("symbolic link" in line for line in said("service", command)[1])
+    else:
+        assert code == 5 and doc["error"]["code"] == "service_control"
+        assert "symbolic link" in doc["error"]["message"]
+
+
+@pytest.mark.parametrize("after", ["stop", "disable"])
+@pytest.mark.parametrize("link", [False, True])
+def test_uninstall_does_not_remove_a_replacement_while_waiting_for_systemd(spark, monkeypatch, after, link):
+    assert run("service", "install")[0] == 0
+    path = spark.unit_file
+    original = path.with_suffix(".original")
+
+    def manager(arguments):
+        ran = spark.run(arguments)
+        if arguments[0] == after:
+            path.rename(original)
+            if link:
+                path.symlink_to(original)
+            else:
+                path.write_bytes(original.read_bytes())
+        return ran
+
+    monkeypatch.setattr("voices.spark.systemctl.run_systemctl", manager)
+    code, doc = run("service", "uninstall")
+
+    assert code == 5 and doc["error"]["code"] == "service_control"
+    assert spark.actions()[-1] == after and path.is_symlink() == link and path.read_bytes() == original.read_bytes()
+
+
+def test_origin_is_not_read_through_a_link_substituted_after_inspection(tmp_path):
+    path = tmp_path / "voices.service"
+    path.write_text("ExecStart=/bin/voices serve --public-origin https://studio.example.com\n")
+    entry = inspect_unit(path)
+    assert entry.origin() == "https://studio.example.com"
+    original = path.rename(tmp_path / "original")
+    path.symlink_to(original)
+    assert entry.origin() is None
 
 
 def test_stop_stops_the_unit_and_says_whether_a_grant_stays_recorded(spark: FakeSystemd):

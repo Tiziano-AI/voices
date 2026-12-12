@@ -57,15 +57,14 @@ Use `voices service settle` only when the service is stopped and
 
 ## Direct local playback
 
-When the user wants to hear something now:
+For a new reading, not a replay of a [particular take](state-and-recovery.md#runtime-state-contract):
 
 1. verify readiness with `voices --json doctor`
 2. inspect the saved library with `voices --json list`, narrowed to the text's language and, when useful, to a source or a word from the id, name or description
 3. resolve a likely candidate with `voices --json resolve <id-or-name>` when the choice is not exact
 4. read a candidate with `voices --json show <voice_id>`: `voice.reference_text` is the line the voice was saved with, and every later line continues from it. `list` cannot tell clone voices apart, because their description is only "Imported reference voice"
 5. choose a suitable existing voice; if none fits and creation was not requested, offer the closest available voice or explain the need to create one before proceeding
-6. on a Mac, use `voices say "<text>" --voice <voice_id>` for immediate playback (a DGX Spark refuses `say`: see [DGX Spark native service](#dgx-spark-native-service))
-7. use `voices --json render <voice_id> --text-file <path>` when a file artifact also matters
+6. choose **one**: on Mac, `voices say "<text>" --voice <voice_id>` for playback only, or `voices --json render <voice_id> --text-file <path> --play` to save and play that same WAV. On [DGX Spark](#dgx-spark-native-service), render without `--play` or audition in the browser.
 
 ```bash
 voices --json list --language Italian --source design --query <word> --limit 20

@@ -57,13 +57,14 @@ not establish audible quality.
 
 ## Direct delivery contract
 
-For direct spoken-output tasks:
+To preserve an existing performance, use its [clip or saved WAV](state-and-recovery.md#runtime-state-contract).
+For a new reading:
 
 - start with `doctor` to verify local readiness without loading models
 - inspect the existing library with `list`, read a candidate's reference line with `show`, and choose a suitable saved voice with `resolve`
 - on a Mac, use `say "<text>" --voice <voice_id>` for ephemeral local playback or fast audition; without `--voice` it speaks the most recently created voice
 - if the library is empty or no voice is suitable, explain that creation is needed or offer the closest available voice; a speech-only request does not itself cover saving a new library voice
-- use `render` for persisted output with provenance, for a file artifact to hand back, and for any listening on DGX Spark
+- use `render` for a new WAV with provenance; on a DGX Spark listen in the browser or download the WAV
 
 For voice-creation tasks, including requests for a new persona or recurring narrator, choose the path as [Workflow recipes](workflow-recipes.md#choose-an-existing-voice-design-clone-or-record) describes:
 

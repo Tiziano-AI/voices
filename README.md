@@ -16,13 +16,12 @@ preview you heard rather than generating it again.
 [Commands](#command-reference) · [Agent plugin](PLUGIN.md) ·
 [Development](devtools/README.md)
 
-## Release 0.5.1
+## Release 0.5.2
 
-Patches 0.5.0's two homes, Apple Silicon Mac and DGX Spark. The Studio's
-creation dialog keeps each tab's draft and asks before Close, Escape or Back
-loses work; Spark service commands call a unit they cannot read unknown, not
-stopped; the guidance says what holds on each home.
-Needs Python 3.15. Voice quality needs your own listening.
+The [agent skill](skills/voices-local-studio/SKILL.md) distinguishes keeping
+a take from reading the text again or creating a voice. “Keep that one”
+means save the exact performance you heard. Rendering again makes a new
+take. No changes to Studio controls or speech generation.
 
 ## Requirements
 

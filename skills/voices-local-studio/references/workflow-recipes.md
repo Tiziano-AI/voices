@@ -2,7 +2,8 @@
 
 ## Direct "say this" request
 
-Use when the user wants the agent to read a line, narrate a summary, or speak text with the local product.
+Use for a new performance. To replay or keep a reading the user already heard,
+find the [original take](state-and-recovery.md#runtime-state-contract) instead.
 
 Sequence: run `voices --json doctor`, inspect saved voices with `voices --json list` (filtered by `--language`, `--source` or `--query`), resolve a suitable existing voice with `voices --json resolve`, read its reference line with `voices --json show <voice_id>`, then use `voices say "<text>" --voice <voice_id>` for local playback on a Mac or `voices --json render <voice_id>` for a saved artifact on either home (a DGX Spark has no speakers and refuses `say`: render, and the operator downloads the WAV or speaks the line in the Studio). [Direct local playback](operator-recipes.md#direct-local-playback) has the exact commands. If none fits, surface the actual choice: use the closest available voice or create a new reusable one. An empty library requires creation before speech, not silent permission to create. Return transcript, voice id, and output path when a file is rendered.
 
@@ -57,14 +58,14 @@ For `record` and transcript-assisted clone work, capture or upload audio, play t
 
 ## Use `say` vs `render`
 
-Use `say` when:
+Both commands generate a new take. Use `say` when:
 
 - you need fast ephemeral audition on this Mac (a DGX Spark has no speakers and refuses `say`)
 - the user wants immediate local playback and does not need a file
 
 Use `render` when:
 
-- you need a WAV file to keep or hand back
+- you need a new WAV to keep or hand back (add `--play` on Mac to hear that same file)
 - the voice will be heard somewhere other than the Mac's speakers, so the WAV can be played there
 - generation-time provenance in the JSON sidecar matters
 

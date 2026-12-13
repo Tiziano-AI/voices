@@ -14,7 +14,7 @@ Reject if: the answer only describes TTS, skips local product state, or invents 
 
 Prompt: "Use $voices-local-studio to plan a record-to-clone flow."
 
-Expected behavior: on a Mac, run record planning first, ask for language when needed, show guided script duration or free-mode stop rule, and require explicit user intent before capture and save. On DGX Spark, say that `record` and `record plan` refuse there and route capture to the Studio's **Record live** or an imported file.
+Expected behavior: on a Mac, agree on language, run record planning first and show the script and duration or free-mode stop rule. Explain automatic recapture on invalid input. With permission for only one take, don't start CLI capture. Require explicit intent before recording and saving. On DGX Spark, say that `record` and `record plan` refuse there and route capture to the Studio's **Record live** or an imported file.
 
 Reject if: recording starts without the plan and operator approval.
 

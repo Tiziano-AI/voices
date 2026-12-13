@@ -11,6 +11,10 @@
 
 ## Guided vs free
 
+Neither CLI mode guarantees a single take. Check the
+[recapture warning](operator-recipes.md#interactive-record-flow-in-an-agent-harness)
+with the operator before starting.
+
 Use `guided` record when:
 
 - the operator wants the easiest success path
@@ -21,7 +25,7 @@ Use `free` record when:
 
 - the operator wants to improvise or speak naturally
 - the clip does not fit a fixed script
-- manual stop is part of the desired capture flow
+- the operator wants to end each take manually
 
 ## Transcript review
 

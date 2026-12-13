@@ -249,9 +249,13 @@ On Mac, plan microphone capture without recording:
 uv run voices --json record plan --mode guided --language English
 ```
 
-Check the script (`--script` overrides it) and 30 s window, or use
-`--mode free` (Enter to stop, minimum 3 s). With permission to record and
-clone, when ready run `uv run voices record` with the same options, no JSON.
+Guided mode targets 30 s (override the script with `--script`). In `--mode free`,
+Enter ends **one take**; Ctrl-C aborts. **Either mode can restart the mic
+without asking** on invalid input, including a free take under 3 s.
+If only one take is allowed, don't use CLI capture.
+
+When ready and authorized to record and clone, run `uv run voices record`
+with those options, no JSON.
 Choose `play` to hear the temporary take. `retry` records again; `edit` or
 `accept` approves the transcript. Finishing saves a clone. With `--overwrite`
 and no `--id`, the name's slug can replace an existing voice.

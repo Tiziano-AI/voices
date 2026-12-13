@@ -138,8 +138,11 @@ Spark refuses `record` and `record plan`; capture there goes through the Studio'
 
 1. agree on the language if not already specified
 2. run `voices --json record plan --mode guided --language <language>` or the free-mode equivalent
-3. show the exact guided script and duration, or the free-mode minimum and stop rule
-4. confirm permission and readiness, then run interactive `voices record` with the same options; it uses a temporary WAV
+3. show the exact guided script and duration or explain free mode: Enter ends one
+   take, Ctrl-C aborts. Warn that an invalid take (including a free take under
+   3 s) can restart capture immediately in either mode, without another prompt.
+4. only if permission covers recapture, confirm readiness and run interactive
+   `voices record` with the same options; it uses a temporary WAV
 5. choose `play` to hear the take before accepting or editing the transcript.
    `retry` records again. Don't confuse it with Studio's **Retry review**,
    which uses the same capture.

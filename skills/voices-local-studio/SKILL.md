@@ -96,8 +96,11 @@ Choose the requested method. Use `--dry-run` where available before writing.
   review WAV and transcript. Browser **Clone file** is a separate review.
 - **Record:** confirm permission to clone the speaker. On Mac choose the
   language with the operator and run `voices --json record plan`.
-  Show the exact guided script and duration or the free-mode stop rule.
-  Confirm readiness before capture and [review the take](references/interactive-review-and-playback.md)
+  Show the exact guided script and duration or explain free mode: Enter ends one
+  take; Ctrl-C aborts. Warn that invalid input (including a free take under
+  3 s) can restart the mic without asking in either mode. Don't run `record`
+  with one-take permission. Confirm readiness before capture and
+  [review the take](references/interactive-review-and-playback.md)
   before saving. Spark refuses `record` and `record plan`; use the browser's
   **Record live** or **Clone file**. For audio already on Spark,
   `clone review --audio` imports the file but the Spark can't play it.

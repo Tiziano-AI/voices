@@ -12,7 +12,9 @@ Only use audio the operator may clone. Check the actual take and transcript toge
 clone. A supplied transcript skips ASR; otherwise ASR drafts one. The paths in `voices.workflow.clone_voice`
 share the saved voice format, not a single handoff:
 
-- **Mac `record`** captures a temporary WAV. Choose `play` to hear it; `retry` records again. After approval
+- **Mac `record`** requires permission for recapture. In free mode Enter ends one take; Ctrl-C aborts.
+  In either mode, `InvalidInputError` during review preparation (including a free take under 3 s)
+  restarts capture without asking. Choose `play` to hear the temporary WAV; `retry` records again. After approval
   `clone_reference_voice` saves the clone. `record plan` only describes capture. Spark CLI refuses both.
 - **CLI import, either home:** `clone review` writes a new JSON file and a sibling 24 kHz mono WAV.
   Mac normalizes the source at 24 kHz and, if drafting, reads it separately at 16 kHz. This is **not**

@@ -138,6 +138,11 @@ The installed CLI/wheel is independent. Native Git plugin installation fetches
 the full developer tree but exposes only the skill, without installing the CLI
 or its dependencies. The skills-only ZIP omits developer sources and tests.
 
+Codex can truncate an Agent Plugin's injected instructions at 8,000 UTF-8
+bytes. The [public package test](../tests/test_public_package.py) checks the
+entire `SKILL.md`, including frontmatter and line endings. Keep the decisions
+and links in that file and put longer recipes in the linked references.
+
 The archives contain the committed revision. After committing the intended
 changes, export to **new** paths:
 

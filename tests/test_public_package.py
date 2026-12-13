@@ -200,6 +200,10 @@ def test_working_inventory_is_closed_and_payload_has_no_external_local_links() -
     for name in inventory:
         assert (root / name).is_file() and not (root / name).is_symlink(), name
     payload = [name for name in inventory if export_public.plugin_path(name)]
+    entry = export_public.SKILL_PREFIX + "SKILL.md"
+    assert entry in payload
+    # Codex caps the injected Agent Plugin prompt before any links can be followed.
+    assert len((root / entry).read_bytes()) <= 8_000, "Codex would truncate the Voices SKILL.md"
     for name in payload:
         content = (root / name).read_bytes()
         assert b"/Users/" not in content, name

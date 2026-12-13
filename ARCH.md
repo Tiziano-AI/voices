@@ -2,7 +2,7 @@
 
 ## Canonical product shape
 
-`voices` is a local-first studio with one durable voice library across two native homes: Apple Silicon Mac (`voices ui`, in-process MLX) and DGX Spark (`voices.service`, isolated CUDA worker over `gpu-slot`).
+`voices` runs natively on Apple Silicon Mac (`voices ui`, in-process MLX) and DGX Spark (`voices.service`, isolated CUDA worker over `gpu-slot`). Each host keeps its own voice library, jobs and outputs. Voices does not sync them between hosts.
 
 - Public/machine contract: `voices` CLI (`--json` machine form)
 - Guided studio: `voices ui` (Mac) or `voices.service` (DGX Spark)

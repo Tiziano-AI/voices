@@ -15,6 +15,8 @@ retire obsolete implementation paths; preserve user audio and provenance.
 
 ## Repository and global command
 
+For development in this checkout only:
+
 ```bash
 pnpm --dir web install --frozen-lockfile
 pnpm --dir web build
@@ -22,20 +24,28 @@ uv sync --locked
 uv run voices --json doctor
 ```
 
-The global `voices` command is a non-editable `uv tool` install of a wheel
-built from a committed revision, so nothing in this checkout reaches it until
-it is reinstalled. Reinstalling is an explicit installation operation, not a
-read-only diagnostic: resolve `command -v voices` and its receipt, check which
-consumers are active (integrations may pin `runtime.source_sha256` and reject a
-changed runtime), and install only committed source. Run the recipe from the
-repository root; the subshell stops
-at the first failing step, and it refuses a checkout with any uncommitted or
-untracked change before building anything:
+The global `voices` command is a non-editable `uv tool` install. Neither the
+checkout setup above nor a [plugin update](../PLUGIN.md#install-or-update)
+replaces it. A guidance update alone is no reason to reinstall the runtime.
+
+**Before replacing a CLI**, resolve `command -v voices` and its receipt.
+Check active consumers: integrations may pin `runtime.source_sha256` and
+reject a changed runtime. Stop a running Studio before an authorized
+replacement: in its owning terminal on a Mac, with `voices service stop` on
+a DGX Spark.
+
+For a prebuilt wheel, install that exact wheel with its matching exported
+runtime constraints; Node/pnpm and a checkout are not runtime dependencies.
+To build instead, start at the repository root of the intended commit. For
+a release, verify HEAD against the release tag's commit, not just the version
+string. This recipe stops on failure and refuses uncommitted or untracked
+changes before building:
 
 ```bash
 (
   set -euo pipefail
-  if [ -n "$(git status --porcelain)" ]; then
+  changes="$(git status --porcelain --untracked-files=normal)"
+  if [ -n "$changes" ]; then
     echo "voices reinstall: a clean committed checkout is required" >&2
     exit 1
   fi
@@ -56,14 +66,13 @@ Never install the global command with `--editable`: an editable global install
 lets every source edit reach consumers at once.
 
 The web build precedes Python sync because Hatch force-includes `web/dist`
-even for editable installation. For a prebuilt wheel, install that exact wheel
-with its matching exported runtime constraints; Node/pnpm and a source checkout
-are not runtime dependencies. No installer downloads model weights or installs
-an agent skill. Before an authorized replacement, stop a running Studio: a
-Mac's through its owning terminal, a DGX Spark's with `voices service stop`.
-On the new install a DGX Spark then runs `voices service install` (the unit is
-written only then; repeat `--public-origin`, which installing without removes)
-and `voices service start`; a service left on old source answers
+even for editable installation. No CLI installer downloads model weights or
+installs an agent skill. On a DGX Spark, follow
+[first setup](../README.md#first-saved-result) for a new runtime. Before
+replacing a Spark service, check its public origin: omitting
+`--public-origin` from `voices service install` removes it. Reinstall the
+unit with the intended setting, then run `voices service start`; a service
+left on old source answers
 `service_version_mismatch`. On a DGX Spark, run
 `voices service uninstall` before removing the command, so no unit names a
 missing `voices`. `uv tool uninstall voices` removes the tool environment, not

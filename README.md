@@ -3,9 +3,9 @@
 # Voices
 
 Create reusable voices, try real lines, and keep the performance you like.
-Voices runs natively on two local-first homes: Apple Silicon Mac (MLX + `voices ui`)
-and DGX Spark (isolated CUDA engine + `voices.service` over `gpu-slot`), with one
-CLI and browser studio.
+Voices runs on Apple Silicon Mac (MLX + `voices ui`) or DGX Spark (isolated CUDA
+engine + `voices.service` over `gpu-slot`). Both offer the same CLI and browser
+studio. Each machine keeps its own voice library, jobs and outputs.
 
 Design a synthetic voice or import a recording you have permission to use.
 Saved voices are reference audio and transcripts, not trained models. Speech
@@ -39,6 +39,9 @@ reads DGX's hub offline and fetches only with `voices model fetch --download`.
 
 ## Setup
 
+For agents or DGX Spark, use the [installed CLI](devtools/README.md#repository-and-global-command).
+The following sets up `uv run voices` in a source checkout only:
+
 ```bash
 git clone https://github.com/Tiziano-AI/voices.git
 cd voices
@@ -47,25 +50,22 @@ pnpm --dir web build
 uv sync --locked
 ```
 
-Run pnpm with `--dir web` to select the package's build toolchain. The Python
-and pnpm locks own dependency resolution; ambient tools are not replaced.
-
-Build the web bundle **before** Python sync: Hatch includes it during setup.
-A prebuilt wheel includes the UI and needs neither Node nor pnpm.
-
-`uv run voices` uses this checkout. A separately installed global `voices`
-command does not change when you edit source or run `uv sync`; see
-[global installation](devtools/README.md#repository-and-global-command).
+Use `--dir web` to select the project's toolchain and build **before** Python
+sync: Hatch includes the UI. Both locks apply without replacing ambient tools.
+A prebuilt wheel needs neither Node nor pnpm.
 
 ## First saved result
 
-Check setup, then start the studio for your home:
+Check setup, then start the studio on your machine. With an installed CLI,
+use `voices` instead of `uv run voices` throughout.
 
 ```bash
-# Apple Silicon Mac
+# Apple Silicon Mac, source checkout
 uv run voices --json doctor
 uv run voices ui
+```
 
+```bash
 # DGX Spark, installed CLI; then open http://127.0.0.1:8765 (or tunnel it)
 voices --json doctor
 voices engine install --wheelhouse DIR --python PATH  # CPython 3.14.9
@@ -104,9 +104,9 @@ plugin preserves your voice library, renders, reviews and model cache.
 
 ## Agent plugin
 
-The [Voices plugin](PLUGIN.md) packages `skills/voices-local-studio` for Agent
-Plugins and Claude Code. Install CLI/models independently; the plugin runs no
-setup, hook, downloader or MCP server.
+The [Voices plugin](PLUGIN.md) gives Codex or Claude Code the
+`voices-local-studio` skill. Installing or updating it does not install or
+update the CLI, Studio, engine or models.
 
 ## Command reference
 

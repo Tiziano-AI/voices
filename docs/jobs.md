@@ -1,11 +1,9 @@
 # Jobs
 
-`voices.jobs` is each home's one queue of engine work. A job is one request (a preview of one or more saved
-voices, a render, one or more designed voices, the review of one recorded or imported take, or the recognition or
-alignment of one sent clip) run as ordered stages, one engine call each. The Studio submits all its engine work as
-jobs ([its routes](studio-jobs.md)), and so does a DGX Spark's [command line](spark-cli.md); a Mac's CLI runs its
-engine in its own process. One request leads to at most one engine call per stage and one output, whatever the disk
-does, except where [a restart](#recovery) says otherwise.
+Each [Mac Studio or Spark service](studio-jobs.md) runs a FIFO of ordered stages. Spark CLI inference shares
+the service queue; Mac CLI inference runs directly. A supplied review transcript needs no model. An interrupted
+lane or [restart](#recovery) can repeat a stage. **Publication**, not inference, is idempotent by stage
+(`<job>.<stage>`) or kept take and purpose (`<job>.<stage>.<purpose>`).
 
 | Module | Owns |
 | --- | --- |
@@ -29,7 +27,7 @@ does, except where [a restart](#recovery) says otherwise.
 
 ## Submitting
 
-`submit(request, client_key=...)` is idempotent by client key (1 to 128 letters, digits, `_`, `.`, `:` or `-`,
+While a job or key receipt is kept, `submit(request, client_key=...)` deduplicates by key (1 to 128 letters, digits, `_`, `.`, `:` or `-`,
 starting with a letter or digit). The same key with the same request, compared by a digest of its canonical JSON,
 returns the job it already made, whether that job waits, runs or has ended and is still kept, or, once
 [removed to make room](studio-jobs.md#kept-takes) before its time, as it ended (its key's receipt). The same key with
@@ -70,16 +68,14 @@ end it.
 ## Running
 
 The runner works one job at a time in submit order and runs all of a job's stages before the next job starts.
-On the DGX Spark each stage first proves the store writes (`JobStore.probe()`), so a store that cannot write pauses
-the queue before any worker is asked for, then runs `lane.ensure_worker(attempt)` and
-`lane.call(attempt, engine_call)`; on the Mac the engine call runs directly on the runner's thread. Either way the
-stage gets an engine that asks its attempt's latch as each call enters it ([Cancelling](#cancelling)). Its WAV is
+On Spark an attempt needing a model first checks the store (`JobStore.probe()`), then uses
+`lane.ensure_worker(attempt)` and `lane.call(attempt, engine_call)`. On Mac the runner's thread calls the engine
+directly. Calls check the attempt's latch ([Cancelling](#cancelling)). A stage's WAV, if any, is
 written to `stage-<index>.wav`, its digest kept in the record. A kind that publishes (render, design) then records
 the stage `publishing` and publishes it through `voices.store.publication` as `<job_id>.<index>` with
 `keep_receipt=True`, records the result (the render's WAV and sidecar names, or the voice id), and forgets the
-receipt. A preview or review publishes nothing itself: its take and draft stay in the job (`stage_audio`) until a
-person [publishes it once](studio-jobs.md#kept-takes). A stage whose input needs no model (a review given its
-transcript) skips the lane.
+receipt. A preview or review publishes nothing itself: [kept takes](studio-jobs.md#kept-takes) can be saved
+while available or evicted early. A supplied transcript skips the lane.
 
 `step()` runs one stage on the caller's thread and returns False once nothing waits; `start()` and `close()` run
 the queue on one background thread. A failed engine call fails its stage (its message cut to 2,000 characters)
@@ -93,17 +89,15 @@ published nothing ([receipts](publication.md#receipts)). `stall` then keeps sinc
 refused, in words for a person; every job not ended shows it, and the lane hears `idle()`. Every 5 seconds the thread
 proves the store writes again before any lane or engine work, then carries on from what each job last recorded, as a
 restart would, with one difference: an engine call's outcome (its take, or its failure) that the store refused is kept
-in memory, and recorded without the engine running again. A stage recorded `publishing` publishes again under its id and
-gets the first publication back; any other stage whose outcome was neither recorded nor kept returns to `pending`; a
-published stage never runs twice. A refused write leaves no part of a take on disk. Nothing restarts the thread; it
-never stops before `close()`.
+in memory and recorded without repeating inference. A `publishing` stage reconciles under its original id;
+another stage whose outcome was neither recorded nor kept returns to `pending`.
 
 ## The lane
 
 | Method | Called | Contract |
 | --- | --- | --- |
-| `ensure_worker(attempt)` | before each stage | Return once a worker serving `attempt.roles` is ready, reporting each wait through `attempt.wait(code, text, holder)`. Any other error fails the job's remaining stages. |
-| `call(attempt, fn)` | once per stage | Run the engine call on that worker, asking `attempt.admit()` before each thing it sends and sending nothing once refused; end the call under way and raise once `attempt.cancelled` is set. |
+| `ensure_worker(attempt)` | before a model attempt | Wait for a worker serving `attempt.roles`, reporting via `attempt.wait(code, text, holder)`. Other errors fail the remaining stages. |
+| `call(attempt, fn)` | per ready model attempt | Run on that worker; check `attempt.admit()` before each dispatch, stop sending on refusal, end the call under way and raise on `attempt.cancelled`. |
 | `idle()` | when the queue empties or pauses | Start the quiet period after which an idle worker is let go. |
 | `release_now()` | on request | Let an idle worker go at once; while a job runs, once the queue empties. |
 | `stop()` | from `close()` | End the attempt in hand with `LaneInterruption("service_restarted")` and take no other: the service is stopping. |
@@ -114,13 +108,12 @@ before the cancel may still enter the engine just after it. That is a call under
 `admit(halt=None)` returns the dispatch it permits, or None once cancelled; `withdraw(dispatch)` ends it; an attempt permits one dispatch at a time. A halt given with a dispatch
 (what ends it from outside) runs at most once, only after the cancel's caller has left the job's lock, and never for
 a later dispatch: a delayed cancel finds it withdrawn. The cancelled state lives in the latch: `attempt.cancelled` is
-read or waited on, and only `attempt.cancel()` sets it. A service stop is not a person's cancel: the DGX Spark's lane
-latches the attempt in hand so nothing more is sent, and the stage returns to the queue while the job stays
-uncancelled.
+read or waited on, and only `attempt.cancel()` sets it. A [service stop](spark-service.md#stop) is neither
+a user's cancel nor a drain. A lane interruption can requeue the stage; process death leaves recovery to start.
 
-Either blocking method may raise `LaneInterruption(code, text, holder)`: the stage never produced output, so it
-returns to `pending`, the job queues with that reason, and the next attempt runs the engine call again. Reports
-reach the job only before its engine call starts; `attempt.wait` never writes, so it never raises a store fault.
+Either blocking method may raise `LaneInterruption(code, text, holder)`. The unpublished stage returns to
+`pending` and queues with that reason; inference may run again. Reports reach the job before the call starts;
+`attempt.wait` never writes, so it never raises a store fault.
 The queue can pause right after `ensure_worker` or `call` returns, on a record the store refuses: the lane then
 hears `idle()` with its worker bound. Once the store writes again, a kept outcome is recorded with neither method
 called; any other stage starts a new attempt. The DGX Spark's lane is [`CustodyLane`](spark-lane.md).
@@ -168,11 +161,9 @@ Constructing a runner first finishes or undoes the publications a stop left in i
 ended is in one of four places, and a start does exactly this:
 
 1. **Waiting**: kept, in its order, showing `service_restarted`.
-2. **Running** (a stage `running`): the stage never reached `publishing`, so it is proven unpublished. Its staged
-   output is discarded and the stage runs again: its engine may run twice for one request, and an outcome held only
-   in memory is lost. The job counts the interruption (`interruptions` in its record); the second start that finds
-   it running fails it with `job_interrupted` ("Voices stopped twice while this job was running, so it did not run
-   it a third time. Submit it again to try once more."). A cancel recorded before the stop cancels it instead.
+2. **Running**: the interrupted stage is unpublished. Discard its staged output; any outcome held only in
+   memory is lost. A recorded cancel takes effect; otherwise retry. The job counts interruptions: a second
+   start finding it running fails it (`job_interrupted`) rather than retrying again.
 3. **Publishing**: reconciled under the same id and receipt, with no new synthesis: the kept receipt returns the
    first publication, or the journal finishes or undoes the interrupted one and the stage publishes its staged take;
    a save the journal [refused](publication.md#refused-saves) (its voice changed after it committed) fails the stage
@@ -195,10 +186,10 @@ and left untouched. A staged take or captured file whose bytes no longer match f
 its files' bytes plus 8 MiB of receipt headroom. If the job ID names a file or symlink instead of a folder, only the
 entry's own bytes count toward its size; the same headroom applies and a link's target is never followed.
 
-Ended jobs and key receipts are kept for 24 hours (`KEEP_ENDED`). Unreadable or unindexed receipt files still count
-toward `JobLimits.receipts` (1,024) and are reclaimed only after reading establishes expiry; at the cap only expired
-jobs make room and new work is refused. No publication receipt outlives its job; hidden jobs with unsettled receipts wait.
+Jobs and client-key receipts become eligible for removal 24 hours after the job ends (`KEEP_ENDED`);
+bounded jobs can go [earlier](studio-jobs.md#kept-takes). Unreadable or unindexed receipts count toward the 1,024 limit until
+expiry is established. At the cap only expired jobs can make room. Hidden jobs await unsettled publication receipts.
 
-A write the store refuses outside the queue (a submit, a take's export or save) changes nothing and is refused with
-`JobStoreUnwritableError` (`job_store_unwritable`), saying where Voices cannot save and what to do; a cancel is held
-instead ([Cancelling](#cancelling)).
+`JobStoreUnwritableError` (`job_store_unwritable`) identifies a recording failure, not proof nothing happened.
+A submit can fail after rename; a take publication can precede recording its result. Reconcile the original
+[key or job and actual result](spark-cli.md#waiting-for-a-job), not a new submission. See also [held cancels](#cancelling).

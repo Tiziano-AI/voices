@@ -4,7 +4,7 @@
 
 - the product runs MLX-native STT on Apple Silicon Macs and isolated CUDA ASR inside `voices.service` on DGX Spark, never a hosted transcription dependency
 - STT assists clone and record review and recognizes existing WAVs through public `transcribe`, using this home's serialized MLX runtime on Mac or the Spark worker on DGX Spark
-- choose this home's immutable ASR revision from `voices --json doctor` (`model_revisions.stt` on Mac; `models.checkpoints.asr` on DGX Spark)
+- choose this home's immutable ASR revision from `voices --json doctor` (`model_revisions.stt` on Mac; `models.checkpoints.asr.revision` on DGX Spark)
 
 ## Product contract
 

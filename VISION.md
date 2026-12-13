@@ -2,17 +2,13 @@
 
 ## Outcome
 
-`voices` is a local-first voice studio with two native homes — Apple Silicon Mac (in-process MLX and loopback `voices ui`) and DGX Spark (loopback `voices.service` with an isolated CUDA worker and cooperative `gpu-slot` custody) — for creating reusable reference voices, hearing real lines immediately, comparing options side by side, and exporting final speech. Capture, normalization, library, review, playback and saving stay local to the chosen home.
+Voices helps a solo creator build reusable voices, hear real lines side by side and keep the performance that works. Each native home runs inference and owns its library, jobs and outputs: Apple Silicon Mac (MLX, `voices ui`) or DGX Spark (`voices.service`, isolated CUDA worker over `gpu-slot`). There is no sync. In Studio the browser plays audio and captures the microphone on the client; it sends recordings to the serving home for review and saving.
 
-The library under `~/.voices` keeps reviewed references available for later work.
+A voice is a reference recording and transcript, not a trained model:
 
-The canonical operator loop is:
-
-- create or import a voice through `design`, `clone`, or `record`
-- review the reference asset until it is trusted
-- audition real lines immediately from the saved voice
-- compare the same line across saved voices
-- export final speech as WAV plus JSON provenance
+- **Design** generates and saves a synthetic reference. Listen before relying on it.
+- **Clone** or **Record** uses permitted speaker audio. Check the take and approve its transcript before saving. ASR can draft words from audio; forced alignment estimates times for supplied words, not whether they were spoken.
+- Audition real lines with the saved reference and compare voices on the same line. Save the chosen take as WAV plus generation-time JSON provenance. Reusing the voice generates a new performance.
 
 ## Primary users
 

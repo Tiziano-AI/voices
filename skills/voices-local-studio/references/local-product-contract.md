@@ -1,13 +1,9 @@
 # Local product contract
 
-Current operating authority:
+After the [reader check](../SKILL.md#find-the-right-home), use:
 
-- installed CLI: resolve `command -v voices`; do not assume an installation directory
-- runtime evidence: `voices --json doctor`, including executable, source identity, selected dependency versions and the home's pinned models (a Mac's cache and default revisions; a DGX Spark's checkpoints, speech engine, service and `refusals`)
-- explanatory source contracts: `README.md` and `ARCH.md` in the [Voices repository](https://github.com/Tiziano-AI/voices); the bundled references cover operating the installed product without a checkout
-- external consumers use this one installed CLI and, on Mac, the standard shared Hugging Face cache (on DGX Spark, DGX's offline hub and locked Spark engine), never their own Voices source/Python/venv, duplicate cache or provisioner
-
-Repository development commands are not an operating fallback. Report missing or mismatched installation; do not create a private replacement.
+- the installed CLI and [identity checks](state-and-recovery.md#check-the-selected-installation), not a development checkout
+- these bundled references for operation; the [Voices repository](https://github.com/Tiziano-AI/voices) explains the implementation
 
 ## Product shape
 
@@ -41,10 +37,10 @@ Saved voices are reference assets, not trained models.
 - `render`: write a WAV plus JSON sidecar; `--model-revision` accepts a full 40-hex Base SHA (a DGX Spark only its pin)
 - `align`: estimate supplied-text word times from existing audio, with model revision/runtime and explicit non-verification semantics
 - `transcribe`: recognize an existing WAV with required public language and immutable ASR revision; return transcript and audio/model/runtime identity without capture, playback or library writes
-- `ui`: serve the bundled local browser UI on Mac (refuses on DGX Spark, naming `voices service start`)
-- `service install|start|stop|status|settle|uninstall`, `release`: manage `voices.service` and release an idle GPU on DGX Spark (refuse on Mac); the unit runs `voices serve`, which refuses to run outside it
+- `ui`: serve Studio on Mac, not Spark
+- `service install|start|stop|status|settle|uninstall`: manage Spark's `voices.service`, which runs `voices serve`. `release` requests idle GPU return. See [service lifecycle](state-and-recovery.md#studio-and-spark-service-lifecycle) before changes.
 - `edge get <path>`: one read-only GET against the running Studio or Spark service (`--base-url`, default `http://127.0.0.1:8765`), for example `/api/service`
-- `jobs show|wait|cancel <job_id>`: inspect, follow, or cancel a job on the Spark service or Mac Studio (`--port`)
+- `jobs show|wait|cancel <job_id>`: inspect, follow, or request cancellation on the Spark service or Mac Studio (`--port`). [Check stage outcomes](operator-recipes.md#lost-replies), not just wait status.
 - `model fetch [--download]`, `engine install`: inspect/complete pinned checkpoints on either home; build the locked Spark speech engine offline
 - `delete`: remove a saved voice; use `--dry-run` before destructive deletion
 
@@ -108,7 +104,7 @@ uses its isolated CUDA worker inside `voices.service`.
 
 ## Persisted voice layout
 
-Each saved voice lives under:
+Each saved voice lives under the selected library. By default:
 
 ```text
 ~/.voices/<voice_id>/
@@ -120,7 +116,7 @@ Each saved voice lives under:
 Runtime reads and writes schema v2 only.
 
 Rendered outputs live under the home's output root: `./outputs` of the working
-directory on a Mac (or `--out-dir`), the service's
+directory on a Mac (CLI output commands can override with `--out-dir`), the service's
 `~/.local/share/voices/outputs` on DGX Spark.
 
 ```text
@@ -157,8 +153,6 @@ The bundled UI supports:
 
 The UI is a supporting local edge. The CLI remains canonical.
 
-The UI lifecycle contract is:
-
-- on Mac, `voices ui` launches one local FastAPI/browser process for the selected library and port (`--port`, `--public-origin https://<host>`); cleanup uses its owning terminal (there is no `voices ui status` or `voices ui stop`)
-- on DGX Spark, `voices.service` (`voices service install|start|stop|status|settle|uninstall`) serves the Studio on `127.0.0.1:8765`, admitting one optional `--public-origin https://<host>` configured at `service install`
-- both homes listen only on `127.0.0.1` (also addressed as `localhost`, not `[::1]`); there is no `--host`
+The host owns inference, jobs and saved files. Playback and microphone capture
+use the browser device, which sends recordings to the serving host.
+See [listener identity, lifecycle and recovery](state-and-recovery.md).

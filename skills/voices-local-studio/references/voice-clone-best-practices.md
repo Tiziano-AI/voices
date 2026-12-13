@@ -7,9 +7,9 @@ with clear, natural speech, little reverberation and no music or overlapping
 voices. Avoid singing or a delivery so extreme that it would be unwanted in
 later lines. Listen before spending effort on the transcript.
 
-Voices imports local formats the installed FFmpeg can decode. Imported files
-have no separate extension or duration allowlist; free recording enforces its
-minimum before transcript review. On a Mac, `record plan` shows that minimum.
+Mac CLI imports use local FFmpeg. Browser and Spark uploads are bounded
+(100 MiB, 600 s of audio and supported decoders only). Free recording also
+has a minimum; Mac `record plan` reports it.
 
 Clean source quality matters more than meeting a hosted service's numeric
 limits. [Alibaba's recording guidance](https://www.alibabacloud.com/help/en/model-studio/voice-cloning-user-guide)
@@ -42,15 +42,9 @@ Advise against cloning when the clip is:
 
 ## Local product translation
 
-In the local product:
-
-- `voices clone review` imports the clip through `ffmpeg` and writes a review JSON plus normalized WAV
-- `voices clone save` persists the operator-approved review as a saved clone voice
-- the cleaned reference becomes `reference.wav`
-- the transcript becomes `reference.txt`
-
-Check the draft against the normalized WAV and correct its `transcript` field
-before `clone save`. Saving does not add a second transcript-approval prompt.
+Follow the [file import recipe](operator-recipes.md#clone-from-an-imported-file)
+for the CLI pair or the browser review. Approve the actual take and words
+before saving them as `reference.wav` and `reference.txt`.
 
 ## Design or clone
 

@@ -1,25 +1,16 @@
 # DGX Spark service
 
-On a DGX Spark the Studio, its job queue and the GPU lane run as one long-lived process, `voices serve`, which this
-user's systemd manager runs as `voices.service`. The Mac has no service: there `voices ui` runs the Studio, and the
-service commands refuse, naming `voices ui`. On a Spark `voices ui` refuses, naming `voices service start`, and a
-Studio that loses its service says to run that command. The [lane](spark-lane.md) owns the grant and the worker; the
-[jobs](jobs.md) own the queue.
+Spark's systemd user unit `voices.service` runs Studio, [jobs](jobs.md) and the [GPU lane](spark-lane.md)
+in one process, `voices serve`. Use the existing Studio if [ready](#status). For operators:
+[first install](#first-install) · [host maintenance](#host-maintenance). Mac uses `voices ui` instead.
 
 ## What it is built from
 
-| Part | Module | Contract |
-| --- | --- | --- |
-| Places | `voices.spark.places` | `SparkPlaces.default()`: every path below. `check(places)` checks FFmpeg, engine, worker files (`main.py`, `engines.py`, `confine.py`), checkpoints and Studio bundle. |
-| Service | `voices.spark.service` | `run_service(places, parts, stop, public_origin=None) -> int` settles, checks, starts `CustodyLane` and serves until `stop`; `serve(public_origin)` runs it and exits via `os._exit`. |
-| Status | `voices.spark.service_status` | Stages, status line and `read_status(places, unit)`: one reading of systemd, listener, unit origin, grant/settle state (`stopped`) and lingering. |
-| Unit | `voices.spark.unit` | `unit_text(voices, public_origin=None)`: the unit file, each directive with its reason; `named_origin(text)` reads back the public origin. |
-| systemd | `voices.spark.systemctl` | `UserUnit(run)`: `show()` and `act(...)` through `systemctl --user`; tests inject `run`. |
-| Client | `voices.spark.client` | `ServiceClient(port)` and `probe(port)`: requests to the listener, never a model ([Spark CLI](spark-cli.md)). |
-| Commands | `voices.cli_service` | `serve`, `service ...` and `release`. |
-| Doctor | `voices.spark.doctor` | The Spark's doctor sections. |
-
-Nothing here imports Torch or MLX, and nothing outside the service/settle custody boundary runs DGX's `gpu-slot`.
+`voices.cli_service` dispatches to `voices.spark`: `places` resolves paths and prerequisites,
+`service` runs the listener, `unit` writes its definition, `systemctl.UserUnit` talks to the manager,
+and `service_status.read_status` combines that reading with the [client probe](spark-cli.md) and local
+state for status and doctor. Only service and settlement code runs DGX's `gpu-slot`; neither imports
+Torch or MLX.
 
 ## Places
 
@@ -49,18 +40,56 @@ Nothing here imports Torch or MLX, and nothing outside the service/settle custod
 4. **Listen and notify ready.** Bind `127.0.0.1:8765` (never trusting forwarding headers). Once the socket accepts,
    say `serving`, send `READY=1`, and enable `Custodian` watchdog pings (`WATCHDOG=1`).
 
+## First install
+
+For the host operator provisioning a **new** Spark, not for opening Studio:
+
+1. Establish that this is a fresh host. For an existing installation, listener, unit or recorded grant,
+   use [host maintenance](#host-maintenance) instead.
+2. Provide the [installed CLI](../devtools/README.md#repository-and-global-command), check
+   `voices --json service status` and follow [offline prerequisites](spark-engine.md#offline-prerequisites)
+   to build the locked engine and check the pins. Resolve
+   `voices --json doctor` refusals before starting. Unit installation doesn't supply engines or models.
+3. Run `voices service install` with the intended [origin](#public-origin), if any. This writes
+   and enables the unit; it doesn't start it. Verify the loaded unit below, run `voices service start`,
+   then check status, restarts and the answering listener before handing it over.
+
+## Host maintenance
+
+Only the authorized host operator changes the service, engine, unit or access.
+
+1. Inspect `voices --json doctor` and `voices --json service status`. Check the user, unit file, load and
+   active states, restarts, listener, [origin](#public-origin) and grant. Independently compare
+   `systemctl --user show voices.service -p FragmentPath -p NeedDaemonReload -p DropInPaths -p ExecStart`
+   with the intended unit and executable. Voices doesn't compare the loaded unit to the file.
+   Check the [answering listener](#status) too: the manager's main PID should own the socket.
+2. Before stop, restart, replacement or uninstall, coordinate a quiet interval with everyone submitting
+   work. Keep new requests out, let open requests and jobs finish and [resolve lost replies](spark-cli.md#waiting-for-a-job).
+   Recheck activity, status and `body.queue` just before stopping: no `waiting` or `running` (includes publishing);
+   investigate `stalled`, `cancels_held` or `problems`. A snapshot can't block new work or count every request.
+   If quiet or identity is uncertain, defer. **Stop does not drain requests or jobs.**
+3. After `voices service stop` recheck status. Confirm the unit stopped and listener gone. Check
+   `stopped.given_back` when available, `grant.recorded` and `grant.problem`: settlement can leave a kept grant or
+   a leftover record. If needed, use `voices service settle` while stopped (an authorized start also settles).
+   Never delete records. Confirm no outstanding grant, record or inspection problem before changing the unit.
+4. On reinstall, preserve the intended `--public-origin` explicitly; omission removes it. Before and after `voices service start`,
+   recheck the loaded unit and status; verify zero measured restarts, the answering listener's identity,
+   roots, origin, queue and grant before resuming use. After removal check the unit, listener and grant are gone.
+   On an error reconcile actual state before any further action.
+
 ## Stop
 
 On `SIGTERM` or `SIGINT`, `voices serve` exits `0` immediately via `os._exit(0)` without waiting for startup
 settlement, open requests or active jobs: the process's death is the cut-off, and systemd then runs `ExecStopPost`
 (`voices service settle --after-stop --within 25`), which kills every remaining branch in `C` (`cgroup.kill`), takes
-`model.lock`, proves `C` empty, releases or reconciles the grant within `25 s` from entry and never fails the unit.
+`model.lock`, proves `C` empty and attempts settlement within `25 s`. Its exit does not prove release.
+[Recovery](jobs.md#recovery) can rerun unfinished stages but reconciles publication by identity.
 
 ## Exit statuses
 
 | Status | When | systemd |
 | --- | --- | --- |
-| `0` | Stopped cleanly on `SIGTERM`/`SIGINT` | Done |
+| `0` | Exited immediately on `SIGTERM`/`SIGINT` | Done |
 | `78` | Refused (`service_refused`, incurable): wrong home; `voices serve` started outside `voices.service` or not alone in `C/service`; unsafe state/lock path (link, wrong type/owner/mode, permission denied); corrupt grant/settle record; invalid `--public-origin`; missing FFmpeg, speech engine, worker file (`main.py`/`engines.py`/`confine.py`), Studio bundle or incomplete/unrecorded/missing checkpoint | Not restarted (`RestartPreventExitStatus`) |
 | `75` | Retryable (`spark_state_unavailable`): transient I/O/disk/lock error opening state, lock, grant/settle record or checkpoint tree cache; unreadable systemd manager/kernel identity evidence; earlier instance still holding lock/cgroup or grant not yet confirmed released | Restarted |
 | `70` | Deliberate custody exit: a slot command could not start or did not end within its bound, a lane thread died, or the grant record was replaced externally | Settled by `ExecStopPost`, then restarted |
@@ -68,21 +97,29 @@ settlement, open requests or active jobs: the process's death is the cut-off, an
 
 ## Status
 
+On either home, `voices --json edge get /api/service` probes the listener (Mac: use
+`--base-url http://127.0.0.1:PORT` for another port). Require HTTP `status` 200. Compare `body.home`,
+`version`, `source_sha256`, `library`, `outputs` and `public_origin` with the intended Studio and inspect
+[`body.queue`](studio-jobs.md). The probe doesn't enforce a match. The listener reports its digest at app
+construction; `doctor` reports the invoking CLI's `runtime.voices_version` and `runtime.source_sha256`
+at observation. Neither identifies a Git commit.
+
 The service prints `<stage>: <words>` to stderr (the journal) and sends `STATUS=<line>` to systemd (`settling`,
 `starting`, `serving`, `stopping`, `refused`), removing `NOTIFY_SOCKET` from the environment before workers start.
 
-`voices service status` reads once without mutating: `systemctl --user show voices.service`, `GET /api/service`, the
-unit file's public origin, `grant.json` and `settle.json`, and `/var/lib/systemd/linger`. It never runs `gpu-slot`.
-When stopped, `stopped` distinguishes the two states: GPU given back (`given_back: true`, noting any leftover record)
-or grant kept (`given_back: false`, with `grant`, `reason` and `recover` command).
-The JSON field `systemd.restarts` is `null` if systemd supplies no valid restart count; zero is a measured count.
-Voices interprets the active state only for `LoadState=loaded` or `not-found`. A missing unit file does not erase
-the manager's runtime state: a `not-found` unit can still be active or failed. A mask at the install path is a
-symbolic link to `/dev/null`, not a missing file. Voices leaves it in place and names
-`systemctl --user unmask voices.service`. In status and doctor, `unit_file.installed` means the install entry
-itself is a regular file owned by this user. `unit_file.problem` describes an obstruction or inspection error,
-otherwise it is `null`. Even a link to a working unit is not an installation: Voices neither reads its target's
-public origin nor manages that unit through the link. The manager and listener can still report a running service.
+On Spark, `voices --json service status` returns the status directly (`service` in doctor). It reads systemd,
+the listener, unit origin, grant, settlement and linger state without running `gpu-slot`. Its `listener`
+reports URL, reachability, version and any problem, not source or roots.
+For a stopped or failed unit, `stopped` distinguishes GPU given back (`given_back: true`, noting any leftover record)
+from grant kept (`given_back: false`, with `grant`, `reason` and `recover` command).
+A null `stopped` gives no verdict. No recorded grant is not evidence that a loaded worker handed one back
+or that the GPU host restored a displaced workload.
+
+- `systemd.restarts`: zero is measured; `null` means no valid count. Only `loaded` and `not-found`
+  load states allow interpretation of the active state. Even `not-found` can be active or failed.
+- `unit_file.installed` means this user's regular file at the install path. `unit_file.problem` names
+  an obstruction or inspection failure. Voices doesn't follow links, even to a working unit. It leaves
+  a mask (link to `/dev/null`) in place and names `systemctl --user unmask voices.service`.
 
 | State | Meaning |
 | --- | --- |
@@ -117,11 +154,13 @@ as a comment above it (`tests/test_unit_text.py` pins the exact text).
 
 ## Public origin
 
-`voices service install --public-origin https://studio.example.com` adds `--public-origin <origin>` to `ExecStart` so
-the Studio admits that one proxied `https://` origin while still binding only `127.0.0.1:8765`. Only one exact
-literal-safe `https://` origin is accepted (`invalid_input` exit `2` on `install`, exit `78` on `serve`). Stop the
-service before reinstalling to change or remove `--public-origin`. `status` and `doctor` report both
-`public_origin.admitted` and `public_origin.unit`.
+`--public-origin https://studio.example.com` allows one exact literal-safe HTTPS origin in addition to
+loopback (invalid: `install` exit 2, `serve` exit 78). The bind stays `127.0.0.1:8765`. This option does **not**
+publish Studio, create a proxy, authenticate users or grant access. The host controls those separately.
+
+Compare the intended origin with `public_origin.unit` (install file) and `public_origin.admitted` (listener)
+in status or Spark doctor. With no answer, `admitted: null` says nothing about configuration.
+**Omitting the flag on reinstall removes the setting.** Follow [host maintenance](#host-maintenance).
 
 ## Commands
 
@@ -139,9 +178,8 @@ All refuse on a Mac with `wrong_home` (exit `2`; `serve` exits `78`).
   A missing or invalid count at that point means startup **could not be confirmed**: the command reports the
   observed status and exits `5`, but the service may already be running with a GPU grant. Check
   `voices service status`. A `Type=notify` failure reports the unit's status text when available.
-- `voices service stop`: stop the unit (triggering `ExecStopPost` settlement) and report status. Both `start` and
-  `stop` require this user's regular unit file. Check `voices service status` before installing: systemd
-  may still be running the service.
+- `voices service stop`: immediate [stop](#stop) and status, not a drain. Both `start` and `stop` require
+  this user's regular unit file. Follow [host maintenance](#host-maintenance), including before uninstall.
 - `voices service status`: read unit, listener, origin, grant/stopped state and linger status.
 - `voices service settle [--within 25] [--after-stop]`: operator settle refuses while the service holds `model.lock`
   (`service_running`, exit `2`) and exits `5` (`grant_unsettled`) if kept; `--after-stop` is the unit's `ExecStopPost`
@@ -157,7 +195,9 @@ All refuse on a Mac with `wrong_home` (exit `2`; `serve` exits `78`).
   -p ActiveState`. Only `not-found` and `inactive` with no grant or held lock means nothing to remove. A no-op
   uninstall creates neither the state directory nor a lock file. For a stopped service's recorded grant, use
   `voices service settle`; never delete its record by hand.
-- `voices release`: ask the running service to release the GPU once idle (`service_not_running`, exit `3` if stopped).
+- `voices release`: request GPU return once idle instead of waiting out the [quiet period](spark-lane.md)
+  (if busy, after the queue empties; `service_not_running`, exit 3 if stopped). It doesn't stop Studio,
+  drain requests, cancel jobs or confirm return.
 
 ## Doctor
 

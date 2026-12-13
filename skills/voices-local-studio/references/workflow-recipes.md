@@ -5,7 +5,10 @@
 Use for a new performance. To replay or keep a reading the user already heard,
 find the [original take](state-and-recovery.md#runtime-state-contract) instead.
 
-Sequence: run `voices --json doctor`, inspect saved voices with `voices --json list` (filtered by `--language`, `--source` or `--query`), resolve a suitable existing voice with `voices --json resolve`, read its reference line with `voices --json show <voice_id>`, then use `voices say "<text>" --voice <voice_id>` for local playback on a Mac or `voices --json render <voice_id>` for a saved artifact on either home (a DGX Spark has no speakers and refuses `say`: render, and the operator downloads the WAV or speaks the line in the Studio). [Direct local playback](operator-recipes.md#direct-local-playback) has the exact commands. If none fits, surface the actual choice: use the closest available voice or create a new reusable one. An empty library requires creation before speech, not silent permission to create. Return transcript, voice id, and output path when a file is rendered.
+After the [reader check](../SKILL.md#find-the-right-home), use
+[Direct local playback](operator-recipes.md#direct-local-playback) to find and hear a suitable saved voice.
+If none fits, offer the closest match or ask about creation. An empty library isn't permission to create a
+voice. For a render, return the text, voice id and both verified paths.
 
 ## Design one voice
 
@@ -17,7 +20,7 @@ Sequence: settle who speaks, to whom, where it will be heard and in which langua
 
 Use when the requested outcome includes creating several distinct new voices, not merely comparing existing ones.
 
-Sequence: write one JSONL row per voice, each with its own speaker, listener or situation and its own reference line, as [Several voices](voice-design-best-practices.md#several-voices) describes; audit the rows; read `voices --json design-batch <pack> --dry-run`; run `voices design-batch`; then listen to the set side by side.
+Sequence: write one JSONL row per voice, each with its own speaker, listener or situation and its own reference line, as [Several voices](voice-design-best-practices.md#several-voices) describes; audit the rows; check `text` and `save` on every row of `voices --json design-batch <pack> --dry-run` (exit 0 can hide missing lines); run `voices design-batch`; then listen to the set side by side.
 
 ## Choose an existing voice, design, clone or record
 
@@ -54,7 +57,9 @@ Use `record` when:
 - there is no prepared audio file yet
 - you still want the saved result to become a normal reusable clone voice
 
-For `record` and transcript-assisted clone work, capture or upload audio, play the take, inspect the STT draft, accept/retry/edit/replay, and save only after the operator approves audio and transcript. Use `clone review` plus `clone save` for imported audio and, on a Mac, `record plan` before interactive microphone capture; on DGX Spark `record` and `record plan` refuse, and the operator records in the Studio's **Record live**.
+For permitted speaker audio use the [review path for that take](record-and-clone-workflow.md).
+Mac `record` is interactive; `clone review` writes a handoff. Spark has no mic or speakers.
+The browser's **Record live** and **Clone file** are independent review flows.
 
 ## Use `say` vs `render`
 
@@ -82,8 +87,5 @@ Use the UI when:
 
 The UI is helpful for browse-and-compare loops. The CLI remains canonical for controlled generation and scripting.
 
-Studio lifecycle:
-
-- on a Mac, start with `voices ui` on the desired port; it listens only on `127.0.0.1`, the terminal session that launched it owns the process, and an occupied port means stopping the owning process or choosing another port
-- on DGX Spark, `voices.service` serves the Studio on `127.0.0.1:8765` and `voices ui` refuses: check it with `voices --json service status`, start it with `voices service start` and stop it with `voices service stop`
-- do not invent `ui status`, `ui stop`, runtime lock files, or `/api/health` checks; the current product does not expose them
+Use the [Studio and service lifecycle](state-and-recovery.md#studio-and-spark-service-lifecycle)
+for launch, listener identity and authorized maintenance. A ready Spark needs no restart.

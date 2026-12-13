@@ -30,9 +30,10 @@ replaces it. A guidance update alone is no reason to reinstall the runtime.
 
 **Before replacing a CLI**, resolve `command -v voices` and its receipt.
 Check active consumers: integrations may pin `runtime.source_sha256` and
-reject a changed runtime. Stop a running Studio before an authorized
-replacement: in its owning terminal on a Mac, with `voices service stop` on
-a DGX Spark.
+reject a changed runtime. For an authorized replacement coordinate quiet first:
+stop your Mac Studio in its owning terminal; on Spark follow
+[host maintenance](../docs/spark-service.md#host-maintenance) through the
+post-stop checks **before** replacement. Stop doesn't drain work.
 
 For a prebuilt wheel, install that exact wheel with its matching exported
 runtime constraints; Node/pnpm and a checkout are not runtime dependencies.
@@ -67,15 +68,12 @@ lets every source edit reach consumers at once.
 
 The web build precedes Python sync because Hatch force-includes `web/dist`
 even for editable installation. No CLI installer downloads model weights or
-installs an agent skill. On a DGX Spark, follow
-[first setup](../README.md#first-saved-result) for a new runtime. Before
-replacing a Spark service, check its public origin: omitting
-`--public-origin` from `voices service install` removes it. Reinstall the
-unit with the intended setting, then run `voices service start`; a service
-left on old source answers
-`service_version_mismatch`. On a DGX Spark, run
-`voices service uninstall` before removing the command, so no unit names a
-missing `voices`. `uv tool uninstall voices` removes the tool environment, not
+installs an agent skill. For a new Spark host see
+[first install](../docs/spark-service.md#first-install).
+After authorized replacement, complete the maintenance checks above, including
+the intended origin and the running listener's source. For removal, follow
+the same precautions. On Spark verify `voices service uninstall` before removing
+the command it names. `uv tool uninstall voices` removes the tool environment, not
 the library, model checkpoints, outputs, review files or separately installed
 agent guidance. Do not delete those user assets as uninstall cleanup.
 
@@ -163,8 +161,8 @@ uv run python devtools/export_public.py --kind plugin --output .tmp/voices-plugi
 
 The exporter reads regular blobs from HEAD and the committed exact-file
 inventory `devtools/public-source-files.txt`. Uncommitted/untracked changes,
-history, recovery stores, state, audio, model weights and historical
-`docs/releases/` records cannot enter through a directory sweep. Only the
+history, recovery stores, state, audio, model weights and release records
+cannot enter through a directory sweep. Only the
 reviewed Voices SVG and its PNG logo are admitted as visual assets. Additions
 require an intentional inventory edit. Archives have fixed ordering, modes and timestamps;
 repeated exports of one commit are byte-identical and never overwrite a path.

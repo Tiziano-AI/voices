@@ -1,38 +1,49 @@
 # Existing-audio inference
 
-Audio-only transcription and supplied-text alignment leave source files untouched
-and start neither capture nor playback. They save no voice, clone candidate,
-review handoff, audio output or transcript file. On Apple Silicon Macs they run
-through MLX using the standard shared Hugging Face cache and serialized MLX
-runtime; on a DGX Spark they run through `voices.service`'s isolated CUDA worker
-using pinned offline checkpoints ([Spark engine](spark-engine.md)).
+`transcribe` recognizes speech from audio alone; `align` estimates timings for supplied words. Neither
+changes the source, captures or plays audio, saves a library voice or publishes a review or render.
+Mac CLI uses serialized MLX and may populate the shared model cache. Spark sends the input to
+`voices.service` for offline inference in its [CUDA worker](spark-engine.md); decoded input goes into
+the job for processing and the result is subject to [job retention](studio-jobs.md#kept-takes).
 
 ## Capture and review
 
-After any non-design ingress produces an audio file, both the CLI and the browser studio must call the same post-capture review owner: `voices.workflow.clone_voice`.
+Only use audio the operator may clone. Check the actual take and transcript together before saving a
+clone. A supplied transcript skips ASR; otherwise ASR drafts one. The paths in `voices.workflow.clone_voice`
+share the saved voice format, not a single handoff:
 
-- `review_policy="import"` covers imported clone audio and does not enforce an extra minimum duration
-- `review_policy="record_guided"` covers guided recording and reuses the same transcript-review and save path without an extra minimum
-- `review_policy="record_free"` covers free recording and enforces the product minimum before transcript review is allowed
-- the only legal persistence step after review is `clone_reference_voice`, so `record` and `clone` save the same persisted voice kind
-- a browser review is a [job](studio-jobs.md#kept-takes) whose take saves as a voice at most once. The save runs under the take lock and is recorded in the review's stage with its request's digest, so concurrent or repeated saves return the same voice, a different save is refused, and a failed save can be retried, after a Studio restart too
+- **Mac `record`** captures a temporary WAV. Choose `play` to hear it; `retry` records again. After approval
+  `clone_reference_voice` saves the clone. `record plan` only describes capture. Spark CLI refuses both.
+- **CLI import, either home:** `clone review` writes a new JSON file and a sibling 24 kHz mono WAV.
+  Mac normalizes the source at 24 kHz and, if drafting, reads it separately at 16 kHz. This is **not**
+  the original-file rehash check below. On Spark a review job supplies the normalized take.
+  Listen to the WAV named by `audio_path` and correct `transcript` in the JSON as needed.
+  `clone save` reads **that WAV**, not the original import; there's no WAV digest in the handoff or further
+  approval prompt. Don't swap files. Mac uses `clone_reference_voice`; Spark uploads the reviewed WAV to
+  `/api/clone/save-file` (`clone_take_voice`), not a save by review job id.
+- **Browser, either home:** **Clone file** and **Record live** upload to the serving host for a
+  [separate review job](studio-jobs.md#kept-takes). Play the retained take (**Play source** or **Play take**).
+  **Save clone** or **Save recording** names `review_job_id`; `prepare_clone_take` uses that take, not a
+  local path. This flow doesn't play or approve a CLI handoff. If recording review fails, the open panel
+  can retry or download the capture before reset or close.
+
+`record_free` requires at least 3 s before review. `record_guided` and `import` add no such minimum.
 
 ### Browser uploads
 
 Studio clone/record audio, prompt packs and the files a DGX Spark's commands send are bounded before any workflow
 runs:
 
-- the listener counts body bytes as they arrive, before multipart parsing: `config.MAX_UPLOAD_BYTES` (100 MiB) for the file plus 1 MiB for fields. A declared length past that is refused before any byte is read, and so is the first byte past it or past the declared length; oversize is 413 `RequestTooLarge` in the browser envelope. One file and at most five fields of 64 KiB
+- The listener caps the request at 100 MiB (`config.MAX_UPLOAD_BYTES`) plus 1 MiB for form overhead. It refuses an oversized declared length or bytes beyond either the cap or the declared length (413 `RequestTooLarge`). The file itself is limited to 100 MiB.
+- One file per request. Parser limits for non-file fields: review 6, clone file save 5, prompt pack and transcribe 3 each (64 KiB per field); align 4 (256 KiB per field).
 - at most `config.MAX_CONCURRENT_UPLOADS` (2) uploads run at once, and each first reserves its worst case in `config.MAX_UPLOAD_SPOOL_BYTES` (256 MiB): twice its declared length (its cap when it declares none) for the parser's copy and the attempt copy, plus the largest normalized WAV for audio. An upload that finds no slot or no room is refused unread with 429 `UploadBusy` and can be retried when others finish; the budget always holds one full upload
 - the parser's copy stays in memory up to 1 MiB, then moves to an unnamed file in the system temporary folder, because Starlette gives its upload files no folder choice; it disappears when closed or when the studio process ends, and its bytes count in the budget above
 - each upload is copied into its own attempt folder inside the studio process's private, lock-held temporary folder, which its request removes when it ends, whether the decoded take was queued for review, failed, or the browser left; reservation and folder last only for the request, and only the decoded WAV joins the review job. A starting studio removes the folders of studios whose process is gone, never a live studio's uploads
 - audio decodes in a CPU FFmpeg child that reads only the local file through approved containers (WAV, AIFF, CAF, MP3, FLAC, Ogg, WebM, MP4/M4A, ADTS AAC) and decoders, is killed after `config.UPLOAD_DECODE_TIMEOUT_SECONDS` (60 s) and, from the moment it exists, ended and reaped on every way out of its call (its diagnostics reader failing to start included), keeps 2 KiB of diagnostics, and is refused beyond `config.MAX_UPLOAD_AUDIO_SECONDS` (600 s) or with no samples
-- review, transcription and save read only the resulting 24 kHz mono 16-bit WAV, never the uploaded bytes
+- Clone uploads decode to a 24 kHz mono 16-bit take. ASR drafts from that take at 16 kHz. Transcription and alignment uploads decode directly to a 16 kHz mono 16-bit WAV.
 
-On a Mac, CLI `clone review --audio`, `transcribe` and `align` read the operator's own file without these upload
-limits. On a DGX Spark they send it to the service under them ([Spark CLI](spark-cli.md)); there `transcribe` and
-`align` read the 16 kHz mono 16-bit WAV the upload decodes to, and an alignment's text is one part of at most
-256 KiB.
+Mac CLI file reads don't use these upload limits. Spark CLI sends file contents, never a path for the service
+to open ([Spark CLI](spark-cli.md)).
 
 ## Audio-only transcription
 
@@ -53,19 +64,18 @@ the transcript. Spark generation records worker-source/CUDA identity, not a Mac
 MLX runtime; no supplied transcript is sent to ASR.
 
 JSON returns `transcript`, normalized `language`, `model_id`, `model_revision`,
-`runtime` and `audio`. The audio object contains the absolute original `path`
-and `sha256`, plus `normalized_sha256`, `normalized_dtype="<f4"`, `channels=1`,
-`sample_rate=16000`, `duration_seconds`, and
-`waveform_basis="ffmpeg-normalized-mono-pcm16-to-float32"`. Runtime identity is
-observed before inference, using the same contract as doctor, render and align.
+`runtime` and `audio`. CLI audio identity includes the resolved `path` and original `sha256`,
+`normalized_sha256`, `normalized_dtype="<f4"`, `channels=1`, `sample_rate=16000`, `duration_seconds` and
+`waveform_basis="ffmpeg-normalized-mono-pcm16-to-float32"`. The CLI checks the WAV container, not just
+the extension.
 
-The actual WAV container is checked before normalization; the extension alone
-does not establish its type. FFmpeg normalizes in memory, and the original
-file hash is checked again before inference. Changed source bytes fail closed.
-On a Mac the `mlx_stt` adapter loads the snapshot and recognizes under
-`serialized_mlx_runtime()`; on a DGX Spark the service's worker recognizes with
-its pinned ASR checkpoint ([Spark engine](spark-engine.md)). There is no other
-ASR path.
+For both `transcribe` and `align`:
+
+- **Mac CLI** hashes the original file before and after FFmpeg normalization. If the hashes differ it
+  refuses inference. The MLX adapters run under `serialized_mlx_runtime()`.
+- **Spark CLI** sends the bytes it read. The service hashes the actual upload, checks the decoded WAV's
+  digest on use and returns the original basename in the job. The CLI substitutes the caller's resolved
+  path in its result. The service doesn't reopen or rehash that path.
 
 An ASR transcript is independent recognition evidence, not a verdict on
 pronunciation, delivery or listening quality. No supplied-text alignment or
@@ -103,12 +113,6 @@ Both commands emit the standard `error.code/message/exit_code` envelope in
 global `--json` mode; stdout contains exactly one JSON document. Invalid input
 fails before model loading; malformed inference results are `generation`
 errors. Missing local dependencies report `missing_dependency`; undecodable or
-empty audio reports `audio_conversion`. A failed command has no library or
-output mutation to reconcile; on a Mac a model snapshot may have entered the
-shared cache. Retrying after correcting the reported input/setup replays no
-application effect and never overwrites the source file. On a DGX Spark a
-submit whose answer was lost is sent again under the command's own client key,
-so the service never queues it twice; after 120 s without the service the
-command ends with `service_not_running`: it names `voices jobs wait <id>` for a
-job it was following, or says the job may have been queued when the submit's
-own answer was lost ([Spark CLI](spark-cli.md#waiting-for-a-job)).
+empty audio reports `audio_conversion`. If a Spark reply is lost, the command may already have queued or
+completed a job. [Recover by identity](spark-cli.md#waiting-for-a-job); a new invocation isn't a retry under
+the original key.

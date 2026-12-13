@@ -15,7 +15,7 @@ or fails capture before synthesis. This does not promise transactions for
 arbitrary external in-place writers. HTTP reference audition returns captured
 bytes too, never a validated path reopened later.
 
-Base synthesis decodes bytes under `serialized_mlx_runtime()` through
+On Mac, Base synthesis decodes bytes under `serialized_mlx_runtime()` through
 `audio_io.read(BytesIO(...), dtype="float32", sample_rate=runtime.sample_rate,
 nchannels=1)` and passes an MLX float32 array. It exhausts generation and
 post-yield cleanup under the same lock.
@@ -60,8 +60,9 @@ before inference. A mismatch fails that voice's stage with `input_conflict` and
 a refresh instruction, not silent replacement; other stages still run, one
 ordered stage per requested voice. Malformed requests are refused whole and
 queue nothing. Reference-read I/O failures fail their stage with
-`invalid_voice_entry` the same way. A take stays in the job store, so a lost
-response or a Studio restart does not lose it while the page follows its job.
+`invalid_voice_entry` the same way. An open page can follow a retained job across a restart.
+[Temporary takes](studio-jobs.md#kept-takes) can expire or be evicted early,
+even with a page open.
 
 The browser submits its exact trimmed text; the server returns its effective
 normalized text. Conservative non-reuse when their normalization differs is
@@ -84,7 +85,7 @@ status.
 
 `usePerformanceSession` owns stage preview/compare/export occurrences. Stage and
 board retain original clips and successful download links across input edits.
-Noncurrent clips remain playable and explicitly saveable as their original
+While retained, noncurrent clips are playable and saveable as their original
 performance, with original text and a reason they are not current. Remove/Clear
 cannot discard a card while saving. Export always names its original job and
 stage; a take the Studio no longer keeps fails without replacement synthesis. No persistent browser journal
@@ -113,7 +114,8 @@ or export nor read one back. `voices.edge.local_admission` holds the rules.
   origin, as a browser serializes it; any other value refuses to start. On
   its `Host`, `Origin` must equal it when present, and every method but GET
   and HEAD needs it; a missing or `null` `Origin` never falls back to the
-  local rule. Unset, that `Host` is refused.
+  local rule. Unset, that `Host` is refused. This check neither publishes Studio
+  nor authenticates users.
 - **Private reads.** Every `/api` route refuses a `Sec-Fetch-Site` other than
   `same-origin` or `none` before lookup, `HEAD` and `Range` included.
   `same-site` is refused too, because another port on 127.0.0.1 or a sibling

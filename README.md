@@ -3,9 +3,9 @@
 # Voices
 
 Create reusable voices, try real lines, and keep the performance you like.
-Voices runs on Apple Silicon Mac (MLX + `voices ui`) or DGX Spark (isolated CUDA
-engine + `voices.service` over `gpu-slot`). Both offer the same CLI and browser
-studio. Each machine keeps its own voice library, jobs and outputs.
+Run on Apple Silicon Mac (MLX) or DGX Spark (isolated CUDA worker over
+`gpu-slot`). Each host runs inference and keeps its library, jobs and outputs.
+Studio plays and records on the browser device; uploads go to the host.
 
 Design a synthetic voice or import a recording you have permission to use.
 Saved voices are reference audio and transcripts, not trained models. Speech
@@ -33,14 +33,16 @@ take. No changes to Studio controls or speech generation.
 
 Model snapshots need disk space and free unified memory; no minimum-memory
 configuration has been qualified. Inference stays local, with no cloud fallback.
-Models use pinned, immutable revisions under their own licenses. A Mac reads the
-shared Hugging Face cache and downloads a missing model on first use; a Spark
-reads DGX's hub offline and fetches only with `voices model fetch --download`.
+Models use pinned revisions under their own licenses. A Mac may download missing
+models into the shared Hugging Face cache on first use. Spark reads DGX's hub
+offline; fetching requires `voices model fetch --download`.
 
 ## Setup
 
-For agents or DGX Spark, use the [installed CLI](devtools/README.md#repository-and-global-command).
-The following sets up `uv run voices` in a source checkout only:
+Already installed? Go to [first use](#first-saved-result). Agents and Spark
+use the [installed CLI](devtools/README.md#repository-and-global-command).
+For a new Spark, see [provisioning](docs/spark-service.md#first-install).
+For development in a Mac checkout only:
 
 ```bash
 git clone https://github.com/Tiziano-AI/voices.git
@@ -56,51 +58,54 @@ A prebuilt wheel needs neither Node nor pnpm.
 
 ## First saved result
 
-Check setup, then start the studio on your machine. With an installed CLI,
-use `voices` instead of `uv run voices` throughout.
+With the installed CLI, use `voices` instead of `uv run voices` throughout.
+Check the intended host, library and output paths before creating anything.
+
+**Mac.** Use the open Studio for that library and output folder, or check
+`uv run voices --json doctor` and start `uv run voices ui` there.
+
+**Spark.** Check the installed command and service on the chosen host:
 
 ```bash
-# Apple Silicon Mac, source checkout
-uv run voices --json doctor
-uv run voices ui
-```
-
-```bash
-# DGX Spark, installed CLI; then open http://127.0.0.1:8765 (or tunnel it)
+command -v voices
 voices --json doctor
-voices engine install --wheelhouse DIR --python PATH  # CPython 3.14.9
-voices model fetch --download
-voices service install
-voices service start
+voices --json service status
 ```
 
-Doctor checks setup without loading a model (on a Spark, its `refusals` name
-what [the service lacks](docs/spark-engine.md)). In the studio:
+With `home: "spark"`, no `refusals` and the [intended service](docs/spark-service.md#status)
+`serving`, open Studio at its authorized address (on-host: `http://127.0.0.1:8765`).
+Refer problems to the host operator. Don't reinstall, download or restart to open Studio.
 
-1. Choose **Design**, say who speaks and to whom, and give a typical line.
-2. Save the voice, enter a line you want to use, and preview it.
-3. Listen, then choose **Save preview** to keep that exact WAV and JSON sidecar.
+**In either Studio:**
 
-Stop Mac Studio with Ctrl-C, or Spark with `voices service stop`; both keep
-queued work and unsaved takes for a day. Voices live under `~/.voices`; exports
-go to `./outputs` (Mac) or `~/.local/share/voices/outputs` (Spark).
+1. In **Design**, name the voice, choose its language and describe the
+   speaker in English. Give a typical line in the spoken language.
+   **Create voice** saves the reference before you hear it.
+2. Enter a real line and choose **Play preview**.
+3. Like that take? **Save preview** while it's still available. Check
+   **Download WAV** and **Download JSON** for the clip and its provenance.
+   Downloads are copies; the pair stays on the serving host.
 
-For the same path in the terminal, preview with `--dry-run`, then create the
-voice and render a line:
+Alternatively, in the Mac checkout, check the plan (no audio), then create
+a voice and render a new performance:
 
 ```bash
 voice=(--id bike_mechanic --name "Bike Mechanic" --language English
   --instruct "A bike mechanic in his thirties talking a beginner through a repair. Mid-low, easy and practical; he says each step, then waits."
   --text "Spin the back wheel. If it rubs once each turn, the rim is bent, not the brake.")
-uv run voices design "${voice[@]}" --dry-run
+uv run voices --json design "${voice[@]}" --dry-run
+```
+
+If `save` is `create` and the plan matches your intent, in the same shell:
+
+```bash
 uv run voices design "${voice[@]}" &&
   uv run voices --json render bike_mechanic "Loosen the bolt half a turn, then try again." &&
   uv run voices --json outputs list --voice bike_mechanic
 ```
 
-CLI `render` generates a new performance; it does not recover a studio preview.
-Installation starts no inference or microphone capture. Removing the CLI or
-plugin preserves your voice library, renders, reviews and model cache.
+Installation starts no inference or capture. Removing the CLI or plugin
+preserves the library, renders, reviews and model cache.
 
 ## Agent plugin
 
@@ -119,12 +124,10 @@ uv run voices ui
 uv run voices ui --library ~/.voices --port 9901 --no-open
 ```
 
-The studio shares CLI workflows and storage and listens only on `127.0.0.1`
-(also as `localhost`). Stop it in the terminal that launched it.
-Missing bundle assets need a UI rebuild or wheel reinstall; launch does not
-build them. `--public-origin https://HOST` admits one proxied hostname
-([admission](ARCH.md#local-http-contracts)). A DGX Spark refuses `ui`: its
-[service](docs/spark-service.md) serves the studio.
+Stop your Mac Studio with Ctrl-C in its terminal. A missing bundle needs
+a rebuild or wheel reinstall. `--public-origin https://HOST` adds an allowed
+[origin](ARCH.md#local-http-contracts), not publication or authentication.
+Spark refuses `ui`; its [service](docs/spark-service.md) serves Studio.
 
 ### JSON mode
 
@@ -154,8 +157,8 @@ uv run voices --json doctor
 ```
 
 - reports the library path and voice count, output root, studio bundle and FFmpeg
-- reports `home`, `auth_required: false`, runtime identity (executable, source SHA-256, selected dependency versions) and library precedence
-- models: a Mac's cache and pinned IDs/revisions; a Spark's checkpoints in DGX's hub, speech engine, service and `refusals`
+- reports `home`, `auth_required: false`, CLI runtime (executable, source digest, packages) and library precedence
+- reports pins, not an inference test. Spark adds engine, hub, service and `refusals`. [Check the listener](docs/spark-service.md#status) separately.
 - exits with the library-integrity error if the saved voice library contains invalid entries
 
 ### `languages`
@@ -191,19 +194,19 @@ uv run voices design \
 Create multiple design voices from a prompt pack.
 
 ```bash
-uv run voices design-batch examples/prompts/basic.jsonl --dry-run
-uv run voices design-batch examples/prompts/basic.jsonl
+uv run voices --json design-batch examples/prompts/basic.jsonl --dry-run
 ```
 
 - Supported prompt files: `.jsonl` and `.txt`
 - `.txt` prompt files require `--text` as the reference line every row shares
 - Comment lines starting with `#` are ignored in `.txt` prompt files
-- `--dry-run` previews each voice and its `save` without generating
-- `--overwrite` replaces existing saved voices with matching ids
+- Check each `text` and `save` in `--json` dry-run output. A missing line can pass the preview but fail at generation.
+- When ready to save the batch, omit `--dry-run`. `--overwrite` replaces voices with matching ids.
 
 ### `clone review` and `clone save`
 
-Import a reference voice from audio plus transcript in two explicit phases.
+Use audio you may clone and fresh paths for the review JSON and sibling WAV.
+Omit `--transcript` for an ASR draft.
 
 ```bash
 uv run voices --json clone review \
@@ -213,8 +216,12 @@ uv run voices --json clone review \
   --review-out ./matteo-review.json
 ```
 
-Listen to the normalized WAV and check the review JSON's `transcript` against
-it. Correct the draft if needed, then save the approved reference:
+Listen to the 24 kHz mono WAV named by `audio_path` in the review file.
+Correct `transcript` against it; don't replace the WAV. Save reads this pair,
+not the import. Studio's **Clone file** is a separate review. On Spark
+arrange authorized playback of the reviewed WAV elsewhere. [How reviews differ](docs/audio-inference.md#capture-and-review).
+
+Only after approval of the take and transcript (save won't prompt):
 
 ```bash
 uv run voices --json clone save \
@@ -223,28 +230,24 @@ uv run voices --json clone save \
   --name "Matteo"
 ```
 
-- `--transcript` seeds the review draft when you already have a correct transcript; when omitted, local STT creates the draft
-- `clone review` writes the draft and a normalized WAV sibling; `clone save` does not add another transcript-approval prompt
-- `clone save --overwrite` replaces an existing saved voice at the same id
+`--overwrite` replaces an existing voice at that id.
 
 ### `record`
 
-Record a reference voice from your microphone and save it as a clone voice.
+On Mac, plan microphone capture without recording:
 
 ```bash
-uv run voices record --language English
-uv run voices record --mode free --language Italian
-uv run voices record --mode guided --script "Your custom line here." --language English
 uv run voices --json record plan --mode guided --language English
 ```
 
-- `record` is the easiest way into the clone workflow; on success the voice is already in your library
-- `guided` mode uses a curated per-language script and auto-stops after `30s`
-- `free` mode records until you stop it and enforces a minimum usable duration
-- both modes play the captured take, run STT and show the transcript so you can `accept`, `retry`, `edit` or `play` before save
-- `--name` must be non-empty after trimming; with `--overwrite` and no `--id`, `record` overwrites the slug derived from the approved name instead of adding a suffixed id
-- `record plan` reports the guided script, target duration, free-mode minimum, and stop rule without using the microphone
-- a Spark refuses both (no microphone): use the studio's **Record live**, or `clone review --audio`
+Check the script (`--script` overrides it) and 30 s window, or use
+`--mode free` (Enter to stop, minimum 3 s). With permission to record and
+clone, when ready run `uv run voices record` with the same options, no JSON.
+Choose `play` to hear the temporary take. `retry` records again; `edit` or
+`accept` approves the transcript. Finishing saves a clone. With `--overwrite`
+and no `--id`, the name's slug can replace an existing voice.
+
+Spark refuses both commands. Use Studio's **Record live** instead.
 
 ### `say`
 
@@ -257,7 +260,7 @@ uv run voices say "Top of the shop, ninety." --voice bingo_caller
 - without `--voice`, `say` uses the most recently created voice
 - an empty library needs a voice from `design`, `clone review`/`clone save` or `record` first
 - text must be non-empty after trimming
-- `say` plays and saves nothing
+- `say` plays a temporary WAV, not a saved output pair
 
 ### `render`
 
@@ -270,26 +273,24 @@ uv run voices render bingo_caller --text-file ./line.txt --play
 
 - `--text-file` reads render text from a file instead of a positional argument
 - `--out-dir` chooses a Mac's output root (default `./outputs`); a Spark saves only to its service's outputs
-- `--play` plays the rendered WAV after saving it (a Spark refuses)
+- Mac `--play` runs after saving; check the pair even if playback fails. Spark refuses playback.
 - `--model-revision` selects a full 40-hex Base revision, by default the home's pin; a Spark accepts only its pin
 - schema-v2 sidecars keep `base_model_revision` and generation-time `runtime`; older ones leave them unknown, never reconstructed
 
 ### `transcribe` and `align`
 
-Audio-only `transcribe` recognizes existing WAV; `align` estimates supplied-word
-times without verifying speech. See [commands, immutable revisions, JSON and
-limits](docs/audio-inference.md). Neither captures, plays or saves audio.
+`transcribe` recognizes speech from WAV alone; `align` estimates times for
+supplied words without verifying speech. Neither publishes a render or voice.
+Spark keeps job data. See [commands, pins and audio identity](docs/audio-inference.md).
 
 ### `service`, `serve`, `release`, `jobs`, `model fetch`, `engine install`, `edge get`
 
-On a DGX Spark, `voices service install|start|stop|status|settle|uninstall`
-manages `voices.service`, which runs `voices serve`; `voices release` lets an
-idle GPU go; `voices engine install` builds the locked [speech engine](docs/spark-engine.md).
-`voices model fetch [--download]` checks or completes pinned checkpoints on
-either home; `voices jobs show|wait|cancel <id>` follows jobs on the Spark
-[service](docs/spark-service.md) or Mac Studio (`--port`), and read-only
-`voices --json edge get /api/service` probes either. Spark library, outputs
-and inference commands are [service clients](docs/spark-cli.md).
+On Spark [service management](docs/spark-service.md#host-maintenance) and [engine setup](docs/spark-engine.md)
+belong to the host operator. `voices release` requests idle GPU return, not
+shutdown. Stop doesn't drain requests or jobs. `voices model fetch` checks
+pins; `--download` needs separate download authority.
+For `jobs show`, `wait`, `cancel` and recovering a lost reply **without
+resubmitting**, see [Spark CLI](docs/spark-cli.md#waiting-for-a-job).
 
 ### `list`, `resolve`, `show`, `outputs`, and `delete`
 
@@ -304,19 +305,12 @@ uv run voices outputs list --voice bingo_caller
 uv run voices outputs show bingo_caller 20260408T120000Z__line.json
 ```
 
-Preview a deletion before confirming it:
-
-```bash
-uv run voices delete bingo_caller --dry-run
-uv run voices delete bingo_caller --yes
-```
-
 - `list` shows `id`, `lang`, `source` and wrapped `desc`, filtered by `--language`, `--source`, `--query`, `--limit`
 - `resolve` returns one exact or unambiguous saved `voice_id`
 - `show` prints the full persisted metadata plus derived `description` and `source_kind`
 - `outputs list` reads persisted render sidecars under `<output root>/<voice_id>/`
-- `outputs show` takes a WAV or sidecar file name and returns its metadata and paths
-- `delete --dry-run` previews without removing files; `--yes` skips the confirmation
+- `outputs show` checks the sidecar and WAV path, not the sound or a digest of the WAV
+- Preview with `uv run voices delete bingo_caller --dry-run`. Only for a confirmed deletion, replace `--dry-run` with `--yes`.
 
 ## Bundled browser studio
 
@@ -324,10 +318,10 @@ The studio opens with a creation path when your library is empty. With saved
 voices, choose a reference, enter a line and audition it; use the Audition Board
 to compare the same line across voices and retain individual performances.
 
-- **Design**, **Clone file** and **Record live** share the CLI's voice library.
-- **Save preview**, **Save clip** and **Save compared clips** keep the WAVs you
-  heard and their original provenance. Retrying a save reuses its output pair;
-  a take no longer kept fails rather than being synthesized again.
+- **Save preview**, **Save clip** and **Save compared clips** keep the exact
+  WAVs and provenance. A repeat save reports the original result, not a fresh
+  file check. [Temporary takes](docs/studio-jobs.md#kept-takes) can expire or
+  be evicted early; Voices won't synthesize a replacement.
 - Editing inputs keeps earlier clips and links. **Save original clip** explicitly
   retains a performance that no longer matches the current inputs.
 - If a comparison fails for one voice, the other clips remain playable and
@@ -336,20 +330,24 @@ to compare the same line across voices and retain individual performances.
 - Removing the last saved voice keeps session clips, board cards and downloads
   accessible; select or create a voice before generating new audio.
 - **Render export** without a preview generates a new performance.
-- Queued work says why it waits and how long; **Cancel** stops it.
-- Board positions last only for the page.
+- **Cancel** requests cancellation; it cannot undo a publication.
+- Drafts and board positions belong to the page, not [durable jobs](docs/studio-jobs.md).
 
-If transcript review fails after recording, **Retry review** reuses the take and **Download take** saves its bytes; resetting/closing discards it and stops mic tracks (cannot dismiss OS permission prompts). Closing a panel or aborting a request does not undo an accepted server save; inspect the library before retrying. See [performance identity](docs/performance-identity.md) and [architecture](ARCH.md).
+For permitted audio, **Play source** or **Play take** and check the transcript
+before saving a clone. If recording review fails, **Retry review** reuses the capture. **Download
+take** before reset or close to keep a copy. Check any interrupted save
+against the library or outputs.
 
 ## Saved assets
 
-Library precedence is `--library` > `VOICES_LIBRARY` > `~/.voices`; a Spark
-refuses any library but its service's. Each voice directory holds
+Library precedence is `--library` > `VOICES_LIBRARY` > `~/.voices`. Spark
+voice commands must match the service's library. Each voice directory holds
 `reference.wav`, `reference.txt` and schema-v2 `voice.json`. Overwrite stages
 the replacement before swapping it in; missing, mismatched or symlinked assets
 fail integrity checks.
 
-Renders write `<output root>/<voice_id>/<timestamp>__<slug>.{wav,json}`.
+Renders write `<output root>/<voice_id>/<timestamp>__<slug>.{wav,json}`
+(default roots: Mac `./outputs`, Spark `~/.local/share/voices/outputs`).
 Collisions append `-2`, `-3`, and so on to both files. The sidecar names its
 matching WAV basename; writes and downloads reject symlinked or non-directory
 output owners. Unsaved studio takes are not renders.

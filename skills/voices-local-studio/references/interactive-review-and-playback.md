@@ -6,33 +6,27 @@ cannot establish how the reference sounds.
 
 ## Terminal review
 
-For interactive CLI review:
+Mac `record` offers `play` in its transcript loop. Listen to the temporary
+recording before accepting or editing the draft. `retry` records again.
 
-1. play the recorded or imported take on demand during transcript review
-2. keep transcript approval and playback in the same loop
-3. never require the operator to leave the command just to hear the take
+CLI [file import](operator-recipes.md#clone-from-an-imported-file) instead
+writes JSON and a WAV for separate review. `clone save` doesn't prompt.
 
 ## Studio review
 
-For bundled UI review:
-
-1. show playback as an explicit review step
-2. keep the audio control adjacent to the transcript review surface
-3. tell the operator to listen before approving the transcript or saving the voice
+Choose **Play take** for a recording or **Play source** for an import.
+Check the words, correct the draft if needed and get approval before
+**Save recording** or **Save clone**. This reviews the browser job's take,
+not a CLI handoff.
 
 ## Agent-harness recipe
 
-When the agent is driving `voices record` through an interactive harness on a
-Mac (a DGX Spark refuses `record`; there the operator records in the Studio):
-
-1. ask the operator for the language first
-2. show the exact guided script for that language
-3. state the precise guided duration or the free-mode stop rule
-4. start the record command only after the operator confirms readiness
-5. after capture, call out the playback option before asking for transcript approval
+For [Mac microphone capture](operator-recipes.md#interactive-record-flow-in-an-agent-harness),
+run `record plan` first. Spark refuses both CLI commands; use **Record live**
+on the browser device.
 
 ## When review fails
 
 - if STT is weak but playback is good, the operator may still edit the transcript confidently
-- if playback is poor, prefer retry over transcript polishing
-- if playback itself is unavailable, surface that as a degraded review path instead of pretending approval is normal
+- if the recording is poor, capture a better take with permission or use a better source; retrying review won't improve the audio
+- if playback is unavailable, explain what's missing; don't save an unheard reference

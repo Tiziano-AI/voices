@@ -1,65 +1,57 @@
 # Operator Recipes
 
-Resolve `command -v voices` and doctor first. All examples use the installed
-canonical CLI; another project's `uv` environment is not an integration path.
+Apply the [reader check](../SKILL.md#find-the-right-home) before commands.
+Use the installed CLI, not another project's `uv` environment.
 
 ## DGX Spark native service
 
-On a DGX Spark (`voices --json doctor` reports `"home": "spark"`), `voices.service`
-owns the library, outputs (`~/.local/share/voices/outputs`), job queue and GPU slot:
+Check `command -v voices`, `voices --json doctor` (`home: "spark"`) and
+`voices --json service status`. Use the existing ready Studio. Match the
+service's library (`--library` > `VOICES_LIBRARY` > `~/.voices`) and omit
+`--out-dir`. For refusals, mismatch or no answer, follow
+[service checks](state-and-recovery.md#studio-and-spark-service-lifecycle);
+don't install, restart or switch hosts on a hint.
 
-```bash
-voices --json doctor
-voices --json service status
-voices service start
-voices --json render <voice_id> --text-file <text-path>
-voices --json jobs show <job_id>
-voices --json release
-```
+Spark CLI refuses `say`, `render --play`, `record` and `record plan`.
+Studio doesn't list CLI renders. To hear **that** render, use its WAV at
+`/api/outputs/<voice_id>/<wav name>` on the authorized Studio address.
+Generating the same line in Studio is a different take.
 
-Check `unit_file.problem` in service status before managing the unit. Report
-an obstruction rather than replacing it: even a working link is not a Voices
-installation. The service may still be running.
+## Lost replies
 
-Library, outputs and inference commands act as loopback clients of `voices.service`.
-Leave `--library`, `VOICES_LIBRARY` and `--out-dir` unset: another library or
-outputs folder than the service's is refused (`invalid_input`). There are no
-speakers or microphone: `say`, `render --play`, `record` and `record plan` refuse
-(`device_unavailable`). Render instead: the Studio does not list CLI renders, so
-the operator downloads the WAV from the Studio's address at
-`/api/outputs/<voice_id>/<wav name>`,
-or speaks the line in the Studio. The operator records in the Studio's
-**Record live**, or uploads a recording in its **Clone file**, which also plays
-the take for approval; `clone review --audio` imports a file already on the
-Spark, whose review WAV nothing there can play.
+If a command dies or times out, **don't submit again**. A Spark
+job command can reconnect within a 120 s window under the same key; another
+invocation makes a new one. Before the submit reply the timeout can point to
+Studio's queue without giving an id or key. An empty page or
+`/api/jobs?active=true` misses finished work and never justifies resubmission.
 
-If `doctor` lists `refusals`, the service cannot start. For a missing speech
-engine or checkpoint, with the operator's installation intent,
-`voices engine install --wheelhouse <dir> --python <cpython-3.14.9>` and
-`voices model fetch --download` supply them. A command that runs a job and
-loses the service retries for 120 s under its own client key, so nothing is
-queued twice; it then ends with `service_not_running`. Read its message before
-sending anything again:
+[Check the listener and roots](state-and-recovery.md#studio-and-spark-service-lifecycle).
+For `edge get` check HTTP `status` and `body`, not just shell success. For a
+nondefault Mac Studio use `jobs … --port N` and `edge get … --base-url http://127.0.0.1:N`.
 
-- it names `voices jobs wait <id>`: the service kept that job, so follow it
-- it says a job may have been queued (the submit's own answer was lost): look
-  for it with `voices --json edge get "/api/jobs?active=true"` or in the
-  Studio's queue; the same check finds a job whose command was killed
-- it says a voice may have been saved or deleted (never resent): check with
-  `voices --json show <voice_id>`
-- it names nothing: `voices service start`
+1. With the original id use `voices --json jobs show <id>` or `voices --json jobs wait <id>`.
+2. With only a known original key use `voices --json edge get "/api/jobs?client_key=<key>"`.
+   Follow the returned id. A receipt can outlive the audio.
+3. With neither, **only if allowed to see unrelated jobs**, inspect
+   `voices --json edge get /api/jobs`. This lists retained jobs including
+   ended ones, not expired history or receipt-only evictions.
+4. `wait` exits 0 however a job ended. Check `state`, `cancel_held` and each
+   stage's `state`, `error` and result against the requested outcome. Job views
+   are records, not fresh file checks. `voices --json outputs show <voice_id> <wav>`
+   checks the sidecar and WAV path, not audio bytes. `voices --json show <voice_id>`
+   reads the current voice, which may have changed. If still ambiguous, report
+   **outcome unknown**; don't guess by text or recency.
 
-`service_control` on a reconnect means another Voices now answers on the port;
-stop and report it.
-
-Use `voices service settle` only when the service is stopped and
-`service status` reports a kept GPU grant.
+Spark CLI `clone save` and `delete` are direct writes, not jobs: check the voice,
+don't resend. Ctrl-C during a job command asks to cancel; a second interrupt
+stops following. During `jobs wait` it only stops following. Use
+`voices jobs cancel <id>` only when authorized and check the outcome.
 
 ## Direct local playback
 
 For a new reading, not a replay of a [particular take](state-and-recovery.md#runtime-state-contract):
 
-1. verify readiness with `voices --json doctor`
+1. check setup with `voices --json doctor` (not proof of playback)
 2. inspect the saved library with `voices --json list`, narrowed to the text's language and, when useful, to a source or a word from the id, name or description
 3. resolve a likely candidate with `voices --json resolve <id-or-name>` when the choice is not exact
 4. read a candidate with `voices --json show <voice_id>`: `voice.reference_text` is the line the voice was saved with, and every later line continues from it. `list` cannot tell clone voices apart, because their description is only "Imported reference voice"
@@ -77,7 +69,9 @@ voices say "<text>" --voice <voice_id>
 `source_kind`, `description` and `created_at`. `say` takes the text as its one
 positional argument and `--voice` takes a voice id, not a name. Without
 `--voice`, `say` speaks the most recently created voice in the library, which
-is rarely the one meant: always name the voice.
+is rarely the one meant: always name the voice. Even with `--json`, `say` plays
+a temporary WAV. `render --play` saves the pair first: if playback fails, check
+outputs rather than generating again.
 
 A saved voice speaks its own `language` unless `say` or `render` is given
 `--language`. That option changes only the language passed for this text: the
@@ -132,25 +126,39 @@ and normalized `audio` hashes, `model_id`, `model_revision` and `runtime` when
 comparing to the intended words. Recognition differences are evidence to
 review, not an automatic pronunciation or listening-quality verdict.
 
+For `transcribe` and `align`, Mac CLI rehashes the original after 16 kHz normalization.
+Spark hashes the upload, not a second read of the caller's path. The service
+keeps job state and results; Mac inference can cache a missing model.
+
 ## Interactive record flow in an agent harness
 
 When the agent is about to run `voices record` interactively on a Mac (a DGX
 Spark refuses `record` and `record plan`; capture there goes through the Studio's
 **Record live** or a file imported as below):
 
-1. ask the operator to choose the language first
+1. agree on the language if not already specified
 2. run `voices --json record plan --mode guided --language <language>` or the free-mode equivalent
-3. show the exact guided script for that language
-4. state the actual record window or stop rule before starting capture
-5. only then launch the recording command
-6. after capture, make take playback explicit before transcript approval
-7. never force the operator into blind transcript edits
+3. show the exact guided script and duration, or the free-mode minimum and stop rule
+4. confirm permission and readiness, then run interactive `voices record` with the same options; it uses a temporary WAV
+5. choose `play` to hear the take before accepting or editing the transcript.
+   `retry` records again. Don't confuse it with Studio's **Retry review**,
+   which uses the same capture.
 
 ## Clone from an imported file
 
-When the operator already has an audio file:
+Use only audio the operator may clone. Choose **one** review path:
 
-1. use `voices --json clone review --audio <path> --language <language> --review-out <review.json>`
-2. if no transcript exists yet, leave out `--transcript` and this home's ASR drafts it
-3. inspect the review JSON and play the normalized review WAV when needed (on a DGX Spark the operator reviews and plays the take in the Studio's **Clone file** instead)
-4. save only after the operator approves audio and transcript with `voices --json clone save --review <review.json> --id <id> --name <name>`
+- **Browser:** use **Clone file**, **Play source**, check and correct the
+  transcript, then **Save clone**. This saves the browser review job's take,
+  not a CLI handoff.
+- **CLI:** choose fresh sibling paths. Run
+  `voices --json clone review --audio <path> --language <language> --review-out <review.json>`.
+  Supply `--transcript` to skip ASR. Listen to the 24 kHz mono WAV named by
+  `audio_path` and correct `transcript` in the JSON against it. Mac review
+  can read the original separately for 16 kHz ASR; it doesn't rehash the
+  import like `transcribe`. Spark can't play the handoff: arrange authorized
+  playback of the actual reviewed WAV or stop before save. A new browser
+  review doesn't approve it. Don't replace that WAV; the JSON has no digest.
+  Only after audio and transcript approval, run
+  `voices --json clone save --review <review.json> --id <id> --name <name>`.
+  Save reads the reviewed WAV, not the original import, and doesn't prompt.

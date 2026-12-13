@@ -2,16 +2,16 @@
 
 ## Canonical product shape
 
-`voices` runs natively on Apple Silicon Mac (`voices ui`, in-process MLX) and DGX Spark (`voices.service`, isolated CUDA worker over `gpu-slot`). Each host keeps its own voice library, jobs and outputs. Voices does not sync them between hosts.
+`voices` runs inference on its native home: in-process MLX on Apple Silicon Mac or an isolated CUDA worker over `gpu-slot` on DGX Spark. Each host owns its library, jobs and outputs; there is no sync or compute switch.
 
 - Public/machine contract: `voices` CLI (`--json` machine form)
 - Guided studio: `voices ui` (Mac) or `voices.service` (DGX Spark)
 - Library: `~/.voices`
 - Outputs: `./outputs` (Mac) or `~/.local/share/voices/outputs` (DGX Spark)
 
-The loop creates/imports a reference through `design`, `clone` or `record`, reviews it, auditions lines and exports WAV/JSON provenance.
+Design saves a synthetic reference before audition. For a clone, review permitted audio and approve its transcript before saving. Base conditions new speech on the reference and text; saving a preview keeps the exact performance instead.
 
-`voices.edge` owns the loopback HTTP listener on `127.0.0.1`, `web/` browser rendering, and `voices ui` launch. No hosted API or alternate persistence exists; a public hostname reaches the listener only through a local proxy that `--public-origin` names.
+`voices.edge` listens on loopback. `web/` runs in the client browser: it plays audio and uploads files or microphone captures to that home. `--public-origin` admits a proxied origin; it neither publishes nor authenticates Studio.
 
 ## Runtime compatibility and source contracts
 
@@ -26,6 +26,7 @@ Python manifests/lock and `web/package.json`/`web/pnpm-lock.yaml` own dependency
 - Typer vendors Click: `cli_entrypoint` handles Typer's own exception classes, not standalone Click's. `cli_json`/`cli_support` separate JSON stdout from diagnostics.
 - Native pnpm `packageManager` and `devEngines.runtime` select the web runtime without replacing ambient tools.
 - Free CLI capture has one lexical owner, `ffmpeg_audio.free_recording`: cooperative stop, forced retirement when necessary, child collection and pipe closure precede every exit. EOF/interrupt abort only after cleanup; a forced or failed stop never enters review. Guided capture retains `subprocess.run` ownership.
+
 ## Boundary owners
 
 | Boundary | Owner | Contract |
@@ -48,7 +49,7 @@ Python manifests/lock and `web/package.json`/`web/pnpm-lock.yaml` own dependency
 | Spark worker | `voices.spark_worker.{protocol,confine,main,engines}`, `voices.spark.{engine_*,worker_root}` | The DGX Spark's one Torch process: stdlib-only, run by path on its [engine](docs/spark-engine.md), self-confined in `C/worker-<grant>` with `PR_SET_NO_NEW_PRIVS` before `hello`, never importing Voices. [Worker](docs/spark-worker.md). |
 | Spark GPU slot, lane | `voices.spark.{slot_cli,grant,memory,lane_setup,worker_engine}`, `voices.spark.custody.*` | One grant, one worker in delegated cgroup2 over `gpu-slot`: `grant.json` before ask, live empty-cgroup proof + release-pending `settle.json` before release, read-only `status` reconciliation on recovery. [Slot](docs/spark-slot.md), [lane](docs/spark-lane.md). |
 | Spark service | `voices.spark.{service*,unit,places,client,follow,remote,systemctl,doctor}`, `voices.cli_service` | A Spark's Studio: `Type=notify` `voices serve` under systemd (`Delegate=yes`, `KillMode=mixed`, `WatchdogSec=30`, `ExecStopPost` settle). [Service](docs/spark-service.md). |
-| Jobs | `voices.jobs.{model,kind,stages,review,recognition,takes,store,book,*runner,lane,latch}` | Each home's one FIFO queue, one stage at a time on its `Engine` (on a Spark through a `Lane`). Speech references are captured at submit; each stage publishes once as `<job>.<stage>`, a kept take once per purpose. [Jobs](docs/jobs.md) owns states, cancel, takes and recovery. |
+| Jobs | `voices.jobs.{model,kind,stages,review,recognition,takes,store,book,*runner,lane,latch}` | One FIFO per Mac Studio or Spark service; Mac CLI inference runs directly. Speech references freeze at submit. Stages can rerun; publication is idempotent by stage or take and purpose. [Jobs](docs/jobs.md). |
 | Operator skill | `skills/voices-local-studio` | One canonical skill for portable/Claude plugins and explicit standalone sync; dev/release proof stays in docs/devtools. |
 | Public archives | `devtools/export_public.py`, `devtools/public-source-files.txt` | Export only named regular blobs from HEAD, excluding history, local state, historical release records and unadmitted media. |
 | Codex projection | `.codex/environments/environment.toml` | Owns app top-bar setup (bundle before `uv sync`), build, gate and safe zero-argument CLI actions, not another API; [Development](README.md#development) lists them and `tests/test_codex_environment.py` checks them. |
@@ -92,13 +93,13 @@ Sidecar names and `output_audio` must be matching canonical basenames. The outpu
 ## CLI projection contracts
 
 - `voices --json <command>` is the one machine surface. Success and product-domain failures emit one JSON document to stdout; progress, diagnostics, playback prompts and Rich output never share stdout. Collections return `items/count/limit`, reads canonical models/paths, writes `voice` or `artifact`/paths, and errors `error.code/message/exit_code`.
-- `voices doctor` replaces readiness/status and never loads models. It reports `home`, `auth_required=false`, library precedence, effective library and voice count, output root, studio bundle and FFmpeg readiness, runtime identity (source SHA-256, selected package versions), and the home's models: on a Mac the model cache and pinned MLX model IDs/revisions (`models`, `model_revisions`); on a DGX Spark each pinned checkpoint's state in DGX's hub (`models.checkpoints`), the speech engine, the service and the `refusals` that would stop `voices serve`.
+- `doctor` reports the CLI runtime, home, library, outputs, bundle, FFmpeg and model pins without loading models. Spark adds checkpoint and engine state, service status and startup `refusals`. Inspect the listener separately via [`/api/service`](docs/spark-service.md).
 - Read/discovery commands are `languages`, filtered `list`, `resolve`, `show`, `outputs list`, and `outputs show`. `resolve` accepts exact id, exact display name, or one unambiguous fuzzy id/name/description match.
 - Write/playback commands are `design`, `design-batch`, `render`, `say` and `delete`; all but `render` and `say` have dry runs; render writes a schema-v2 sidecar and WAV. A DGX Spark has no speakers: `say` and `render --play` refuse (`device_unavailable`).
 - `render --model-revision` pins a full 40-hex Base revision. `align` uses Qwen3-ForcedAligner for supplied-word times, never spoken-content verification. `transcribe` requires WAV, public language and explicit ASR revision, recognizing without supplied text. [Existing-audio inference](docs/audio-inference.md) owns their JSON fields, shared audio identity, validation, dependencies and claim limits.
 - Clone import is explicit: `clone review --audio ... --review-out review.json` writes review JSON plus normalized WAV; `clone save --review ... --id ... --name ...` is the only CLI step persisting an imported clone review.
-- On a Mac, `record` is interactive FFmpeg `avfoundation` microphone capture and saves a normal clone voice after transcript/playback review. `record plan` is the non-interactive script/timing/stop-rule read; JSON mode does not start capture. A DGX Spark has no microphone: both refuse (`device_unavailable`), and the Studio's **Record live** captures in the browser instead.
-- `ui` serves the Mac studio on `127.0.0.1` (`voices.service` on Spark); engine work runs as [jobs](docs/studio-jobs.md) kept across restarts, one listener per library/outputs pair; board positions are ephemeral. Closing a panel or switching voice cancels its jobs; a publication under way finishes. Reconcile library state before replaying an interrupted save.
+- Mac `record` captures a temporary WAV via FFmpeg `avfoundation` for interactive review. `record plan` reports script, timing and stop rule; JSON never starts capture. Spark refuses both (`device_unavailable`); use **Record live** in the browser.
+- Mac `ui` and Spark `voices.service` own [durable jobs](docs/studio-jobs.md), not page drafts or board positions. A cancel request need not stop a job or undo publication; reconcile an interrupted save before acting.
 - Browser hooks split ownership: `useStudioController` (bootstrap/selection/creation), `usePerformanceSession` (preview/compare/export), `useAudioSession` (`playing` only after `play()` resolves), `useAuditionBoard` (cards/attempts/freshness/exports), `useRecorder` (mic/metering/cleanup for `RecordPane`), `lib/jobs` & `useReviewJob` (job submit/watch/cancel), `studioControllerTypes` (envelope). `StudioShell` only composes.
 - [Performance identity](docs/performance-identity.md) owns freshness, coverage, attempt/export identity and preconditions.
 - Recorder requests carry one capture identity; reset/unmount invalidates late streams/rejections and stops tracks/context (cannot dismiss OS permission prompts). `RecordPane` keeps a failed-review Blob for explicit retry/download without re-recording; reset/close discards it.
@@ -106,9 +107,7 @@ Sidecar names and `output_audio` must be matching canonical basenames. The outpu
 
 ## Canonical audio review path
 
-All non-design ingress uses `voices.workflow.clone_voice` for review/save;
-[the audio contract](docs/audio-inference.md#capture-and-review) owns policies,
-minimums and the single save of a reviewed take.
+[Capture and review](docs/audio-inference.md#capture-and-review) distinguishes CLI handoffs, browser takes and their save paths through `voices.workflow.clone_voice`.
 
 ## Local HTTP contracts
 

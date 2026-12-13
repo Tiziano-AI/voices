@@ -24,11 +24,13 @@ agent runs shell commands. Each machine keeps its own library, jobs and outputs.
   snapshot from Hugging Face; a DGX Spark downloads only through
   `voices model fetch --download`.
 
+Before inspecting command output, check who may see the host's paths and data.
 Check `command -v voices` and `voices --json doctor` in the agent's environment.
-Confirm the intended executable and `home` (`mac` or `spark`). Doctor loads no
-models and does not test speech quality. If the CLI is missing, follow the
-[global CLI installation guide](https://github.com/Tiziano-AI/voices/blob/main/devtools/README.md#repository-and-global-command).
-Setting up `uv run voices` in a checkout does not install that command.
+Confirm the intended executable and `home`. On Spark check `voices --json service status`
+and use the existing service if ready. Doctor doesn't load models or test speech.
+If the command is missing, refer the host operator to
+[CLI setup](https://github.com/Tiziano-AI/voices/blob/main/devtools/README.md#repository-and-global-command);
+checkout setup doesn't install it.
 
 ## Install or update
 
@@ -58,10 +60,12 @@ The bundled pack audit uses only Python's standard library and runs no models.
 
 Disabling the plugin removes its guidance from new work; an open chat may still
 retain it. Uninstalling removes the host-owned plugin while preserving the CLI,
-`~/.voices`, outputs, saved reviews and model checkpoints. A running Studio or
-accepted inference continues independently: stop a Mac's Studio in its owning
-terminal, a DGX Spark's with `voices service stop`. CLI removal and user-data
-deletion are separate operations.
+`~/.voices`, outputs, saved reviews and model checkpoints. Leave running work
+alone. CLI removal, service changes and user-data deletion are separate decisions.
+
+On Spark, `voices release` requests idle GPU return. Stopping the service
+doesn't drain requests or jobs. See the bundled [service checks](skills/voices-local-studio/references/state-and-recovery.md#studio-and-spark-service-lifecycle)
+and [lost reply recovery](skills/voices-local-studio/references/operator-recipes.md#lost-replies).
 
 The repository's standalone sync is not a plugin installer and must not write
 into a host's plugin cache.

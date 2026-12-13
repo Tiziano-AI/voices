@@ -100,4 +100,4 @@ A record from an earlier `boot_id` skips the census (its processes cannot be ali
 `tests/fakes/fake_gpu_slot.py` and `tests/fakes/slot_host.FakeSlotHost` model `serve.py gpu-slot` in-process or as a
 real child subprocess (`cli(subprocess=True)`), supporting revision 2/3, waiters, handover notices and per-call faults
 (`hang`, `output`, `error`, `wait`, `refuse`, `four_key_status`, noisy stderr). It checks Voices against our reading
-of the host contract; live Spark B qualification verifies the real host.
+of the host contract. Only a separate, authorized run on the target Spark can verify the actual host.

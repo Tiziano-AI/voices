@@ -16,6 +16,15 @@ preview you heard rather than generating it again.
 [Commands](#command-reference) · [Agent plugin](PLUGIN.md) ·
 [Development](devtools/README.md)
 
+## Release 0.5.3
+
+The [operator skill](skills/voices-local-studio/SKILL.md) explains how to use an existing Studio,
+approve the exact recording before saving a clone, and [recover a lost
+reply](docs/spark-cli.md#waiting-for-a-job) without submitting twice.
+A timeout can still omit the job key. On Spark, [coordinate a quiet
+stop](docs/spark-service.md#host-maintenance) before upgrading the CLI
+and service together. No speech engine, model or data changes.
+
 ## Release 0.5.2
 
 The [agent skill](skills/voices-local-studio/SKILL.md) distinguishes keeping

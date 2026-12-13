@@ -1,6 +1,6 @@
 [project]
 name = "voices"
-version = "0.5.2"
+version = "0.5.3"
 description = "Local Qwen3-TTS voice library CLI and Studio for Apple Silicon Mac and DGX Spark"
 readme = "README.md"
 license = "MIT"
